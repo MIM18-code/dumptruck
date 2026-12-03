@@ -53,15 +53,10 @@ struct FileChecksumRecord: Identifiable, Hashable, Sendable {
         }
     }
 
+    /// Decimal units, like History, the lanes and Finder, so one clip reads
+    /// the same size everywhere.
     var formattedSize: String {
-        let n = Double(size)
-        if n < 1024 { return "\(size) B" }
-        let kb = n / 1024
-        if kb < 1024 { return String(format: "%.1f KB", kb) }
-        let mb = kb / 1024
-        if mb < 1024 { return String(format: "%.1f MB", mb) }
-        let gb = mb / 1024
-        return String(format: "%.2f GB", gb)
+        bytesString(size)
     }
 }
 
@@ -145,8 +140,10 @@ enum ReceiptParseError: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
-        case let .fileNotFound(path):
-            return "Receipt file not found at \(path)."
+        case .fileNotFound:
+            // The artifact list already shows the paths; the payload may be
+            // a reason sentence, which read as garbled after "at".
+            return "No receipt file was found for this job."
         case let .unreadableFile(reason):
             return "Cannot read receipt file: \(reason)"
         case let .receiptNotRegular(path):
@@ -573,7 +570,19 @@ enum JobEvidenceParser {
                                          laneRoots: job.laneRoots)?.first
         }
         let ordered = explicitValid.map { [$0] } ?? []
-        let all = ordered + candidates.filter { !ordered.contains($0) }
+        // The engine writes one receipt name into every destination's
+        // Reports/<label> and the local library. With reports off there are
+        // no report siblings, so an ejected destination 1 must not hide the
+        // same copy on another drive or on this Mac.
+        let sameName: [String] = explicitValid.map { explicit in
+            let name = (explicit as NSString).lastPathComponent
+            let dirs = (try? reportDirectories(label: job.label,
+                                               destinations: job.destinations,
+                                               laneRoots: job.laneRoots)) ?? []
+            return dirs.map { ($0 as NSString).appendingPathComponent(name) }
+        } ?? []
+        var all = ordered
+        for c in candidates + sameName where !all.contains(c) { all.append(c) }
         for candidate in all where FileManager.default.fileExists(atPath: candidate) {
             return URL(fileURLWithPath: candidate)
         }
@@ -592,7 +601,11 @@ enum JobEvidenceParser {
                 expectedLabel: job.label,
                 expectedDestinations: expectedDestinations,
                 receiptFilePath: url.path,
-                expectedSource: job.sourcePath,
+                // A picked-files set runs from the drive folder its list
+                // names, and the receipt records that folder; the set itself
+                // is removed after a verified run. Label, destinations, card
+                // roots and the receipt's location still tie it to this job.
+                expectedSource: LooseSourceStaging.isStagedSet(job.sourcePath) ? nil : job.sourcePath,
                 expectedCardRoots: try cardRoots(label: job.label,
                                                  destinations: expectedDestinations,
                                                  laneRoots: job.laneRoots))

@@ -6,11 +6,14 @@ Requires a candidate built with DUMPTRUCK_CAMERA_HELPERS=1.
 executables, a stapled notarization ticket, and Gatekeeper acceptance.
 """
 from pathlib import Path
-import hashlib,json,os,subprocess,tempfile,sys
+import hashlib,json,os,shutil,subprocess,tempfile,sys
 root=Path(__file__).resolve().parent.parent
 args=sys.argv[1:];release='--release' in args;args=[a for a in args if a!='--release']
 if len(args) != 1:
     raise SystemExit("Usage: python3 tests/bundle_smoke.py [--release] /path/to/candidate.dmg")
+# The checks below are asserts, which -O and PYTHONOPTIMIZE strip, so a run there would pass blind.
+if not __debug__:
+    raise SystemExit("bundle_smoke.py relies on assert; run without -O and with PYTHONOPTIMIZE unset")
 dmg=Path(args[0]).resolve()
 def signature(path):
  return subprocess.run(['codesign','-dvvv',str(path)],capture_output=True,text=True).stderr
@@ -36,15 +39,20 @@ try:
    assert 'runtime' in info.split('flags=')[1].split()[0],(path,'no hardened runtime')
    assert 'Timestamp=' in info,(path,'no secure timestamp')
   print('Developer ID, hardened runtime, timestamps, stapled ticket and Gatekeeper checks passed.')
-  # ARRI's runtime may ship publicly only after ARRI approves the Licensed
-  # Product (Partner Program section 3.3). Before that, only the build marked
-  # for ARRI's review may carry it.
-  arri=[p for p in (engine/'tools').rglob('*') if 'arri' in p.name.lower()]
-  if arri and os.environ.get('DUMPTRUCK_ARRI_APPROVED')!='1':
-   assert 'TEST BUILD FOR ARRI REVIEW ONLY' in (mount/'Read Me.txt').read_text(),('ARRI runtime in a public build before approval',arri[:3])
-   print('ARRI runtime present: allowed only because this is the ARRI review build.')
-  else:
-   print('No ARRI runtime in this build.' if not arri else 'ARRI runtime present with DUMPTRUCK_ARRI_APPROVED=1.')
+ # ARRI's runtime may ship publicly only after ARRI approves the Licensed
+ # Product (Partner Program section 3.3). Before that, only the build marked
+ # for ARRI's review may carry it. Checked for every candidate, not only releases.
+ arri=[p for p in (engine/'tools').rglob('*') if 'arri' in p.name.lower()]
+ if arri and os.environ.get('DUMPTRUCK_ARRI_APPROVED')!='1':
+  assert 'TEST BUILD FOR ARRI REVIEW ONLY' in (mount/'Read Me.txt').read_text(),('ARRI runtime in a public build before approval',arri[:3])
+  print('ARRI runtime present: allowed only because this is the ARRI review build.')
+ elif os.environ.get('DUMPTRUCK_ARRI_APPROVED')=='1':
+  # Approval means ARRI is meant to ship. A build that lost it would still
+  # say "bundled" in its Read Me, so check the files, not just the flag.
+  assert (engine/'tools/arri-probe').is_file() and (engine/'tools/vendor/arri').is_dir() and 'bundled inside the app' in (mount/'Read Me.txt').read_text(),'DUMPTRUCK_ARRI_APPROVED=1 but this candidate has no ARRI runtime'
+  print('ARRI runtime present with DUMPTRUCK_ARRI_APPROVED=1.')
+ else:
+  print('No ARRI runtime in this build.')
  records=json.loads((legal/'cameras/CAMERA_RUNTIME_SHA256.json').read_text())
  # Ad-hoc vendor files are re-signed with ours for notarization; every other vendor byte must match.
  resigned={'tools/vendor/arri/arriimagesdk_plugins/libjpegxs-lib.dylib'}
@@ -54,7 +62,7 @@ try:
  assert 'Apache License' in (legal/'LICENSE').read_text()
  assert len(list((app/'Contents/Resources/sfx').rglob('*.mp3')))==9
  assert (app/'Contents/Resources/AppIcon.icns').is_file()
- assert (engine/'legal/ffmpeg/ffmpeg-9.0.1.tar.xz').is_file()
+ assert (engine/'legal/ffmpeg'/json.loads((engine/'legal/runtime-sources.json').read_text())['ffmpeg']['file']).is_file()
  assert (engine/'legal/python/LICENSE.zlib-ng.txt').is_file()
  forbidden={'.h','.hpp','.cpp','.a'}
  assert not any(p.suffix in forbidden for p in (engine/'tools').rglob('*'))
@@ -75,6 +83,9 @@ try:
  reported=subprocess.check_output([str(bin/'python'),'-m','dumptruck.cli','--version'],cwd=engine,env=env,text=True).split()[1]
  plist=subprocess.check_output(['defaults','read',str(app/'Contents/Info.plist'),'CFBundleShortVersionString'],text=True).strip()
  assert plist==reported,('Info.plist version',plist,'engine version',reported)
+ # A leaked private flag would make the public app's update notice skip the download.
+ channel=subprocess.check_output(['defaults','read',str(app/'Contents/Info.plist'),'DumptruckChannel'],text=True).strip()
+ assert channel=='public',('Info.plist DumptruckChannel',channel)
  # The agent CLI ships in the engine and runs on the bundled Python. With no
  # app answering on the socket it must say so and exit 3.
  ctl=subprocess.run([str(bin/'python'),str(engine/'dumptruck/ctl.py'),'--socket',str(work/'none.sock'),'status'],env=env,capture_output=True,text=True)
@@ -90,3 +101,4 @@ try:
 finally:
  subprocess.run(['hdiutil','detach',str(mount)],check=True,stdout=subprocess.DEVNULL)
  mount.rmdir()
+ shutil.rmtree(work,ignore_errors=True)

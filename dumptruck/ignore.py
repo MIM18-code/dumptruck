@@ -30,7 +30,7 @@ IGNORE_NAMES = {
 }
 
 # AppleDouble litter + our own bookkeeping (lock files AND staged partials,
-# whose names are <destname>.dumptruck-partial-<pid>-<tid>).
+# whose names are <destname, trimmed to 255 bytes>.dumptruck-partial-<pid>-<seq>).
 # macOS renames a damaged revisions or Spotlight store in place with a
 # "-bad-N" suffix and leaves the old one root-locked beside the new one
 # (field report 2026-09-15: ".DocumentRevisions-V100-bad-1" on a 2 TB
@@ -40,7 +40,21 @@ IGNORE_PATTERNS = ("._*", ".dumptruck-*", "*.dumptruck-partial-*",
                    ".MobileBackups*")
 
 # Patterns recorded in ASC MHL manifests (spec default set + ours).
-MHL_IGNORE_PATTERNS = sorted(IGNORE_NAMES | set(IGNORE_PATTERNS) | {"ascmhl", "ascmhl/"})
+# Dumptruck's own files inside the card folder: the camera-history
+# quarantine (engine.CAMERA_MHL_QUARANTINE) and the legacy v1.1 sidecar
+# from mhl.write_mhl_v11, named <label>_<YYYY-MM-DD>_<HHMMSS>Z[_N].mhl
+# (cards written before 0.6.7 have no Z, so both spellings are listed).
+# The reference ascmhl tool matches patterns against absolute paths, so
+# a leading "/" anchor never matches. The sidecar pattern stays narrow,
+# because a bare "*.mhl" would hide camera or third-party .mhl files that
+# are sealed as card content.
+_SIDECAR_STAMP = ("_[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]"
+                  "_[0-9][0-9][0-9][0-9][0-9][0-9]")
+_OWN_CARD_ARTIFACTS = {"ascmhl_camera", "ascmhl_camera/",
+                       f"*{_SIDECAR_STAMP}.mhl", f"*{_SIDECAR_STAMP}_*.mhl",
+                       f"*{_SIDECAR_STAMP}Z.mhl", f"*{_SIDECAR_STAMP}Z_*.mhl"}
+MHL_IGNORE_PATTERNS = sorted(IGNORE_NAMES | set(IGNORE_PATTERNS)
+                             | {"ascmhl", "ascmhl/"} | _OWN_CARD_ARTIFACTS)
 
 
 def is_junk(name: str) -> bool:

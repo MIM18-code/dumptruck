@@ -23,6 +23,7 @@ import ctypes
 import contextlib
 import errno
 import fcntl
+import itertools
 import json
 import os
 import queue
@@ -47,6 +48,10 @@ QUEUE_DEPTH = 32
 # Copy progress is a display heartbeat; ten a second is smooth enough.
 PROGRESS_INTERVAL_S = 0.1
 
+# job_done carries at most this many errors and warnings; the totals and the
+# receipt give the rest.
+JOB_DONE_MESSAGE_CAP = 200
+
 ASCMHL_DIRNAME = "ascmhl"
 CAMERA_MHL_QUARANTINE = "ascmhl_camera"
 
@@ -54,6 +59,13 @@ CAMERA_MHL_QUARANTINE = "ascmhl_camera"
 # The set folder holds only this manifest; a set of clones is flat files,
 # so a folder inside a set can never be mistaken for a dropped file.
 SELECTION_MANIFEST = os.path.join(".selection", "manifest.json")
+
+
+class SourceChangedError(OSError):
+    """The card file changed after the scan: not a read fault, so no errno
+    is printed that would point at a failing card."""
+    def __str__(self):
+        return self.args[0] if self.args else "source changed"
 
 
 class _Commit:
@@ -87,6 +99,9 @@ class FileResult:
     # after the commit. The app checks its post-verdict watch baseline against
     # this instead of reading every copied byte a third time.
     dest_identity: dict = field(default_factory=dict)
+    # card_root -> (size, mtime_ns) of a file already there that matched by
+    # content. Only the pre-seal recheck reads it; the app never does.
+    seal_identity: dict = field(default_factory=dict)
 
     def dest_rel(self, card_root) -> str:
         """Where this file is under card_root: its own path, unless that name
@@ -215,6 +230,9 @@ class OffloadResult:
     # post-run volume swap fabricate a second "independent device"
     # (round-10 CRITICAL, reproduced).
     physical_stores_by_root: dict = field(default_factory=dict)
+    # The source's physical disks, snapshotted while its descriptor was
+    # pinned. A destination sharing any of them is not a separate copy.
+    source_stores: object = macio.UNKNOWN_DEVICE
     manifests: list = field(default_factory=list)  # sealed inside the pinned lifetime
     # ascmhl/ (dev, ino) per root, captured when trusted history was loaded:
     # sealing re-checks it so the custody directory consumed for trust is
@@ -270,6 +288,8 @@ class OffloadResult:
         # sets intersect at all share hardware and merge into one group
         # (pairwise-disjoint groups are the only independent copies).
         groups: list[set] = []
+        on_source = []
+        src_stores = self.source_stores
         for cr in verified_roots:
             # ONLY the pinned-lifetime snapshot: a live re-resolve here would
             # attest whatever volume sits at the path NOW, not the one that
@@ -282,6 +302,13 @@ class OffloadResult:
                 stores = NETWORK_SHARE_STORES
             if stores == macio.UNKNOWN_DEVICE or not stores:
                 continue  # unverifiable topology earns zero independence
+            # A copy on the card's own disk goes with it, and so does a copy
+            # on a share when the source is on a share. An unknown source disk
+            # changes nothing.
+            if (src_stores != macio.UNKNOWN_DEVICE and src_stores
+                    and set(stores) & set(src_stores)):
+                on_source.append(cr)
+                continue
             merged = set(stores)
             keep = []
             for g in groups:
@@ -345,6 +372,16 @@ class OffloadResult:
                     f"has {len(devices)}. {', '.join(revoked)} stopped counting: its "
                     "network address answered as this Mac's, or its connection changed, "
                     "during the job")
+            elif on_source:
+                folders = sorted(os.path.dirname(cr) for cr in on_source)
+                names = ", ".join(folders)
+                tail = ("is on the same physical disk as the source, so it can't "
+                        "count as a separate copy" if len(folders) == 1 else
+                        "are on the same physical disk as the source, so they "
+                        "can't count as separate copies")
+                blockers.append(
+                    f"SAFE TO WIPE needs verified copies on 2 separate drives; this run "
+                    f"has {len(devices)}. {names} {tail}")
             elif uncounted:
                 blockers.append(
                     f"SAFE TO WIPE needs verified copies on 2 separate drives; this run "
@@ -440,7 +477,8 @@ def load_selection(set_dir):
         if (not isinstance(rel, str) or not rel or os.path.isabs(rel)
                 or os.path.normpath(rel) != rel or rel == "."
                 or rel == ".." or rel.startswith(".." + os.sep)
-                or any(ord(c) < 32 or ord(c) == 0x7f for c in rel)):
+                or any(ord(c) < 32 or ord(c) == 0x7f for c in rel)
+                or "\\" in rel):
             raise bad(f"{rel!r} is not a plain path inside the drive folder")
         if rel in seen:
             raise bad(f"{rel!r} is listed twice")
@@ -487,7 +525,7 @@ def scan_selected(source_root, rel_paths, strict=True):
                     problem = "is not a plain file"
         if problem is not None:
             if strict:
-                raise RuntimeError(f"picked file {rel} {problem} — pick it again. Refused.")
+                raise RuntimeError(f"Picked file {rel} {problem}. Pick it again.")
             continue
         entries.append(FileEntry(rel_path=rel, size=st.st_size, mtime_ns=st.st_mtime_ns))
         for i in range(1, len(parts)):
@@ -503,7 +541,9 @@ def scan_source(source_root):
     - Symlinks are skipped LOUDLY via warnings, never silently pruned or
       dereferenced (type changes falsify the tree).
     - ascmhl/ history folders are pruned here; the engine quarantine-copies
-      them separately (they are history, not media)."""
+      them separately (they are history, not media).
+    Every warning returned is an object NOT copied; the engine counts them as
+    uncopied_source_objects."""
     source_root = os.path.abspath(source_root)
     if not os.path.isdir(source_root):
         raise RuntimeError(f"source is not a readable directory: {source_root}")
@@ -525,6 +565,13 @@ def scan_source(source_root):
                 continue
             if at_root and d == ASCMHL_DIRNAME:
                 continue  # root camera history is quarantined separately
+            if at_root and d.casefold() == ASCMHL_DIRNAME:
+                # ASCMHL/ on a case-insensitive card is the same folder the
+                # lowercase history lookup preserves: never copy it as media.
+                canon = os.path.join(source_root, ASCMHL_DIRNAME)
+                if (os.path.isdir(canon) and not os.path.islink(canon)
+                        and os.path.samefile(canon, full)):
+                    continue
             kept.append(d)
         dirnames[:] = kept
         for d in kept:
@@ -546,9 +593,10 @@ def scan_source(source_root):
             if not _stat.S_ISREG(st.st_mode):
                 warnings.append(f"non-regular file skipped (FIFO/socket/device): {rel}")
                 continue
-            if any(ord(c) < 32 for c in rel):
+            if any(ord(c) < 32 for c in rel) or "\\" in rel:
                 warnings.append(f"file skipped: name contains control characters "
-                                f"(unsealable in XML manifests): {rel!r}")
+                                f"or a backslash, which checksum manifests can't "
+                                f"record: {rel!r}")
                 continue
             entries.append(FileEntry(rel_path=rel, size=st.st_size, mtime_ns=st.st_mtime_ns))
     return entries, dirs, warnings
@@ -587,6 +635,18 @@ def _load_history(card_root, warn=None, root_fd=None):
 
 def _open_dir_nofollow(name, dir_fd=None):
     return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+
+
+def _dest_path_problem(err):
+    """Plain cause for a destination folder that could not be opened. Only
+    ENOTDIR or ELOOP means a symlink or file took a folder's place; a pulled
+    drive used to read as tampering."""
+    code = getattr(err, "errno", None)
+    if code in (errno.ENOTDIR, errno.ELOOP):
+        return "destination path changed or became a symlink mid-job"
+    if code == errno.ENOENT:
+        return "destination folder is missing (removed, renamed, or the drive was unplugged)"
+    return "destination drive stopped responding (unplugged, or an I/O error)"
 
 
 def _secure_leaf_fd(root_fd, rel_dir):
@@ -718,7 +778,7 @@ def _assert_no_symlinks_fd(root_fd, rel="", subtree=None):
         child = os.path.join(rel, name) if rel else name
         if stat_mod.S_ISLNK(st.st_mode):
             raise RuntimeError(
-                f"symlink inside the card folder: {child} — a link here can "
+                f"symlink inside the card folder: {child}. A link here can "
                 "redirect verified copies outside the destination. Refused.")
         if stat_mod.S_ISDIR(st.st_mode):
             try:
@@ -757,7 +817,17 @@ def _remove_stale_partials_fd(root_fd, partial_re, result, rel=""):
                 pass
 
 
-def _metadata_match_at(dir_fd, name, entry):
+def _mtime_matches(dest_ns, src_ns, coarse=False):
+    if abs(dest_ns - src_ns) < 10_000_000:
+        return True
+    # HFS+ stores whole seconds (truncated), so the writer's exact time lands
+    # as floor(source). Accept only that exact value. FAT32's 2 s rounding is
+    # not covered.
+    return (coarse and dest_ns % 1_000_000_000 == 0
+            and dest_ns == src_ns - src_ns % 1_000_000_000)
+
+
+def _metadata_match_at(dir_fd, name, entry, coarse=False):
     """Descriptor-relative metadata prefilter; never follows the final name."""
     try:
         st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
@@ -765,7 +835,7 @@ def _metadata_match_at(dir_fd, name, entry):
         return False
     if not stat_mod.S_ISREG(st.st_mode) or st.st_size != entry.size:
         return False
-    return abs(st.st_mtime_ns - entry.mtime_ns) < 10_000_000
+    return _mtime_matches(st.st_mtime_ns, entry.mtime_ns, coarse)
 
 
 _RENAME_EXCL = 0x4  # sys/stdio.h RENAME_EXCL
@@ -803,6 +873,21 @@ def _commit_noreplace(dir_fd, tmp_name, final_name):
     os.rename(tmp_name, final_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
 
 
+# Staged names carry a per-process counter, not the thread ident: idents are
+# reused once a writer joins, while its staged file may still wait for verify.
+_STAGE_SEQ = itertools.count(1)
+
+
+def _staging_name(final_name):
+    """The staged name for final_name, kept inside the 255-byte name limit.
+    The stem is trimmed, never the suffix the stale-partial cleanup matches."""
+    suffix = f".dumptruck-partial-{os.getpid()}-{next(_STAGE_SEQ)}"
+    stem = final_name
+    while stem and len((stem + suffix).encode("utf-8")) > 255:
+        stem = stem[:-1]
+    return stem + suffix
+
+
 class _DestWriter(threading.Thread):
     def __init__(self, dest_file, entry, root_fd, rel_path):
         super().__init__(daemon=True)
@@ -836,9 +921,8 @@ class _DestWriter(threading.Thread):
         # its checksum must never exist at the final path (round-3 finding:
         # post-rename verification left dumptruck's own bad copies looking like
         # name collisions on the next run).
-        self.tmp_name = (f"{self.final_name}.dumptruck-partial-"
-                         f"{os.getpid()}-{threading.get_ident()}")
-        self.tmp_path = f"{self.dest_file}.dumptruck-partial-{os.getpid()}-{threading.get_ident()}"
+        self.tmp_name = _staging_name(self.final_name)
+        self.tmp_path = os.path.join(os.path.dirname(self.dest_file), self.tmp_name)
         fd = None
         written = 0
         staged = False
@@ -979,7 +1063,10 @@ def _copy_one(source_file, entry, dest_specs, hash_formats, progress,
             macio.setup_source_fd(f.fileno())
             pre = os.fstat(f.fileno())
             if pre.st_size != entry.size or abs(pre.st_mtime_ns - entry.mtime_ns) >= 10_000_000:
-                raise OSError(5, "source changed between scan and copy")
+                raise SourceChangedError(
+                    f"{entry.rel_path} changed on the card after Dumptruck listed it "
+                    "(still recording, or rewritten by the camera). Run the offload "
+                    "again once the camera is done.")
             while True:
                 chunk = f.read(hasher.CHUNK_SIZE)
                 if not chunk:
@@ -995,8 +1082,10 @@ def _copy_one(source_file, entry, dest_specs, hash_formats, progress,
             post = os.fstat(f.fileno())
             if read != entry.size or post.st_size != entry.size \
                     or abs(post.st_mtime_ns - entry.mtime_ns) >= 10_000_000:
-                raise OSError(5, f"source unstable during copy "
-                                 f"(read {read}, expected {entry.size})")
+                raise SourceChangedError(
+                    f"{entry.rel_path} changed on the card while it was being copied "
+                    f"(read {read} of {entry.size} bytes). It may still be recording. "
+                    "Run the offload again once the camera is done.")
             clean_read = True
     except OSError as e:
         source_error = e
@@ -1245,15 +1334,40 @@ def _preserve_camera_history(src_history, card_root, root_fd, result,
             for rel, size, mt in initial_files], dirs
 
 
+def _ancestor_idents(path):
+    """(st_dev, st_ino) of path and every parent up to /. Identity, not
+    spelling: case and Unicode aliases on APFS/exFAT resolve to one inode."""
+    out, p = set(), path
+    while True:
+        try:
+            st = os.stat(p)
+            out.add((st.st_dev, st.st_ino))
+        except OSError:
+            pass
+        parent = os.path.dirname(p)
+        if parent == p:
+            return out
+        p = parent
+
+
 def _reject_containment(source_root, dest_roots):
     src = os.path.realpath(source_root)
+    s_st = os.stat(src)
+    s_id = (s_st.st_dev, s_st.st_ino)
+    src_chain = _ancestor_idents(src)
     for d in dest_roots:
         dr = os.path.realpath(d)
         common = os.path.commonpath([src, dr])
-        if common == src or common == dr:
+        d_st = os.stat(dr)
+        d_id = (d_st.st_dev, d_st.st_ino)
+        # The string test misses case aliases (/work/media vs /work/Media),
+        # so also compare directory identities along both parent chains.
+        if (common == src or common == dr
+                or s_id in _ancestor_idents(dr)
+                or d_id in src_chain):
             raise RuntimeError(
-                f"destination {d} and source {source_root} overlap — "
-                "a destination inside the source recursively self-copies; "
+                f"destination {d} and source {source_root} overlap. "
+                "A destination inside the source would copy into itself; "
                 "a source inside a destination invites overwrites. Refused.")
 
 
@@ -1274,6 +1388,44 @@ class _SealBindingError(RuntimeError):
     manifest path reported for that root is unreliable."""
 
 
+def _drop_vanished_copies(result, cr, root_fd, ev):
+    """Right before sealing, re-stat every copy this root's verdict counts
+    (verified, content-matched or trusted) through the pinned root. A copy
+    that is gone, is no longer a regular file, or changed size or mtime since
+    its commit is failed here, never sealed as verified. Inode is not
+    compared: shares and some exFAT drivers renumber files."""
+    for fr in result.files:
+        if fr.dest_status.get(cr) not in ("verified", "skipped", "trusted"):
+            continue
+        rel = fr.dest_rel(cr)
+        leaf = None
+        try:
+            leaf = _secure_leaf_fd(root_fd, os.path.dirname(rel))
+            st = os.stat(os.path.basename(rel), dir_fd=leaf, follow_symlinks=False)
+            ok = stat_mod.S_ISREG(st.st_mode) and st.st_size == fr.size
+            ident = fr.dest_identity.get(cr)
+            if ok and ident is not None:
+                ok = (st.st_size, st.st_mtime_ns) == (ident["size"], ident["mtime_ns"])
+            elif ok and cr in fr.seal_identity:
+                ok = (st.st_size, st.st_mtime_ns) == fr.seal_identity[cr]
+        except OSError:
+            ok = False
+        finally:
+            if leaf is not None:
+                os.close(leaf)
+        if not ok:
+            msg = (f"{rel} -> {cr}: the verified copy went missing or changed "
+                   "before the job finished; it does not count as a copy")
+            fr.dest_status[cr] = "failed"
+            fr.dest_identity.pop(cr, None)
+            # No longer "already offloaded": the receipt and report must show
+            # this file as failed on this drive.
+            fr.skipped = False
+            fr.errors.append(msg)
+            result.errors.append(msg)
+            ev({"event": "file_failed", "path": fr.rel_path, "error": msg})
+
+
 def _seal_manifests(result, card_roots, root_fds, root_pins, ev):
     """Seal ASC MHL + legacy manifests INSIDE the pinned-root/job-lock
     lifetime (round-12 structural pass): sealing in the CLI after the engine
@@ -1285,8 +1437,8 @@ def _seal_manifests(result, card_roots, root_fds, root_pins, ev):
     for cr in card_roots:
         if cr in result.identity_failed_roots:
             result.errors.append(
-                f"{cr}: manifests NOT written — destination volume changed "
-                "during the job")
+                f"{cr}: the checksum list was not written because the drive "
+                "changed during the job. Offload again.")
             continue
         warn_before = len(result.warnings)
         m_before = len(result.manifests)
@@ -1294,6 +1446,7 @@ def _seal_manifests(result, card_roots, root_fds, root_pins, ev):
             st = os.lstat(cr)
             if (st.st_dev, st.st_ino) != root_pins[cr]:
                 raise RuntimeError("destination changed identity at sealing time")
+            _drop_vanished_copies(result, cr, root_fds[cr], ev)
             # Binding reference: the ascmhl/ identity trusted history was
             # loaded from (round-14 finding 1). A fresh card has none yet —
             # the identity write_ascmhl creates becomes the reference.
@@ -1302,6 +1455,7 @@ def _seal_manifests(result, card_roots, root_fds, root_pins, ev):
             # failure after a committed ASC generation must not erase the ASC
             # path from the result (round-13 finding 5 — the report and
             # receipt enumerate what actually exists on the card).
+            del mhl.flush_degraded()[:]
             gen, gen_ident = mhl.write_ascmhl_bound(
                 cr, result.files, warnings=result.warnings,
                 root_fd=root_fds[cr])
@@ -1313,8 +1467,8 @@ def _seal_manifests(result, card_roots, root_fds, root_pins, ev):
                 if expected is not None and gen_ident != expected:
                     raise _SealBindingError(
                         f"{ASCMHL_DIRNAME}/ was replaced between trust and "
-                        "sealing — the generation did not land in the trusted "
-                        "custody directory")
+                        "sealing, so the checksum list did not land where "
+                        "this run checked")
                 expected = gen_ident
             legacy = mhl.write_mhl_v11(cr, result.files, result.started_at,
                                        result.finished_at, root_fd=root_fds[cr])
@@ -1327,18 +1481,31 @@ def _seal_manifests(result, card_roots, root_fds, root_pins, ev):
             if expected is not None and _ascmhl_ident(root_fds[cr]) != expected:
                 raise _SealBindingError(
                     f"{ASCMHL_DIRNAME}/ was renamed or replaced during "
-                    "sealing — custody at the canonical name is not what "
-                    "this run verified")
+                    "sealing, so what is there now is not what this run "
+                    "verified")
         except _SealBindingError as e:
             # Nothing reported for this root can be trusted to exist at its
             # canonical path — retract, fail, never attest.
             del result.manifests[m_before:]
-            result.errors.append(f"{cr}: manifest sealing voided: {e}")
+            result.errors.append(f"{cr}: the checksum list could not be saved ({e}). Offload again.")
             ev({"event": "file_failed", "path": "(manifest)", "error": str(e)})
         except (OSError, RuntimeError) as e:
             result.errors.append(f"{cr}: manifest write failed: {e}")
             ev({"event": "file_failed", "path": "(manifest)", "error": str(e)})
         finally:
+            notes = mhl.flush_degraded()
+            if notes:
+                # Same rule as footage: a full flush that did not reach the
+                # drive withholds the flush claim for this root, whether or
+                # not the seal itself then failed. A failed plain fsync
+                # outranks a share's routine refusal, whichever came first.
+                _name, full_err, sync_err = next(
+                    (n for n in notes if n[2] is not None), notes[0])
+                result.io_flush_all = False
+                _note_flush(result, cr, macio.flush_failure_text(
+                    full_err, macio.describe_volume(root_fds[cr]), sync_err),
+                    sync_err is not None)
+                del notes[:]
             # Quarantine and custody warnings must reach the live stream even
             # when a later writer failed (round-13 finding 5).
             for w in result.warnings[warn_before:]:
@@ -1407,14 +1574,14 @@ def offload(
             if a == b or a.startswith(b + os.sep) or b.startswith(a + os.sep):
                 raise RuntimeError(
                     f"destinations nest one card folder inside another "
-                    f"({card_folders[i]} and {card_folders[j]}) — "
-                    "choose folders that sit side by side. Refused.")
+                    f"({card_folders[i]} and {card_folders[j]}). "
+                    "Choose folders that sit side by side. Refused.")
     # Destination roots must pre-exist: creating a vanished /Volumes/<name>
     # root would silently write the "backup" onto the boot disk.
     for d in dest_roots:
         if not os.path.isdir(d):
-            raise RuntimeError(f"destination root does not exist: {d} — "
-                               "is the drive still mounted? Refused.")
+            raise RuntimeError(f"The destination does not exist: {d}. "
+                               "Is the drive still connected? Nothing was copied.")
     # The SOURCE gets the same identity discipline as destinations: pin its
     # real path now; the reread and final-scan phases are bracketed against
     # this pin (a source swapped for a symlink to a verified destination
@@ -1446,6 +1613,13 @@ def offload(
         # A wrong mount point, failed automount, or already-wiped card scans
         # empty. all([]) is True, so letting this continue would report a
         # green fully-verified job in which nothing was read or written.
+        if scan_warnings:
+            # Files are visibly there, so "empty" would be wrong: say why
+            # they were left out.
+            raise RuntimeError(
+                f"There are no copyable files on {source_root}: "
+                f"{len(scan_warnings)} item(s) were skipped, for example "
+                f"{scan_warnings[0]}. Nothing was copied.")
         raise RuntimeError(
             f"There are no copyable files on {source_root}. The card is empty, "
             "or the wrong one is mounted. Nothing was copied.")
@@ -1474,6 +1648,17 @@ def offload(
     # case-sensitive (probed, fail-closed); normalization collisions are
     # always refused (even case-sensitive APFS is normalization-insensitive).
     all_dests_case_sensitive = all(_dest_is_case_sensitive(d) for d in dest_roots)
+    if not all_dests_case_sensitive:
+        # A distinct ASCMHL/ (case-sensitive card) would land inside this
+        # app's own history folders on a case-insensitive destination.
+        for e in entries:
+            top = e.rel_path.split(os.sep)[0]
+            if top.casefold() in (ASCMHL_DIRNAME, CAMERA_MHL_QUARANTINE) \
+                    and top not in (ASCMHL_DIRNAME, CAMERA_MHL_QUARANTINE):
+                raise RuntimeError(
+                    f"source folder {top!r} would collide with Dumptruck's "
+                    f"{top.casefold()}/ history folder on this destination. "
+                    "Rename it, or use a case-sensitive destination. Refused.")
     seen_names: dict = {}
     for e in entries:
         nfc = unicodedata.normalize("NFC", e.rel_path)
@@ -1487,14 +1672,29 @@ def offload(
             if prior_nfc == nfc or not all_dests_case_sensitive:
                 raise RuntimeError(
                     f"source contains files that collide on this destination's "
-                    f"filesystem: {prior_raw!r} vs {e.rel_path!r} — one would "
+                    f"filesystem: {prior_raw!r} vs {e.rel_path!r}. One would "
                     "silently shadow the other. Rename one, or use a fully "
                     "case-sensitive destination. Refused.")
         seen_names[key] = (nfc, e.rel_path)
     result.warnings.extend(scan_warnings)
-    result.uncopied_source_objects = sum(1 for w in scan_warnings if "skipped" in w)
+    # Every scan warning is an object left behind; count them all, not by wording.
+    result.uncopied_source_objects = len(scan_warnings)
     for w in scan_warnings:
         ev({"event": "source_warning", "message": w})
+    # A 0-byte clip usually means the camera never finished writing it. It
+    # still copies as it is; the warning goes to result.warnings, not
+    # scan_warnings, so it neither counts as left behind nor trips the rescan.
+    from . import media
+    empty = [e.rel_path for e in entries if e.size == 0
+             and os.path.splitext(e.rel_path)[1].lower() in media.MEDIA_EXTS]
+    if empty:
+        shown = ", ".join(empty[:5]) + (f" and {len(empty) - 5} more" if len(empty) > 5 else "")
+        what = "1 clip on this card is" if len(empty) == 1 else f"{len(empty)} clips on this card are"
+        msg = (f"{what} empty (0 bytes): {shown}. The camera may not have finished "
+               "writing them. They will be copied as they are. Check with the camera "
+               "team before clearing this card.")
+        result.warnings.append(msg)
+        ev({"event": "source_warning", "message": msg})
     total_bytes = sum(e.size for e in entries)
     ev({"event": "job_started", "label": label, "files": len(entries), "bytes": total_bytes,
         "destinations": card_roots, "verify_mode": verify_mode})
@@ -1529,13 +1729,36 @@ def offload(
         source_pin = (_sst.st_dev, _sst.st_ino)
         if source_pin != _scan_pin:
             raise RuntimeError(
-                "source changed identity between the initial scan and pinning "
-                "— refused before writing anything")
+                "The source changed identity between the scan and the start "
+                "(the card was swapped or remounted). Start again. Nothing was copied.")
+        # Snapshot the source's disks while pinned, so a remount mid-job
+        # cannot hide that a destination shares the card's disk.
+        _src_probed = macio.physical_stores(source_root)
+        try:
+            _now = os.lstat(source_root)
+            if (_now.st_dev, _now.st_ino) == source_pin:
+                result.source_stores = _src_probed
+        except OSError:
+            pass
+        if result.source_stores == macio.UNKNOWN_DEVICE:
+            # A source read off a network share has no disk to compare. It
+            # counts as the one store all shares are, so a copy sent back to a
+            # share is never a separate copy from it. Local drives still are.
+            _src_vol = macio.describe_volume(source_fd)
+            if _src_vol is not None and not _src_vol[2]:
+                result.source_stores = NETWORK_SHARE_STORES
         for dest, cr in zip(result.destinations, card_roots):
             dest_fd = _open_dir_nofollow(dest)
             made = []
             try:
                 card_fd = _ensure_dir_tree(dest_fd, label, created=made)
+            except OSError as e:
+                # A read-only or locked drive failed with only the card name,
+                # so the operator could not tell which drive to fix.
+                if e.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+                    raise
+                raise OSError(e.errno, f"could not create the card folder {label} "
+                              f"on {dest}: {e.strerror}") from e
             finally:
                 os.close(dest_fd)
             root_fds[cr] = card_fd
@@ -1543,6 +1766,12 @@ def offload(
                 made_roots.add(cr)
             st = os.fstat(card_fd)
             root_pins[cr] = (st.st_dev, st.st_ino)
+            # Second guard behind _reject_containment, in case a folder was
+            # swapped between the preflight and here.
+            if root_pins[cr] == source_pin:
+                raise RuntimeError(
+                    f"destination card folder {cr} is the source folder "
+                    "itself. Refused.")
 
         # Snapshot the physical topology NOW, bracketed by pin checks —
         # attestation() must consume this snapshot, never re-resolve live
@@ -1580,7 +1809,7 @@ def offload(
             # on a lock that is no longer the folder's.
             gone = RuntimeError(
                 f"{cr} was being removed by another offload while this one "
-                "was starting — start it again. Refused before writing.")
+                "was starting. Start this card again. Nothing was copied.")
             try:
                 lfd = os.open(JOB_LOCK_NAME,
                               os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o644,
@@ -1591,7 +1820,8 @@ def offload(
             try:
                 _fcntl.flock(lfd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
             except OSError:
-                raise RuntimeError(f"another offload is already writing {cr} — refused")
+                raise RuntimeError(f"Another offload is already writing to {cr}. Wait for it "
+                                   "to finish, then start this card again. Nothing was copied.")
             if not _lock_is_named(root_fds[cr], lfd):
                 raise gone
             held_locks[cr] = lfd
@@ -2052,6 +2282,11 @@ class _VerifyCommitWorker(threading.Thread):
                         fr.dest_status[cr] = "verified"
                         if identity is not None:
                             fr.dest_identity[cr] = identity
+                        elif pre_read is not None:
+                            # Drives that renumber a file on rename give no
+                            # identity for the app; the pre-seal recheck
+                            # still compares size and mtime.
+                            fr.seal_identity[cr] = (pre_read["size"], pre_read["mtime_ns"])
                     task["committed"] = True
                 else:
                     with self.lock:
@@ -2062,7 +2297,7 @@ class _VerifyCommitWorker(threading.Thread):
                             f"{entry.rel_path} -> {cr}: commit failed: {commit_error}")
                     if isinstance(commit_error, FileExistsError):
                         self.ev({"event": "name_collision", "path": entry.rel_path,
-                                 "destination": cr})
+                                 "destination": cr, "reason": "race"})
             else:
                 with self.lock:
                     fr.dest_status[cr] = "failed"
@@ -2102,7 +2337,7 @@ class _VerifyCommitWorker(threading.Thread):
                                 f"{entry.rel_path} -> {cr}: commit failed: {commit_error}")
                         if isinstance(commit_error, FileExistsError):
                             self.ev({"event": "name_collision", "path": entry.rel_path,
-                                     "destination": cr})
+                                     "destination": cr, "reason": "race"})
             except OSError as e:
                 with self.lock:
                     fr.dest_status[cr] = "failed"
@@ -2144,6 +2379,14 @@ def _beside_name(name, n):
     return stem + tail
 
 
+def _size_text(n):
+    """Decimal units, to match the sizes the app shows everywhere else."""
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if n < 1000 or unit == "TB":
+            return f"{n} bytes" if unit == "bytes" else f"{n:.1f} {unit}"
+        n /= 1000
+
+
 def _name_key(rel):
     """One key per destination name: APFS and exFAT fold case and Unicode."""
     return unicodedata.normalize("NFC", rel.replace(os.sep, "/")).casefold()
@@ -2151,9 +2394,9 @@ def _name_key(rel):
 
 def _place_beside(root_fd, rel_path, size, want_hash, result, reserved):
     """Where a file goes when a DIFFERENT file already has its name at this
-    destination. Returns ("match", rel) when an earlier run already saved
-    these exact bytes beside it, else ("free", rel) for the first numbered
-    name nothing uses. `reserved` holds name keys that are spoken for: every
+    destination. Returns ("match", rel, (size, mtime_ns)) when an earlier run
+    already saved these exact bytes beside it, else ("free", rel, None) for
+    the first numbered name nothing uses. `reserved` holds name keys that are spoken for: every
     path the source carries, and names handed out earlier in this run.
     Raises OSError when the folder cannot be read or no name is free."""
     rel_dir, name = os.path.dirname(rel_path), os.path.basename(rel_path)
@@ -2167,10 +2410,12 @@ def _place_beside(root_fd, rel_path, size, want_hash, result, reserved):
             try:
                 st = os.stat(candidate, dir_fd=leaf, follow_symlinks=False)
             except FileNotFoundError:
-                return "free", rel
+                return "free", rel, None
             if stat_mod.S_ISREG(st.st_mode) and st.st_size == size \
                     and _cold_hash(candidate, result, dir_fd=leaf) == want_hash:
-                return "match", rel
+                # The stat was taken before the read: the pre-seal recheck
+                # compares against it.
+                return "match", rel, (st.st_size, st.st_mtime_ns)
         raise OSError(errno.EEXIST, f"every name up to "
                                     f"{_beside_name(name, BESIDE_LIMIT)} is in use")
     finally:
@@ -2240,7 +2485,8 @@ def _space_needed(card_root, entry, reserved=frozenset()):
 def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                  verify_mode, reverify_existing, history, verify_workers,
                  iolock, ev, root_fds, source_fd, verify_admission,
-                 on_source_hashed=None):
+                 on_source_hashed=None, source_pin=None, root_pins=None,
+                 fat_roots=None):
     """The card-reader producer: one sequential pass over the source, staging
     writes and handing verify/commit to the per-destination pipeline workers.
     All destination I/O flows through the pinned root descriptors in root_fds."""
@@ -2248,7 +2494,59 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
     # Names a file saved beside another may not take: a path the card itself
     # carries would collide with that file when its turn comes.
     reserved_names = {_name_key(e.rel_path) for e in entries}
-    for entry in entries:
+    # Destinations that stopped taking files (full, read-only or unplugged).
+    # Retrying them for every remaining file only buried the one real cause
+    # under thousands of identical errors.
+    dead = {}  # card root -> plain reason
+
+    def _root_gone(path, pin):
+        # The same identity test _source_intact and _require_pinned use: a
+        # pulled card or drive fails it, one unreadable file does not.
+        if pin is None:
+            return False
+        try:
+            st = os.lstat(path)
+            return not (stat_mod.S_ISDIR(st.st_mode)
+                        and (st.st_dev, st.st_ino) == pin
+                        and os.path.realpath(path) == path)
+        except OSError:
+            return True
+
+    def _dead_reason(cr, err):
+        # Not on ENOSPC: a full drive may still take the smaller files after
+        # the one that did not fit.
+        code = getattr(err, "errno", None)
+        if code == errno.EROFS:
+            return "the drive became read-only"
+        if _root_gone(cr, (root_pins or {}).get(cr)):
+            return "the drive was unplugged or its folder was moved"
+        return None  # possibly one bad file: keep trying this drive
+
+    def _mark_dead(cr, entry, reason):
+        if cr in dead:
+            return
+        dead[cr] = reason
+        msg = (f"{cr} stopped accepting files at {entry.rel_path} ({reason}). "
+               "The files after it were not copied to it.")
+        with iolock:
+            result.errors.append(msg)
+        ev({"event": "source_warning", "message": msg})
+
+    def _not_copied(rest, why):
+        # Recorded as failed so the counts and the receipt cover every file
+        # on the card; nothing is read for them.
+        for e in rest:
+            fr_ = FileResult(rel_path=e.rel_path, size=e.size, mtime_ns=e.mtime_ns)
+            fr_.dest_status = {cr: "failed" for cr in card_roots}
+            fr_.errors.append(f"not copied: {why}")
+            result.files.append(fr_)
+            ev({"event": "file_done", "path": e.rel_path, "bytes": e.size,
+                "outcome": "failed", "xxh64": None, "status": fr_.dest_status})
+
+    for i, entry in enumerate(entries):
+        if card_roots and len(dead) == len(card_roots):
+            _not_copied(entries[i:], "no destination drive was accepting files")
+            break
         source_file = os.path.join(source_root, entry.rel_path)
         fr = FileResult(rel_path=entry.rel_path, size=entry.size, mtime_ns=entry.mtime_ns)
         result.files.append(fr)
@@ -2261,6 +2559,12 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
         state_errors = {}
         twins = set()  # destinations whose file has the source's size and date
         for cr in dest_files:
+            if cr in dead:
+                state[cr] = "dead"
+                continue
+            if entry.rel_path in (fat_roots or {}).get(cr, ()):
+                state[cr] = "too_big"
+                continue
             hist = history[cr].get(histkey)
             leaf_fd = None
             try:
@@ -2274,11 +2578,16 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                     exists = False
                 twin = exists and _metadata_match_at(
                     leaf_fd, os.path.basename(entry.rel_path), entry)
-                if twin:
+                # The damage label also accepts HFS+'s whole-second time;
+                # trust (and so the verdict) still needs the exact match.
+                if twin or (exists and _metadata_match_at(
+                        leaf_fd, os.path.basename(entry.rel_path), entry, coarse=True)):
                     twins.add(cr)
                 if (twin and hist and hist.get("size") == entry.size
                         and not reverify_existing):
                     state[cr] = "trusted"
+                    # For the pre-seal recheck: a rewrite moves the mtime.
+                    fr.seal_identity[cr] = (st.st_size, st.st_mtime_ns)
                 elif exists:
                     state[cr] = "conflict"
                 else:
@@ -2289,6 +2598,10 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                 # a path. Hash the source as usual but fail this destination.
                 state[cr] = "unreadable"
                 state_errors[cr] = e
+                reason = _dead_reason(cr, e)
+                if reason is not None:
+                    _mark_dead(cr, entry, reason)
+                    state[cr] = "dead"
             finally:
                 if leaf_fd is not None:
                     os.close(leaf_fd)
@@ -2339,8 +2652,14 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                         _note_flush(result, cr, io_flags["flush_failures"][df],
                                     df in io_flags.get("flush_hard", ()))
             if source_error is not None:
-                fr.errors.append(f"source read failed: {source_error}")
-                result.errors.append(f"{entry.rel_path}: source read failed: {source_error}")
+                if isinstance(source_error, SourceChangedError):
+                    # The message already names the file.
+                    fr.errors.append(str(source_error))
+                    result.errors.append(str(source_error))
+                else:
+                    fr.errors.append(f"source read failed: {source_error}")
+                    result.errors.append(
+                        f"{entry.rel_path}: source read failed: {source_error}")
                 for cr in to_write:
                     fr.dest_status[cr] = "failed"
                 # The non-write destinations were adjudicated before the read:
@@ -2351,13 +2670,27 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                 for cr, s in state.items():
                     if s == "trusted":
                         fr.dest_status[cr] = "trusted"
-                    elif s == "unreadable":
+                    elif s in ("unreadable", "dead", "too_big", "conflict"):
+                        # A same-named file that could not be compared, since
+                        # the card could not be read, is not a copy either.
                         fr.dest_status[cr] = "failed"
                 if any(s == "trusted" for s in state.values()):
                     result.trusted_prior_files += 1
                 ev({"event": "file_failed", "path": entry.rel_path, "error": str(source_error)})
                 ev({"event": "file_done", "path": entry.rel_path, "bytes": entry.size,
                     "outcome": "failed", "xxh64": None, "status": fr.dest_status})
+                if _root_gone(source_root, source_pin):
+                    # The card is gone, so every later file would fail the
+                    # same way. Stop reading and fall through to sealing, so
+                    # the files already verified are still recorded.
+                    msg = (f"The card was removed or stopped responding at file "
+                           f"{i + 1} of {len(entries)}. Files already verified stay "
+                           "on the drives. Reinsert the card and run it again to "
+                           "copy the rest.")
+                    result.errors.append(msg)
+                    ev({"event": "source_warning", "message": msg})
+                    _not_copied(entries[i + 1:], "the card was removed")
+                    break
                 continue
             fr.hashes = fr_hashes
             if on_source_hashed is not None:
@@ -2368,14 +2701,24 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
             differs = []  # destinations holding a DIFFERENT file under this name
             damaged = {}  # cr -> why the file already there looks damaged
             for cr, st_ in state.items():
-                if st_ == "unreadable":
+                if st_ == "dead":
                     fr.dest_status[cr] = "failed"
-                    err = state_errors[cr]
-                    fr.errors.append(f"destination path changed at {cr}: {err}")
+                    fr.errors.append(f"not copied to {cr}: {dead[cr]}")
+                elif st_ == "too_big":
+                    # Named once up front in a warning; no file_failed here.
+                    fr.dest_status[cr] = "failed"
+                    fr.errors.append(f"not copied to {cr}: too large for a FAT32 drive")
                     with iolock:
                         result.errors.append(
-                            f"{entry.rel_path} -> {cr}: destination path changed or "
-                            f"became a symlink mid-job: {err}")
+                            f"{entry.rel_path} -> {cr}: larger than 4 GB, which a FAT32 "
+                            "drive cannot hold. Not copied there.")
+                elif st_ == "unreadable":
+                    fr.dest_status[cr] = "failed"
+                    err = state_errors[cr]
+                    fr.errors.append(f"{_dest_path_problem(err)} at {cr}: {err}")
+                    with iolock:
+                        result.errors.append(
+                            f"{entry.rel_path} -> {cr}: {_dest_path_problem(err)}: {err}")
                 elif st_ == "trusted":
                     hist_hash = (history[cr].get(histkey) or {}).get("hashes", {}).get("xxh64")
                     if fr.hashes and hist_hash and hist_hash != fr.hashes.get("xxh64"):
@@ -2398,6 +2741,10 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                         _adj_leaf = _secure_leaf_fd(root_fds[cr],
                                                     os.path.dirname(entry.rel_path))
                         try:
+                            # Before the read: a rewrite during or after it
+                            # moves the mtime past this record.
+                            _adj_st = os.stat(os.path.basename(entry.rel_path),
+                                              dir_fd=_adj_leaf, follow_symlinks=False)
                             existing = _cold_hash(os.path.basename(entry.rel_path),
                                                   result, dir_fd=_adj_leaf)
                         finally:
@@ -2407,6 +2754,7 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                         fr.errors.append(f"conflict read failed at {cr}: {e}")
                     if existing == fr.hashes.get("xxh64"):
                         fr.dest_status[cr] = "skipped"
+                        fr.seal_identity[cr] = (_adj_st.st_size, _adj_st.st_mtime_ns)
                         ev({"event": "file_skipped_content_match", "path": entry.rel_path,
                             "bytes": entry.size, "destination": cr})
                     elif existing is None:
@@ -2418,7 +2766,8 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                                 f"{entry.rel_path} -> {cr}: a file with this name is already "
                                 "there and could not be read to compare. It was left as it "
                                 "is and this one was not copied.")
-                        ev({"event": "name_collision", "path": entry.rel_path, "destination": cr})
+                        ev({"event": "name_collision", "path": entry.rel_path, "destination": cr,
+                            "reason": "unreadable"})
                     else:
                         differs.append(cr)
                         # An older version of a file is ordinary. A file that
@@ -2444,8 +2793,9 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
             beside = {}  # cr -> (absolute path, path below the card root)
             for cr in differs:
                 try:
-                    kind, rel = _place_beside(root_fds[cr], entry.rel_path, entry.size,
-                                              fr.hashes.get("xxh64"), result, reserved_names)
+                    kind, rel, matched = _place_beside(
+                        root_fds[cr], entry.rel_path, entry.size,
+                        fr.hashes.get("xxh64"), result, reserved_names)
                 except OSError as e:
                     fr.dest_status[cr] = "conflict"
                     with iolock:
@@ -2454,11 +2804,13 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                             f"already there and a second copy could not be saved beside it "
                             f"({e}). The existing file was left as it is and this one was "
                             "not copied.")
-                    ev({"event": "name_collision", "path": entry.rel_path, "destination": cr})
+                    ev({"event": "name_collision", "path": entry.rel_path, "destination": cr,
+                        "reason": "no_free_name"})
                     continue
                 fr.dest_names[cr] = rel
                 if kind == "match":
                     fr.dest_status[cr] = "skipped"
+                    fr.seal_identity[cr] = matched
                     ev({"event": "file_skipped_content_match", "path": entry.rel_path,
                         "bytes": entry.size, "destination": cr})
                     if cr in damaged:
@@ -2477,7 +2829,9 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                     again, _staged, again_error, again_flags = _copy_one(
                         source_file, entry,
                         [(df, root_fds[cr], rel) for cr, (df, rel) in beside.items()],
-                        hash_formats, None, source_fd=source_fd,
+                        # Progress here too: a silent re-read of a 2 GB clip
+                        # showed "I/O stalled, check cables" on a healthy card.
+                        hash_formats, _progress, source_fd=source_fd,
                         staged_out=beside_staged)
                 if again_error is None and again.get("xxh64") != fr.hashes.get("xxh64"):
                     again_error = OSError(5, "the card returned different bytes on a second read")
@@ -2487,10 +2841,12 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                     for cr in beside:
                         fr.dest_status[cr] = "failed"
                         fr.dest_names.pop(cr, None)
-                        fr.errors.append(f"source read failed: {again_error}")
+                        lead = ("" if isinstance(again_error, SourceChangedError)
+                                else "source read failed: ")
+                        fr.errors.append(f"{lead}{again_error}")
                         with iolock:
                             result.errors.append(
-                                f"{entry.rel_path} -> {cr}: source read failed: {again_error}")
+                                f"{entry.rel_path} -> {cr}: {lead}{again_error}")
                     ev({"event": "file_failed", "path": entry.rel_path,
                         "error": str(again_error)})
                 else:
@@ -2536,6 +2892,9 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                     fr.errors.append(f"write failed at {cr}: {err}")
                     with iolock:
                         result.errors.append(f"{entry.rel_path} -> {cr}: {err}")
+                    reason = _dead_reason(cr, err)
+                    if reason is not None:
+                        _mark_dead(cr, entry, reason)
                     continue
                 tasks.append((cr, tmp, leaf_fd))
             if tasks:
@@ -2598,8 +2957,9 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
             ok = False
         if not ok:
             result.errors.append(
-                f"source changed identity {when} — the source-read proof is "
-                "void; re-run the offload from the real card")
+                f"The source changed identity {when} (the card was swapped or "
+                "remounted), so this run's read of the card proves nothing. "
+                "Offload again from the card.")
         return ok
     iolock = threading.Lock()
     _raw_ev = ev
@@ -2633,8 +2993,8 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
             ok = False
         if not ok:
             raise RuntimeError(
-                f"{cr}: destination changed identity {when} — refused before "
-                "granting trust or writing bytes")
+                f"{cr}: the destination changed identity {when} (the drive was "
+                "swapped or remounted). Start again. Nothing was copied.")
 
     def _hist_warn(msg):
         result.warnings.append(msg)
@@ -2657,17 +3017,38 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
     # Files not there yet consume space, and so do files saved beside a
     # different file of the same name (_space_needed); trusted and
     # content-matched files are hashed, never written. Destinations sharing
-    # one filesystem share one pool.
+    # one filesystem or one APFS container share one pool.
     needed_by_dev, free_by_dev, roots_by_dev = {}, {}, {}
     reserved_names = frozenset(_name_key(e.rel_path) for e in entries)
     for cr in card_roots:
         _require_pinned(cr, "before free-space preflight")
         try:
             dev = os.stat(cr).st_dev
+            # APFS volumes of one container (/dev/diskNsM, same diskN) have
+            # their own st_dev but draw on the container's free space.
+            vol = macio.describe_volume(root_fds[cr])
+            if vol is not None and vol[1] == "apfs":
+                m = _re.match(r"/dev/(disk\d+)s\d+", vol[3])
+                if m:
+                    dev = ("apfs-container", m.group(1))
             st = os.statvfs(cr)
-            free_by_dev[dev] = st.f_bavail * st.f_frsize
+            free = st.f_bavail * st.f_frsize
+            free_by_dev[dev] = min(free, free_by_dev.get(dev, free))
             roots_by_dev.setdefault(dev, []).append(cr)
-            needed = sum(_space_needed(cr, e, reserved_names) for e in entries)
+            # Each file takes whole allocation units (exFAT clusters run to
+            # 128 KiB or more). On macOS that unit is f_frsize; f_bsize is
+            # the I/O size (1 MiB on APFS). Capped at 1 MiB so a network
+            # share reporting a huge block size does not inflate the estimate.
+            unit = min(max(st.f_frsize or 1, 512), 1024 * 1024)
+            needed = 0
+            # A FAT32 drive never receives the clips over 4 GiB (see below),
+            # so they must not count against its free space.
+            fat = vol is not None and vol[1] == "msdos"
+            for e in entries:
+                if fat and e.size > 0xFFFFFFFF:
+                    continue
+                n = _space_needed(cr, e, reserved_names)
+                needed += -(-n // unit) * unit  # 0 stays 0
             needed_by_dev[dev] = needed_by_dev.get(dev, 0) + needed
         except OSError as e:
             raise RuntimeError(
@@ -2677,11 +3058,31 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
             _require_pinned(cr, "after free-space preflight")
     for dev, needed in needed_by_dev.items():
         free = free_by_dev[dev]
-        if needed and free < needed * 1.02 + 64 * 1024 * 1024:
+        need = int(needed * 1.02 + 64 * 1024 * 1024)
+        if needed and free < need:
             raise RuntimeError(
-                f"not enough space on the volume holding {roots_by_dev[dev]}: "
-                f"need ~{needed // (1024*1024)} MB (+margin), have "
-                f"{free // (1024*1024)} MB free — refused before writing")
+                f"not enough space on the drive holding "
+                f"{', '.join(roots_by_dev[dev])}: this card needs about "
+                f"{_size_text(need)} including a small safety margin, and "
+                f"{_size_text(free)} is free. Nothing was written. Free some "
+                f"space or choose a bigger drive.")
+
+    # FAT32 cannot hold a file over 4 GiB - 1. Warn, and fail only those
+    # files at that drive; everything else still copies (warn, don't gate).
+    fat_roots = {}
+    for cr in card_roots:
+        vol = macio.describe_volume(root_fds[cr])
+        too_big = [e for e in entries if e.size > 0xFFFFFFFF]
+        if vol is not None and vol[1] == "msdos" and too_big:
+            fat_roots[cr] = {e.rel_path for e in too_big}
+            biggest = max(too_big, key=lambda e: e.size)
+            what = "1 file" if len(too_big) == 1 else f"{len(too_big)} files"
+            msg = (f"{cr} is formatted FAT32 (MS-DOS), which cannot hold files over "
+                   f"4 GB. {what} will not be copied there (largest: {biggest.rel_path}, "
+                   f"{_size_text(biggest.size)}). Reformat the drive as exFAT or APFS "
+                   "to copy them.")
+            result.warnings.append(msg)
+            ev({"event": "source_warning", "message": msg})
 
     # Every refusal point has passed: from here the job writes.
     begin_writing()
@@ -2705,7 +3106,8 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
         _reader_loop(source_root, result, card_roots, entries, hash_formats,
                      verify_mode, reverify_existing, history, verify_workers,
                      iolock, ev, root_fds, source_fd, verify_admission,
-                     on_source_hashed=reread_worker.submit if reread_worker else None)
+                     on_source_hashed=reread_worker.submit if reread_worker else None,
+                     source_pin=source_pin, root_pins=root_pins, fat_roots=fat_roots)
     except BaseException:
         if reread_worker is not None:
             reread_worker.abort()
@@ -2786,8 +3188,8 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
         result.camera_history_failed = True
         result.source_grew_after_scan = True
         result.warnings.append(
-            f"camera-written {ASCMHL_DIRNAME}/ disappeared from the source "
-            "during the offload — custody evidence lost; do not wipe.")
+            f"The camera's own {ASCMHL_DIRNAME}/ checksum records disappeared "
+            "from the card during the offload. Keep the card.")
     elif early_camera_inventory is None and _hist_now:
         result.source_grew_after_scan = True
         result.warnings.append(
@@ -2898,6 +3300,24 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
                     "(card or reader may be failing)"
                 )
                 ev({"event": "source_inconsistent", "path": fr.rel_path})
+    elif source_reread and verify_mode == "full" and early_rereads:
+        # The end pass was skipped (earlier errors, or the card went away
+        # after the last copy), but mismatches the overlapped worker
+        # already found still say the card or reader read differently. No
+        # new reads; source_reread_ok stays None unless a mismatch is found.
+        # Not gated on the card still being there: these reads went through
+        # the pinned source, and a failing card is the one that drops out.
+        for fr in result.files:
+            if fr.skipped or not fr.hashes:
+                continue
+            again = early_rereads.get(id(fr))
+            if isinstance(again, str) and again != fr.hashes["xxh64"]:
+                result.source_reread_ok = False
+                result.errors.append(
+                    f"{fr.rel_path}: SOURCE INCONSISTENT between reads "
+                    "(card or reader may be failing)"
+                )
+                ev({"event": "source_inconsistent", "path": fr.rel_path})
 
     if result.source_reread_ok is True and not _source_intact("after the source re-read"):
         # The path stopped being the pinned card at some point around the
@@ -2996,8 +3416,13 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
         result.warnings.append(f"final source rescan failed: {e}")
 
     result.finished_at = time.time()
+    # The app stops an engine whose line passes 16 MiB, and a failing
+    # 100k-file card has that many errors. The receipt keeps the full lists.
     ev({"event": "job_done", "label": label, "ok": result.ok,
-        "fully_verified": result.fully_verified, "errors": result.errors,
-        "warnings": result.warnings,
+        "fully_verified": result.fully_verified,
+        "errors": result.errors[:JOB_DONE_MESSAGE_CAP],
+        "errors_total": len(result.errors),
+        "warnings": result.warnings[:JOB_DONE_MESSAGE_CAP],
+        "warnings_total": len(result.warnings),
         "seconds": round(result.finished_at - result.started_at, 3)})
     return result

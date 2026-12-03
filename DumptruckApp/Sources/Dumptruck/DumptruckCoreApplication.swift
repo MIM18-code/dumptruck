@@ -32,8 +32,58 @@ struct VerifyCustodyCommand: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Button("Verify Existing Custody…") { openWindow(id: "verify") }
+        Button("Verify Old Copies…") { openWindow(id: "verify") }
             .keyboardShortcut("v", modifiers: [.command, .shift])
+    }
+}
+
+/// Refusals from these menu items land in the main window's error strip.
+/// With that window closed or behind Settings, Batch or Verify, a refused
+/// shortcut looked ignored, so a refusal brings the main window forward.
+/// Only a refusal does: fronting it otherwise stole focus.
+struct MainWindowMenuButton: View {
+    let title: String
+    // Not observed: the item shows no model state, and observing would
+    // rebuild the menu on every progress tick.
+    let model: AppModel
+    let action: (AppModel) -> Void
+    @Environment(\.openWindow) private var openWindow
+
+    init(_ title: String, model: AppModel, action: @escaping (AppModel) -> Void) {
+        self.title = title
+        self.model = model
+        self.action = action
+    }
+
+    var body: some View {
+        Button(title) {
+            let before = model.lastSetupError
+            action(model)
+            guard let now = model.lastSetupError else { return }
+            let mainVisible = NSApp.windows.contains {
+                $0.isVisible && ($0.identifier?.rawValue.hasPrefix("main") ?? false)
+            }
+            if now != before || !mainVisible {
+                openWindow(id: "main")
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+    }
+}
+
+/// The batch window normally opens from ContentView's observer of
+/// batchStagingOpenRequests, which does not exist with the main window
+/// closed; the menu item opens it itself.
+struct BatchSourcesMenuButton: View {
+    let model: AppModel
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button("Batch Sources…") {
+            let before = model.batchStagingOpenRequests
+            model.chooseBatchSources()
+            if model.batchStagingOpenRequests != before { openWindow(id: "batch") }
+        }
     }
 }
 
@@ -54,6 +104,7 @@ struct DumptruckCoreApplication: App {
                 .frame(minWidth: 940, minHeight: 600)
                 .onAppear {
                     AppDelegate.model = model
+                    AppDelegate.verification = existingVerificationModel
                     ControlChannel.start(model: model)
                     model.checkForUpdatesIfDue()
                     if CameraComponentTerms.shouldAskAtLaunch(
@@ -77,33 +128,31 @@ struct DumptruckCoreApplication: App {
                 }
             }
             // The setup actions had no menu items or shortcuts; the only way
-            // in was the mouse (Joshua, 2026-09-28). ⌘Return starts from
+            // in was the mouse (Joshua, 2026-09-28). ⌘R starts from
             // anywhere, including the card-name field, where plain Return
             // only ends the edit. Start explains itself when blocked.
             CommandGroup(replacing: .newItem) {
-                Button("Choose Source Folder…") {
-                    model.chooseFolder(as: "source")
+                MainWindowMenuButton("Choose Source Folder…", model: model) {
+                    $0.chooseFolder(as: "source")
                 }
                 .keyboardShortcut("o", modifiers: [.command])
-                Button("Choose Source Files…") {
-                    model.chooseSourceFiles()
+                MainWindowMenuButton("Choose Source Files…", model: model) {
+                    $0.chooseSourceFiles()
                 }
                 .keyboardShortcut("o", modifiers: [.command, .option])
-                Button("Choose Destination Folder…") {
-                    model.chooseDestinationFolder()
+                MainWindowMenuButton("Choose Destination Folder…", model: model) {
+                    $0.chooseDestinationFolder()
                 }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
-                Button("Batch Sources…") {
-                    model.chooseBatchSources()
-                }
+                BatchSourcesMenuButton(model: model)
                 .keyboardShortcut("b", modifiers: [.command, .shift])
                 Divider()
                 VerifyCustodyCommand()
                 Divider()
                 // ⌘R, not ⌘Return: the Batch Sources window's Start owns
                 // ⌘Return, and one chord must never mean two launches.
-                Button("Start Offload") {
-                    model.startOrExplain()
+                MainWindowMenuButton("Start Offload", model: model) {
+                    $0.startOrExplain()
                 }
                 .keyboardShortcut("r", modifiers: [.command])
                 // One switch for every running transfer: with anything
@@ -133,21 +182,24 @@ struct DumptruckCoreApplication: App {
         // hours, and the sheet held the workbench modal the whole time
         // (Joshua, 2026-09-28). Closing it while a run is in flight asks
         // first (ExistingVerificationView).
-        Window("Verify Existing Custody", id: "verify") {
+        Window("Verify Old Copies", id: "verify") {
             ExistingVerificationView(model: existingVerificationModel)
                 .onAppear {
                     // Every run starts from this window, so wiring here always
                     // precedes the first result.
+                    AppDelegate.verification = existingVerificationModel
                     existingVerificationModel.onSettled = { [weak model = model] folder, summary in
                         model?.recordLaterVerification(folder: folder, summary: summary)
                     }
                 }
+                .textScaled()
         }
         .defaultSize(width: 760, height: 620)
         .windowResizability(.contentMinSize)
 
         Window("Dumptruck Help", id: "help") {
             HelpGuideView()
+                .textScaled()
         }
         .defaultSize(width: 680, height: 760)
         .windowResizability(.contentSize)
@@ -158,6 +210,7 @@ struct DumptruckCoreApplication: App {
         Window("Batch Sources", id: "batch") {
             BatchSourceStagingView(stagingModel: model.batchStagingModel)
                 .environmentObject(model)
+                .textScaled()
         }
         .defaultSize(width: 760, height: 560)
         .windowResizability(.contentMinSize)
@@ -169,9 +222,12 @@ struct DumptruckCoreApplication: App {
         MenuBarExtra(isInserted: $menuBarHUD) {
             MenuBarHUDView()
                 .environmentObject(model)
+                .textScaled()
+                .environmentObject(model.hudTicker)
         } label: {
             MenuBarHUDLabel()
                 .environmentObject(model)
+                .environmentObject(model.hudTicker)
         }
         .menuBarExtraStyle(.window)
     }

@@ -134,6 +134,25 @@ final class MockTransport: WebhookHTTPTransport, @unchecked Sendable {
 
         // Malformed
         require(WebhookEndpointValidator.validate(urlString: "https://foo bar.com") == .failure(.invalidURL), "Malformed spaces URL not rejected")
+
+        // The bearer secret is tied to the server, not the full URL.
+        require(WebhookEndpointValidator.origin(of: "https://Hooks.Example.com/a?x=1") == "https://hooks.example.com:443",
+                "origin lowercases the host and fills in the default port")
+        require(WebhookEndpointValidator.origin(of: "https://hooks.example.com:443/b")
+                    == WebhookEndpointValidator.origin(of: "https://hooks.example.com/c"),
+                "an explicit :443 is the same server as no port")
+        require(WebhookEndpointValidator.origin(of: "http://hooks.example.com/") == nil
+                    && WebhookEndpointValidator.origin(of: "") == nil,
+                "an invalid endpoint has no origin")
+        let saved = "https://old.example:443"
+        require(WebhookEndpointValidator.secretAllowed(savedOrigin: saved, endpoint: "https://old.example/new-path"),
+                "a path change on the same server keeps the secret")
+        require(!WebhookEndpointValidator.secretAllowed(savedOrigin: saved, endpoint: "https://new.example/hook")
+                    && !WebhookEndpointValidator.secretAllowed(savedOrigin: saved, endpoint: "https://old.ex")
+                    && !WebhookEndpointValidator.secretAllowed(savedOrigin: saved, endpoint: "https://old.example:8443/hook"),
+                "a different host or port never gets the saved secret")
+        require(WebhookEndpointValidator.secretAllowed(savedOrigin: "", endpoint: "https://any.example/hook"),
+                "a secret saved before any URL still goes out (and is then bound)")
     }
 
     // MARK: - 2. Secret Store Tests
@@ -289,6 +308,22 @@ final class MockTransport: WebhookHTTPTransport, @unchecked Sendable {
         let p1 = WebhookPayload.from(job: j1)
         require(p1.verdict == Job.Verdict.safeToWipe.displayLine, "Safe to wipe verdict mismatch")
         require(p1.verdict == "VERIFIED · SAFE TO CLEAR", "Exact string mismatch")
+        // A SAFE claim that is no longer current still sends its completion,
+        // as VERIFIED with safe_to_wipe false (K200).
+        let withheld = WebhookPayload.from(job: j1, withheldSafe: true)
+        require(withheld.verdict == "VERIFIED" && !withheld.safeToWipe && withheld.fullyVerified,
+                "a withheld SAFE goes out as VERIFIED, not safe to wipe")
+        require(withheld.counts == p1.counts && withheld.jobID == p1.jobID,
+                "a withheld SAFE keeps the job and its counts")
+        // Withheld because a copy changed: the words say keep the card.
+        let j1changed = Job(label: "J1C", sourcePath: "/s", destinations: ["/d"])
+        j1changed.phase = .done
+        j1changed.fullyVerified = true
+        j1changed.safeToWipe = true
+        j1changed.withdrawDestinationAuthority("destination d changed after verification")
+        let withheldChanged = WebhookPayload.from(job: j1changed, withheldSafe: true)
+        require(withheldChanged.verdict == VerdictBadge.attentionLine && !withheldChanged.safeToWipe,
+                "a SAFE withheld for a changed copy must say keep the card: \(withheldChanged.verdict)")
 
         // Verified keep card
         let j2 = Job(label: "J2", sourcePath: "/s", destinations: ["/d"])
@@ -313,6 +348,22 @@ final class MockTransport: WebhookHTTPTransport, @unchecked Sendable {
         let p4 = WebhookPayload.from(job: j4)
         require(p4.verdict == Job.Verdict.failed.displayLine, "Failed verdict mismatch")
         require(p4.verdict == "FAILED · KEEP CARD", "Exact string mismatch")
+
+        // Stopped by the operator: the badge line, as in the window
+        let stopped = Job(label: "J4s", sourcePath: "/s", destinations: ["/d"])
+        stopped.phase = .failed
+        stopped.stopRequested = true
+        let pStopped = WebhookPayload.from(job: stopped)
+        require(pStopped.verdict == VerdictBadge.stoppedLine,
+                "an operator Stop reads STOPPED, not FAILED: \(pStopped.verdict)")
+        require(pStopped.phase == JobPhase.failed.rawValue && !pStopped.safeToWipe && !pStopped.fullyVerified,
+                "a stopped job keeps its phase and booleans")
+        let stoppedWithFailures = Job(label: "J4f", sourcePath: "/s", destinations: ["/d"])
+        stoppedWithFailures.phase = .failed
+        stoppedWithFailures.stopRequested = true
+        stoppedWithFailures.filesFailed = 1
+        require(WebhookPayload.from(job: stoppedWithFailures).verdict == "FAILED · KEEP CARD",
+                "a stop with failed files still reads FAILED")
 
         // Refused
         let j5 = Job(label: "J5", sourcePath: "/s", destinations: ["/d"])
@@ -538,6 +589,35 @@ final class MockTransport: WebhookHTTPTransport, @unchecked Sendable {
         default:
             fatalError("401 should return .failed")
         }
+
+        // 308 redirect: refused on purpose, and the warning says so
+        let mock308 = MockTransport { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 308,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Location": "https://elsewhere.example/hook"]
+            )!
+            return (Data(), response)
+        }
+        let result308 = await WebhookNotificationService(transport: mock308).deliver(
+            payload: payload,
+            endpointURLString: "https://webhook.site/test-123",
+            bearerSecret: nil
+        )
+        switch result308 {
+        case .failed(let warning):
+            require(warning.contains("308") && warning.contains("redirects are not followed"),
+                    "a redirect warning should say redirects are refused: \(warning)")
+        default:
+            fatalError("308 should return .failed")
+        }
+
+        // Send Test's payload can never read as a cleared card
+        let testJSON = try JSONSerialization.jsonObject(with: WebhookPayload.test.encodeJSON()) as? [String: Any]
+        require(testJSON?["safe_to_wipe"] as? Bool == false && testJSON?["fully_verified"] as? Bool == false
+                    && testJSON?["verdict"] as? String == "TEST",
+                "the test payload is marked TEST and is never safe to wipe: \(String(describing: testJSON))")
     }
 
     // MARK: - 9. Secret Redaction & Bounded Diagnostics

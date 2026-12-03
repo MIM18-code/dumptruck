@@ -96,7 +96,11 @@ cleanup() {
     rm -rf "$LOCK"
 }
 trap cleanup EXIT
-rm -rf "$BACKUP"
+# A backup with no canonical app survived a crash between the two publish
+# renames below. It is the only good bundle, so put it back instead of deleting it.
+if [ -d "$BACKUP" ]; then
+    if [ -e "$APP" ]; then rm -rf "$BACKUP"; else mv "$BACKUP" "$APP"; fi
+fi
 mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
 cp .build/release/Dumptruck "$STAGE/Contents/MacOS/Dumptruck"
 mkdir -p "$STAGE/Contents/Resources/legal"
@@ -104,6 +108,15 @@ for document in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do
     cp "../$document" "$STAGE/Contents/Resources/legal/"
 done
 cp -R ../LICENSES "$STAGE/Contents/Resources/legal/"
+
+# Which build this is. The update notice uses it so a private build never
+# points at the public disk image. Public is the default because the public
+# Homebrew formula runs this script with no environment.
+BUILD_CHANNEL="${DUMPTRUCK_BUILD_CHANNEL:-public}"
+case "$BUILD_CHANNEL" in
+    private|public) ;;
+    *) echo "DUMPTRUCK_BUILD_CHANNEL must be private or public, not '$BUILD_CHANNEL'" >&2; exit 1 ;;
+esac
 
 cat > "$STAGE/Contents/Info.plist" << PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -116,14 +129,17 @@ cat > "$STAGE/Contents/Info.plist" << PLIST
     <key>CFBundleDisplayName</key><string>Dumptruck</string>
     <key>CFBundleShortVersionString</key><string>$APP_VERSION</string>
     <key>CFBundleVersion</key><string>$APP_BUILD</string>
+    <key>DumptruckChannel</key><string>$BUILD_CHANNEL</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
-    <key>NSHumanReadableCopyright</key><string>MindInMotion</string>
+    <key>NSHumanReadableCopyright</key><string>Copyright 2026 MindInMotion LLC and Dumptruck contributors.</string>
     <key>NSRemovableVolumesUsageDescription</key><string>Dumptruck reads camera cards and writes verified copies to your backup drives.</string>
     <key>NSDesktopFolderUsageDescription</key><string>Needed only if you pick a Desktop folder as a source or destination.</string>
     <key>NSDocumentsFolderUsageDescription</key><string>Needed only if you pick a Documents folder as a source or destination.</string>
+    <key>NSNetworkVolumesUsageDescription</key><string>Needed only if you pick a network share as a source or destination.</string>
+    <key>NSDownloadsFolderUsageDescription</key><string>Needed only if you pick a Downloads folder as a source or destination.</string>
     <!-- The Connected shelf drags a selection as this type (ShelfDragPayload
          in SourcesRail.swift). A Transferable content type the bundle does
          not export is logged as undeclared and the drop never decodes, so

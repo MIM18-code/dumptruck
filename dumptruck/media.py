@@ -518,15 +518,13 @@ def probe_art(path, fallback_info=None, want_thumbnail=True):
 
 
 def _braw_handler(path, _fallback, want_thumbnail):
-    if not want_thumbnail:
-        return ({
-            "probe": {
-                "duration_s": 0.0, "container": "braw",
-                "timecode": None, "video": None, "audio": None,
-            },
-            "thumbs": [],
-        }, None)
-    return probe_braw(path)
+    # The BRAW helper has no metadata-only mode, so it always decodes one
+    # frame. With thumbnails off we still run it for format, TC and
+    # duration and drop the picture.
+    entry, error = probe_braw(path)
+    if entry is not None and not want_thumbnail:
+        entry = {**entry, "thumbs": []}
+    return entry, error
 
 
 def _r3d_handler(path, _fallback, want_thumbnail):

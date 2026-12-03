@@ -220,6 +220,12 @@ public enum BatchCardNaming {
         }
         return keys
     }
+
+    /// True when a spelling of `inner` sits below a spelling of `outer`.
+    /// The "/" keeps "A001_2" from reading as inside "A001".
+    static func isInside(_ inner: Set<String>, _ outer: Set<String>) -> Bool {
+        inner.contains { key in outer.contains { key.hasPrefix($0 + "/") } }
+    }
 }
 
 /// Picks every card's folder name in a batch. The caller does the disk
@@ -440,6 +446,10 @@ public struct BatchSourceStagingOptions: Sendable {
     /// (Joshua, 2026-09-28).
     public let timeoutSeconds: TimeInterval
     public let perCandidateTimeoutSeconds: TimeInterval
+    /// How long one card's read may take before that card alone is refused
+    /// with Re-check, so the rest of the batch goes on. Nil: no per-card
+    /// limit, only the whole-batch deadline.
+    public let cardInspectionTimeoutSeconds: TimeInterval?
     public let disallowExistingDestinationLanes: Bool
     public let maxInspectionBytes: Int
     public let maxMetadataStringLength: Int
@@ -452,6 +462,7 @@ public struct BatchSourceStagingOptions: Sendable {
         expectedProtocolVersion: Int = 3,
         timeoutSeconds: TimeInterval = 15.0,
         perCandidateTimeoutSeconds: TimeInterval = 15.0,
+        cardInspectionTimeoutSeconds: TimeInterval? = nil,
         disallowExistingDestinationLanes: Bool = true,
         maxInspectionBytes: Int = 4 * 1024 * 1024,
         maxMetadataStringLength: Int = 1024,
@@ -463,6 +474,7 @@ public struct BatchSourceStagingOptions: Sendable {
         self.expectedProtocolVersion = expectedProtocolVersion
         self.timeoutSeconds = timeoutSeconds
         self.perCandidateTimeoutSeconds = perCandidateTimeoutSeconds
+        self.cardInspectionTimeoutSeconds = cardInspectionTimeoutSeconds
         self.disallowExistingDestinationLanes = disallowExistingDestinationLanes
         self.maxInspectionBytes = maxInspectionBytes
         self.maxMetadataStringLength = maxMetadataStringLength
@@ -791,6 +803,8 @@ public final class BatchSourceStagingCore: Sendable {
             let verified: VerifiedSource
             let inspection: BatchInspectionResult
             let safeLabel: String
+            /// True when cleaning changed the engine's name.
+            var nameWasCleaned = false
         }
 
         var inspectedItems: [InspectedItem] = []
@@ -799,7 +813,27 @@ public final class BatchSourceStagingCore: Sendable {
             try Task.checkCancellation()
             let inspectionResult: BatchInspectionResult
             do {
-                inspectionResult = try await inspector.inspect(sourcePath: item.normalizedPath, pin: item.pin)
+                if let allowance = options.cardInspectionTimeoutSeconds {
+                    // One slow card is refused on its own row instead of
+                    // timing out the whole batch with no card named.
+                    let path = item.normalizedPath
+                    let pin = item.pin
+                    inspectionResult = try await withThrowingTaskGroup(of: BatchInspectionResult.self) { group in
+                        group.addTask { try await self.inspector.inspect(sourcePath: path, pin: pin) }
+                        group.addTask {
+                            try await Task.sleep(nanoseconds: UInt64(allowance * 1_000_000_000))
+                            throw BatchSourceStagingError.inspectionFailed(
+                                path: path, message: "took too long to read; press Re-check")
+                        }
+                        guard let first = try await group.next() else {
+                            throw BatchSourceStagingError.cancelled
+                        }
+                        group.cancelAll()
+                        return first
+                    }
+                } else {
+                    inspectionResult = try await inspector.inspect(sourcePath: item.normalizedPath, pin: item.pin)
+                }
             } catch let error as BatchSourceStagingError {
                 throw error
             } catch {
@@ -858,12 +892,17 @@ public final class BatchSourceStagingCore: Sendable {
             // of one camera model mount with one default name, and one throw
             // here refused every card with no way to rename out of it
             // (Joshua, 2026-09-28). Step I names each card instead.
-            let safeLabel = try sanitizeAndValidateLabel(candidateLabel, forPath: item.normalizedPath)
+            // The bench field's rule (CardLabelRules.cleaned): a folder named
+            // 11/09/26 in Finder (POSIX 11:09:26) becomes 11-09-26 instead of
+            // refusing every card in the batch.
+            let cleanedLabel = CardLabelRules.cleaned(candidateLabel)
+            let safeLabel = try sanitizeAndValidateLabel(cleanedLabel, forPath: item.normalizedPath)
 
             inspectedItems.append(InspectedItem(
                 verified: item,
                 inspection: inspectionResult,
-                safeLabel: safeLabel
+                safeLabel: safeLabel,
+                nameWasCleaned: cleanedLabel != candidateLabel
             ))
         }
 
@@ -881,7 +920,10 @@ public final class BatchSourceStagingCore: Sendable {
                 source: item.verified.normalizedPath,
                 displayName: (item.verified.normalizedPath as NSString).lastPathComponent,
                 label: item.safeLabel,
-                fixed: item.inspection.metadata.isKnownCard)
+                // A known card whose name had to be cleaned is no longer
+                // carrying its own recorded name, so it does not claim that
+                // name ahead of the other cards.
+                fixed: item.inspection.metadata.isKnownCard && !item.nameWasCleaned)
         }
         var allocator = BatchLabelAllocator(entries: entries, maxLabelLength: options.maxLabelLength)
         while let request = allocator.nextRequest() {
@@ -1346,6 +1388,7 @@ public final class StandardBatchSourceInspector: BatchSourceInspector, @unchecke
                 message: "inspection field last_offload was invalid"
             )
         }
+        var warningCount = 0
         if let value = dict["warnings"], !(value is NSNull) {
             guard let warnings = value as? [String],
                   warnings.count <= maxListCount,
@@ -1355,6 +1398,7 @@ public final class StandardBatchSourceInspector: BatchSourceInspector, @unchecke
                     message: "inspection field warnings exceeded the allowed bound"
                 )
             }
+            warningCount = warnings.count
         }
 
         // Required fields are deliberately read even though some are only
@@ -1365,7 +1409,7 @@ public final class StandardBatchSourceInspector: BatchSourceInspector, @unchecke
         let formatName = try requiredString("format_name")
         let suggestedLabel = try requiredString("suggested_label")
         _ = try requiredBool("known")
-        _ = try requiredBool("ambiguous")
+        let ambiguous = try requiredBool("ambiguous")
         let mounts = try requiredNonNegativeInt("mounts")
         // The card's record id. Older engines leave it out; absent and null
         // both mean no record.
@@ -1383,6 +1427,8 @@ public final class StandardBatchSourceInspector: BatchSourceInspector, @unchecke
                 "reel_name": try nullableString("reel_name") ?? "",
                 "known": String(try requiredBool("known")),
                 "mounts": String(mounts),
+                "ambiguous": String(ambiguous),
+                "skipped_items": String(warningCount),
                 "previous_destinations_count": String(previous.count)
             ],
             // Kept whole: it is how a known card's existing folder is told
@@ -1528,7 +1574,8 @@ private final class BatchInspectionProcessState: @unchecked Sendable {
             finish(continuation: continuation, result: .failure(
                 BatchSourceStagingError.inspectionFailed(
                     path: sourcePath,
-                    message: "engine inspection exited unsuccessfully"
+                    message: AppModel.inspectionRefusalReason(output.data, exitStatus: exitStatus)
+                        ?? "engine inspection exited unsuccessfully"
                 )))
         }
     }

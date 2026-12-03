@@ -3,8 +3,11 @@ import Darwin
 
 /// The identity of a process that Dumptruck is allowed to terminate during
 /// crash recovery.  A PID is deliberately not part of this value: macOS can
-/// recycle a PID between the crash and the next launch.  The engine path,
-/// working directory, complete argv, and unique run token are all required.
+/// recycle a PID between the crash and the next launch.  The working
+/// directory, complete argv after argv[0], and unique run token are all
+/// required. The executable path is kept for the journal but not compared:
+/// the bundled .venv/bin/python is a shell wrapper that execs the real
+/// interpreter, so the live process never shows that path.
 struct OrphanEngineLaunchIdentity: Equatable {
     let executablePath: String
     let currentDirectory: String
@@ -257,8 +260,8 @@ enum OrphanEngineRecoveryResult: Equatable {
 
 /// Finds and terminates exactly one orphan engine. Recovery is synchronous on
 /// app launch, before the first Start/queue decision. It never trusts a PID or
-/// a substring match: a process must match the executable, cwd, complete
-/// tokenized argv, module, and unique GUI run ID. TERM is bounded, then KILL is
+/// a substring match: a process must match the cwd, complete tokenized argv
+/// after argv[0], module, and unique GUI run ID. CONT then bounded TERM, then KILL is
 /// attempted only after the same PID birth identity is revalidated.
 struct OrphanEngineRecovery {
     private let inspector: any OrphanEngineProcessInspecting
@@ -279,7 +282,8 @@ struct OrphanEngineRecovery {
         self.killGrace = max(0, killGrace)
     }
 
-    func recover(identity: OrphanEngineLaunchIdentity) -> OrphanEngineRecoveryResult {
+    func recover(identity: OrphanEngineLaunchIdentity,
+                 otherLiveIdentities: [OrphanEngineLaunchIdentity] = []) -> OrphanEngineRecoveryResult {
         let processes: [OrphanEngineProcess]
         do {
             processes = try inspector.allProcesses()
@@ -288,7 +292,12 @@ struct OrphanEngineRecovery {
         }
 
         let exact = processes.filter { Self.matches($0, identity: identity) }
-        let engineLike = processes.filter { Self.isEngineLike($0, identity: identity) }
+        // An engine that exactly matches another live journal record is that
+        // record's own orphan; its own recovery handles it.
+        let engineLike = processes.filter { process in
+            Self.isEngineLike(process, identity: identity)
+                && !otherLiveIdentities.contains { Self.matches(process, identity: $0) }
+        }
         let sameToken = processes.filter { $0.arguments.contains(identity.runToken) }
         guard exact.count <= 1 else {
             return .blocked("multiple processes matched run \(identity.runToken); no process was signalled")
@@ -306,6 +315,9 @@ struct OrphanEngineRecovery {
             return .noMatchingProcess
         }
 
+        // A paused engine (SIGSTOP) holds SIGTERM pending until it runs again;
+        // SIGCONT to a running process does nothing (same as AppModel.terminateEngine).
+        _ = send(signal: SIGCONT, to: target, identity: identity)
         guard send(signal: SIGTERM, to: target, identity: identity) else {
             return .blocked("the interrupted engine changed identity before SIGTERM; no process was signalled")
         }
@@ -372,26 +384,21 @@ struct OrphanEngineRecovery {
 
     private static func matches(_ process: OrphanEngineProcess,
                                 identity: OrphanEngineLaunchIdentity) -> Bool {
-        canonical(process.executablePath) == canonical(identity.executablePath)
-            && canonical(process.currentDirectory) == canonical(identity.currentDirectory)
+        // argv[0] and the executable are skipped on purpose: the bundled
+        // wrapper and a framework venv both replace them with the interpreter.
+        canonical(process.currentDirectory) == canonical(identity.currentDirectory)
             && process.arguments.count == identity.expectedArguments.count + 1
-            && canonicalArgv(process.arguments, identity: identity)
+            && Array(process.arguments.dropFirst()) == identity.expectedArguments
     }
 
-    private static func canonicalArgv(_ argv: [String],
-                                      identity: OrphanEngineLaunchIdentity) -> Bool {
-        guard let first = argv.first,
-              canonical(first) == canonical(identity.executablePath) else { return false }
-        return Array(argv.dropFirst()) == identity.expectedArguments
-    }
-
-    /// A mismatched process with the same executable/cwd/module is not ours,
+    /// A mismatched process with the same cwd/module is not ours,
     /// but it may be an operator-started transfer. Treating it as "no orphan"
     /// would permit concurrent writes during recovery, so it blocks visibly.
+    /// Processes that exactly match another live journal record are left out
+    /// by recover(), so parallel jobs from one crash do not block each other.
     private static func isEngineLike(_ process: OrphanEngineProcess,
                                      identity: OrphanEngineLaunchIdentity) -> Bool {
-        guard canonical(process.executablePath) == canonical(identity.executablePath),
-              canonical(process.currentDirectory) == canonical(identity.currentDirectory)
+        guard canonical(process.currentDirectory) == canonical(identity.currentDirectory)
         else { return false }
         let args = process.arguments
         guard let moduleIndex = args.firstIndex(of: "-m"),

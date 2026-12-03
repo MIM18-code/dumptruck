@@ -17,7 +17,10 @@ struct ConnectedShelf: View {
     @State private var selectionAnchor: String?
     @State private var tileFrames: [String: CGRect] = [:]
     @State private var sectionTileFrames: [String: CGRect] = [:]
+    @State private var shelfViewport: CGRect = .zero
     @State private var dropTargeted = false
+    /// The eject-all button, so each card it could not eject says why there.
+    @State private var ejectAllControl = UUID()
 
     private struct ShelfEntry: Identifiable {
         let endpoint: Endpoint
@@ -27,22 +30,23 @@ struct ConnectedShelf: View {
     }
 
     private var entries: [ShelfEntry] {
-        // Same running-job exclusions the rails' AVAILABLE sections used:
-        // an exact running source is not offerable as a source; a drive a
-        // running job is writing into is not offerable as a destination.
+        // A path a running transfer reads or writes is offered in neither
+        // role, the same overlap assignmentBlockedReason refuses, so the
+        // shelf never shows a button that can only be refused.
         // Snapshots, not the computed lists: candidate computation resolves
         // symlinks and must stay off the render path (codex review F5). The
-        // running-job filters below are pure string work.
+        // running-job filter below is pure string work.
         let runningJobs = model.jobs.filter { $0.isRunning }
-        let sourceEligible = model.sourceCandidatesSnapshot.filter { c in
-            !runningJobs.contains { $0.sourcePath == c.path }
-        }
-        let destEligible = model.destinationCandidatesSnapshot.filter { c in
-            !runningJobs.contains { job in
+        func usedByRunningJob(_ c: Endpoint) -> Bool {
+            runningJobs.contains { job in
                 // Lexical only: this runs from body (codex verify F2).
-                job.destinations.contains { pathIsAtOrInsideLexically($0, root: c.path) }
+                ([job.sourcePath] + job.destinations).contains {
+                    pathIsAtOrInsideLexically($0, root: c.path) || pathIsAtOrInsideLexically(c.path, root: $0)
+                }
             }
         }
+        let sourceEligible = model.sourceCandidatesSnapshot.filter { !usedByRunningJob($0) }
+        let destEligible = model.destinationCandidatesSnapshot.filter { !usedByRunningJob($0) }
         let srcPaths = Set(sourceEligible.map(\.path))
         let dstPaths = Set(destEligible.map(\.path))
         var seen = Set<String>()
@@ -96,12 +100,12 @@ struct ConnectedShelf: View {
                             // The pile at wrap: every card a settled job
                             // read and one-click eject already allows.
                             Button {
-                                model.ejectDumpedCards()
+                                model.ejectDumpedCards(from: ejectAllControl)
                                 Haptics.alignment()
                             } label: {
                                 Label(dumped.count == 1
-                                      ? "Eject dumped card"
-                                      : "Eject \(dumped.count) dumped cards",
+                                      ? "Eject Verified Card"
+                                      : "Eject \(dumped.count) Verified Cards",
                                       systemImage: "eject")
                                     .font(.caption)
                             }
@@ -109,8 +113,30 @@ struct ConnectedShelf: View {
                             .controlSize(.small)
                             .help("Eject every card whose offload is verified: "
                                   + dumped.map(\.name).joined(separator: ", "))
-                            .accessibilityLabel(dumped.count == 1 ? "Eject dumped card"
-                                                : "Eject \(dumped.count) dumped cards")
+                            .accessibilityLabel(dumped.count == 1 ? "Eject Verified Card"
+                                                : "Eject \(dumped.count) Verified Cards")
+                            // A card it could not eject says why on this
+                            // button, not only in the window banner.
+                            .popover(isPresented: Binding(
+                                get: { !model.ejectRefusals(initiatedBy: ejectAllControl).isEmpty },
+                                set: { if !$0 {
+                                    for r in model.ejectRefusals(initiatedBy: ejectAllControl) {
+                                        model.dismissEjectRefusal(r.volume)
+                                    }
+                                } }),
+                                     arrowEdge: .bottom) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    ForEach(model.ejectRefusals(initiatedBy: ejectAllControl), id: \.volume.id) { r in
+                                        Label("\(r.volume.name) was not ejected: \(r.reason)",
+                                              systemImage: "eject.circle")
+                                    }
+                                }
+                                .font(.callout)
+                                .foregroundStyle(Semantics.dangerText)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: 300, alignment: .leading)
+                                .padding(12)
+                            }
                         }
                         Spacer()
                         if !selection.isEmpty {
@@ -136,7 +162,8 @@ struct ConnectedShelf: View {
                                           canDestination: entry.canDestination,
                                           isSelected: selection.contains(entry.id),
                                           forceEjectTarget: $forceEjectTarget,
-                                          stage: { stage(entry.id, as: $0, entries: entries) })
+                                          stage: { stage(entry.id, as: $0, entries: entries) },
+                                          toggleSelection: { toggle(entry.id) })
                                     .contentShape(Rectangle())
                                     // Drag first, click second. An exclusive
                                     // tap gesture applied before .draggable
@@ -185,8 +212,11 @@ struct ConnectedShelf: View {
                     .frame(height: shelfHeight(count: entries.count))
                     .background(GeometryReader { geometry in
                         Color.clear.preference(key: ConnectedShelfWidthKey.self, value: geometry.size.width)
+                            .preference(key: ConnectedShelfViewportKey.self,
+                                        value: geometry.frame(in: .named("ConnectedShelfSection")))
                     })
                     .onPreferenceChange(ConnectedShelfWidthKey.self) { shelfWidth = $0 }
+                    .onPreferenceChange(ConnectedShelfViewportKey.self) { shelfViewport = $0 }
                     }
 
                 }
@@ -198,7 +228,9 @@ struct ConnectedShelf: View {
                 // 2026-10-12). This surface covers the rest of the shelf.
                 .background {
                     if !entries.isEmpty {
-                        ConnectedShelfInteraction(paths: entries.map(\.id), frames: sectionTileFrames,
+                        ConnectedShelfInteraction(paths: entries.map(\.id),
+                                                  frames: ConnectedShelfInteraction.visibleFrames(
+                                                      sectionTileFrames, in: shelfViewport),
                                                   selection: $selection)
                     }
                 }
@@ -219,10 +251,17 @@ struct ConnectedShelf: View {
                 .dropDestination(for: ShelfDragPayload.self) { items, _ in
                     let paths = items.flatMap(\.paths)
                     guard !paths.isEmpty else { return false }
+                    // A card in a running transfer stays on its rail; say
+                    // why instead of letting the drag bounce silently.
+                    let held = model.pathsHeldByRunningTransfer(paths)
                     let released = RailMotion.run(reduceMotion: reduceMotion) {
                         model.releaseStaged(paths)
                     }
-                    if released { Haptics.alignment() } else { Haptics.level() }
+                    if let first = held.first {
+                        model.lastSetupError = "\(model.endpointDisplayName(first)) is in a running transfer. "
+                            + "It stays on its rail until the copy ends."
+                    }
+                    if released && held.isEmpty { Haptics.alignment() } else { Haptics.level() }
                     return released
                 } isTargeted: { targeted in
                     withAnimation(.easeOut(duration: 0.14)) { dropTargeted = targeted }
@@ -241,12 +280,18 @@ struct ConnectedShelf: View {
             let range = Set(paths[min(a, b)...max(a, b)])
             selection = modifiers.contains(.command) ? selection.union(range) : range
         } else if modifiers.contains(.command) {
-            if !selection.insert(path).inserted { selection.remove(path) }
-            selectionAnchor = path
+            toggle(path)
         } else {
             selection = [path]
             selectionAnchor = path
         }
+    }
+
+    /// Command-click, also offered to VoiceOver as a Select action so a
+    /// group can be built without a mouse.
+    private func toggle(_ path: String) {
+        if !selection.insert(path).inserted { selection.remove(path) }
+        selectionAnchor = path
     }
 
     private func shelfHeight(count: Int) -> CGFloat {
@@ -265,13 +310,20 @@ struct ConnectedShelf: View {
             case .destination: return model.assignDroppedDestinations(paths)
             }
         }
-        if landed { Haptics.alignment() } else { Haptics.level() }
+        if landed { Haptics.alignment() } else { Haptics.level(); model.setupRefusalPlace = .shelfTile(path) }
     }
 }
 
 private struct ConnectedShelfWidthKey: PreferenceKey {
     static let defaultValue: CGFloat = 600
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+/// The visible shelf, in the section's space, so the header marquee only
+/// reaches tiles on screen.
+private struct ConnectedShelfViewportKey: PreferenceKey {
+    static let defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
 }
 
 /// A drive or folder with staging buttons and a selection outline.
@@ -283,6 +335,7 @@ private struct ShelfTile: View {
     let isSelected: Bool
     @Binding var forceEjectTarget: Volume?
     let stage: (EndpointRole) -> Void
+    let toggleSelection: () -> Void
 
     /// Folder endpoints have no volume of their own.
     private var volume: Volume? {
@@ -309,6 +362,7 @@ private struct ShelfTile: View {
                 Text(displayName)
                     .font(.callout.weight(.medium))
                     .lineLimit(1).truncationMode(.middle)
+                    .help(displayName + "\n" + endpoint.path)
                 Spacer()
                 if let cap = capacity {
                     Text("\(bytesString(cap.free)) free")
@@ -345,6 +399,7 @@ private struct ShelfTile: View {
                     .accessibilityLabel("Choose a folder or files inside \(displayName)")
                 }
             }
+            SetupRefusalLine(place: .shelfTile(endpoint.path))
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
         .background(.background.secondary, in: .rect(cornerRadius: 8))
@@ -355,6 +410,7 @@ private struct ShelfTile: View {
             .strokeBorder(isSelected ? Color.accentColor : Color(nsColor: .separatorColor),
                           lineWidth: isSelected ? 2 : 1))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityAction(named: isSelected ? "Deselect" : "Select") { toggleSelection() }
         .contextMenu {
             if endpoint.kind == .volume {
                 folderInsideItems
@@ -370,15 +426,15 @@ private struct ShelfTile: View {
     private var folderInsideItems: some View {
         if canSource {
             Button("Choose Source Folder Inside…") {
-                model.chooseFolder(inside: endpoint.path, as: .source)
+                model.anchoringSetupRefusal(at: .shelfTile(endpoint.path)) { model.chooseFolder(inside: endpoint.path, as: .source) }
             }
             Button("Choose Source Files Inside…") {
-                model.chooseSourceFiles(inside: endpoint.path)
+                model.anchoringSetupRefusal(at: .shelfTile(endpoint.path)) { model.chooseSourceFiles(inside: endpoint.path) }
             }
         }
         if canDestination {
             Button("Choose Destination Folder Inside…") {
-                model.chooseFolder(inside: endpoint.path, as: .destination)
+                model.anchoringSetupRefusal(at: .shelfTile(endpoint.path)) { model.chooseFolder(inside: endpoint.path, as: .destination) }
             }
         }
     }

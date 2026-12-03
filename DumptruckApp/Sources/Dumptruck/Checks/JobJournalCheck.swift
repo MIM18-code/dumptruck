@@ -38,6 +38,7 @@ job.bytesFinished = 25
 let cardRoot = (plan.destinations[0] as NSString).appendingPathComponent("CARD")
 job.laneRoots = [cardRoot]
 job.recordDestinationStatus(root: cardRoot, status: "verified", bytes: 25)
+job.sourceReadCount = 1
 require(journal.save(records: [JobJournalRecord(job: job, plan: plan)]).isSuccess,
         "initial journal save failed")
 
@@ -138,6 +139,42 @@ let nestedResult = nestedJournal.save(records: [JobJournalRecord(job: nested, pl
 require(nestedResult.isSuccess,
         "nested-folder terminal journal save failed: \(nestedJournal.failure ?? "unknown")")
 
+// The SAFE guard is the only thing between a hand-edited or older journal and
+// a restored SAFE TO CLEAR, so each clause must reject on its own. The baseline
+// proves the fixture passes every other shape rule first.
+require(JobJournal.recordShapeIsValid(JobJournalRecord(job: nested, plan: nestedPlan)),
+        "baseline SAFE fixture is invalid")
+func requireSafeVariantRejected(_ name: String) {
+    let record = JobJournalRecord(job: nested, plan: nestedPlan)
+    require(!JobJournal.recordShapeIsValid(record), "SAFE record with \(name) was accepted")
+    let guardJournal = JobJournal(url: root.appendingPathComponent("safe-guard-\(name).json"))
+    require(guardJournal.save(records: [record]).isFailure && guardJournal.isHealthy,
+            "SAFE record with \(name) saved")
+}
+nested.physicalDevices = 1
+requireSafeVariantRejected("one-device")
+nested.physicalDevices = 2
+nested.wipeBlockers = ["x"]
+requireSafeVariantRejected("blocker")
+nested.wipeBlockers = []
+nested.stopRequested = true
+requireSafeVariantRejected("stop")
+nested.stopRequested = false
+nested.sourceMutatedAfterStart = true
+requireSafeVariantRejected("mutated")
+nested.sourceMutatedAfterStart = false
+nested.filesFailed = 1
+requireSafeVariantRejected("failed-file")
+nested.filesFailed = 0
+nested.fullyVerified = false
+requireSafeVariantRejected("unverified")
+nested.fullyVerified = true
+nested.phase = .failed
+requireSafeVariantRejected("failed-phase")
+nested.phase = .done
+require(JobJournal.recordShapeIsValid(JobJournalRecord(job: nested, plan: nestedPlan)),
+        "SAFE fixture was not restored after the guard checks")
+
 switch journal.load() {
 case .loaded(let document):
     require(document.schema == JobJournalSchema.current, "schema was not persisted")
@@ -146,8 +183,27 @@ case .loaded(let document):
             "mirrored folder was not frozen")
     require(document.records[0].destinationSummary[cardRoot]?.filesVerified == 1,
             "lane summary was not persisted")
+    require(document.records[0].sourceReadCount == 1, "source read count was not persisted")
 default:
     fatalError("valid journal did not load")
+}
+
+// A journal written before the read count existed must still load, with the
+// count unknown rather than guessed.
+let noReadCountURL = root.appendingPathComponent("no-read-count.json")
+var noReadCountObject = try JSONSerialization.jsonObject(
+    with: Data(contentsOf: journalURL)) as! [String: Any]
+var noReadCountRecords = noReadCountObject["records"] as! [[String: Any]]
+require(noReadCountRecords[0].removeValue(forKey: "sourceReadCount") != nil,
+        "fixture did not write sourceReadCount")
+noReadCountObject["records"] = noReadCountRecords
+try JSONSerialization.data(withJSONObject: noReadCountObject).write(to: noReadCountURL)
+switch JobJournal(url: noReadCountURL).load() {
+case .loaded(let document):
+    require(document.records[0].sourceReadCount == nil,
+            "an old journal invented a source read count")
+default:
+    fatalError("a journal without sourceReadCount did not load")
 }
 
 // A journal record is not trusted merely because its top-level fields decode:
@@ -272,6 +328,18 @@ require(!pathIsAtOrInsideLexically("/Volumes/CARD2", root: "/Volumes/CARD"),
         "lexical helper matched across a component boundary")
 require(!pathIsAtOrInsideLexically("/Volumes/CARD", root: "/Volumes/CARD/DCIM"),
         "lexical helper inverted containment")
+require(pathIsAtOrInsideLexically("/Volumes/SHRED/Show/A001", root: "/Volumes/SHRED")
+            && !pathIsAtOrInsideLexically("/Volumes/SHRED/Show/A001", root: "/Volumes/SHRED2"),
+        "lexical helper mismatched a lane root against its volume")
+// Render paths must not resolve symlinks: a stalled mount froze the window
+// through them (K043). Scan the view sources for the resolving helper.
+let viewsDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    .deletingLastPathComponent().appendingPathComponent("Views")
+for name in ["FlowColumn.swift", "DestinationsRail.swift", "SourcesRail.swift"] {
+    let text = try String(contentsOf: viewsDir.appendingPathComponent(name), encoding: .utf8)
+    require(!text.contains("pathIsAtOrInside("),
+            "\(name) calls the symlink-resolving pathIsAtOrInside from a view")
+}
 
 // Drop-path ingress: canonical and noncanonical spellings of one item must
 // collapse to a single canonical path, order preserved (codex verify
@@ -299,13 +367,36 @@ require(liveCapJournal.save(records: [
     JobJournalRecord(job: older, plan: nil)
 ]).isSuccess, "live-record cap save failed")
 if case .loaded(let liveDocument) = liveCapJournal.load() {
-    require(liveDocument.records.count == 2,
-            "history cap evicted a live record")
-    require(liveDocument.records.allSatisfy {
+    let liveKept = liveDocument.records.filter {
         $0.phase == JobPhase.queued.rawValue || $0.phase == JobPhase.copying.rawValue
-    }, "history cap retained terminal history instead of live records")
+    }
+    require(liveKept.count == 2, "history cap evicted a live record")
+    // One terminal slot is reserved so a just-finished job is never dropped.
+    require(liveDocument.records.count == 3
+            && liveDocument.records.contains(where: { $0.label == "OLD" }),
+            "history cap did not keep exactly the newest terminal record")
 } else {
     fatalError("live-record cap journal did not load")
+}
+
+// A full live queue must not swallow the terminal record a save just
+// committed: the newest terminal record survives, older history does not.
+let reservedURL = root.appendingPathComponent("reserved-terminal.json")
+let reservedJournal = JobJournal(url: reservedURL, historyLimit: 2)
+require(reservedJournal.save(records: [
+    JobJournalRecord(job: liveOne, plan: plan),
+    JobJournalRecord(job: liveTwo, plan: plan),
+    JobJournalRecord(job: older, plan: nil),
+    JobJournalRecord(job: newer, plan: nil)
+]).isSuccess, "reserved-terminal save failed")
+if case .loaded(let reservedDocument) = reservedJournal.load() {
+    require(reservedDocument.records.count == 3,
+            "full live queue kept \(reservedDocument.records.count) records, expected 3")
+    require(reservedDocument.records.contains(where: { $0.label == "NEW" })
+            && !reservedDocument.records.contains(where: { $0.label == "OLD" }),
+            "full live queue dropped the newest terminal record")
+} else {
+    fatalError("reserved-terminal journal did not load")
 }
 
 // Corruption and future schemas are visible and never overwritten.

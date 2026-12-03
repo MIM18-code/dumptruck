@@ -36,9 +36,95 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
                 "finished job must show every byte: \(shown)")
     }
 
+    /// job_done carries only the first errors of a large failing card; the
+    /// app says how many more the receipt holds.
+    @MainActor
+    static func checkCappedJobDoneSaysHowManyMore() {
+        let job = Job(label: "CAPPED", sourcePath: "/tmp/capped-card",
+                      destinations: ["/tmp/capped-a"])
+        require(AppModel.apply(event: ["event": "job_done", "fully_verified": false,
+                                       "errors": ["A.mov failed", "B.mov failed"],
+                                       "errors_total": 5000,
+                                       "warnings": ["W1"], "warnings_total": 3], to: job),
+                "capped job_done was rejected")
+        let texts = job.messages.map(\.text)
+        require(texts.contains("4998 more errors are listed in the receipt.")
+                    && texts.contains("2 more warnings are listed in the receipt."),
+                "capped job_done did not say how many more: \(texts)")
+        let plain = Job(label: "PLAIN", sourcePath: "/tmp/plain-card",
+                        destinations: ["/tmp/plain-a"])
+        require(AppModel.apply(event: ["event": "job_done", "fully_verified": false,
+                                       "errors": ["A.mov failed"], "errors_total": 1,
+                                       "warnings": []], to: plain),
+                "uncapped job_done was rejected")
+        require(!plain.messages.contains { $0.text.contains("listed in the receipt") },
+                "an uncapped job_done added a 'more' line")
+    }
+
+    /// A drive that cannot be read back is not a checksum mismatch, and a
+    /// name collision says which of its causes happened.
+    @MainActor
+    static func checkFileProblemLinesNameTheCause() {
+        let readFault = AppModel.fileProblemLine(event: "verification_failed", path: "A.mov",
+                                                 destination: "/d", detail: "Input/output error")
+        require(readFault.contains("couldn't read back") && !readFault.contains("did not match"),
+                "a read-back fault read as a mismatch: \(readFault)")
+        let mismatch = AppModel.fileProblemLine(event: "verification_failed", path: "A.mov",
+                                                destination: "/d", detail: nil)
+        require(mismatch.contains("did not match the card"), "mismatch wording lost: \(mismatch)")
+        let race = AppModel.fileProblemLine(event: "name_collision", path: "A.mov",
+                                            destination: "/d", detail: nil, reason: "race")
+        let unreadable = AppModel.fileProblemLine(event: "name_collision", path: "A.mov",
+                                                  destination: "/d", detail: nil,
+                                                  reason: "unreadable")
+        let noName = AppModel.fileProblemLine(event: "name_collision", path: "A.mov",
+                                              destination: "/d", detail: nil)
+        require(race.contains("appeared there") && unreadable.contains("could not be read")
+                    && noName.contains("could not be saved beside it")
+                    && !race.contains("beside") && !unreadable.contains("beside"),
+                "name collision lines do not match their cause: \([race, unreadable, noName])")
+        let changed = AppModel.fileProblemLine(
+            event: "file_failed", path: "A.mov", destination: nil,
+            detail: "A.mov changed on the card after Dumptruck listed it (still recording, "
+                + "or rewritten by the camera). Run the offload again once the camera is done.")
+        require(changed.hasPrefix("A.mov changed on the card") && !changed.contains("could not be copied"),
+                "a file still changing on the card was not shown as the engine said it: \(changed)")
+    }
+
+    /// The SAFE proof line states the engine's read count, never a fixed
+    /// "read twice": the default run reads the card once (K015).
+    @MainActor
+    static func checkSourceReadCountFromAttestation() {
+        for count in [1, 2, nil] as [Int?] {
+            let job = Job(label: "READS", sourcePath: "/tmp/reads-card",
+                          destinations: ["/tmp/reads-a", "/tmp/reads-b"])
+            var event: [String: Any] = ["event": "attestation", "safe_to_wipe_source": true,
+                                        "safe_to_wipe_blockers": [] as [String],
+                                        "distinct_physical_devices": 2]
+            if let count { event["source_read_count"] = count }
+            require(AppModel.apply(event: event, to: job), "attestation was rejected")
+            require(job.sourceReadCount == count,
+                    "source_read_count \(String(describing: count)) decoded as \(String(describing: job.sourceReadCount))")
+        }
+        let flush = "flushed to media"
+        require(JobHeaderBand.proofLine(devices: 2, readCount: 1, flush: flush)
+                    == "2 physical devices · card read once · flushed to media",
+                "one read was not shown as once")
+        require(JobHeaderBand.proofLine(devices: 2, readCount: 2, flush: flush)
+                    == "2 physical devices · card read twice · flushed to media",
+                "two reads were not shown as twice")
+        for unknown in [nil, 0] as [Int?] {
+            let line = JobHeaderBand.proofLine(devices: 2, readCount: unknown, flush: flush)
+            require(!line.contains("read"), "an unknown read count made a claim: \(line)")
+        }
+    }
+
     @MainActor
     static func run() throws {
         checkOverlapProgressNeverFalls()
+        checkCappedJobDoneSaysHowManyMore()
+        checkFileProblemLinesNameTheCause()
+        checkSourceReadCountFromAttestation()
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("dumptruck-terminal-journal-check-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -146,9 +232,13 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
         require(job.pendingTerminalOk && job.pendingFullyVerified == true
                     && job.pendingSafeToWipe == true,
                 "terminal result was not held as pending")
-        job.fullyVerified = job.pendingFullyVerified ?? false
-        job.safeToWipe = job.pendingSafeToWipe ?? false
-        job.phase = .done
+        // Publish through the real exit-status gate, not a hand copy of it.
+        // These events were applied directly, so mark the handshake as seen.
+        job.sawEngineHello = true
+        job.engineProtocolOK = true
+        require(AppModel.settleTermination(job, exitStatus: 0, uncaughtSignal: false,
+                                           streamFailed: false, stderr: ""),
+                "a clean exit did not settle the pending terminal result")
 
         let journal = JobJournal(url: root.appendingPathComponent("jobs.json"))
         let record = JobJournalRecord(job: job, plan: plan)

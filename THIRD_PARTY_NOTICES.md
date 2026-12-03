@@ -14,7 +14,7 @@ their own licenses. Proprietary camera components are outside the Apache grant.
 | FFmpeg / FFprobe 9.0.1 public candidate build | Separate local-file metadata and thumbnail processes | LGPL-2.1-or-later. Complete source, build script, license texts, and build configuration accompany this build. |
 | FFmpeg / FFprobe 9.0.1 private build | Original full FFmpeg binaries | GPL-enabled upstream build. Private use does not establish clearance to redistribute this binary. |
 | Optional RED and Blackmagic runtimes | Proprietary metadata and thumbnail helpers | Separate camera component terms. Vendor binaries remain outside the open source grant. |
-| ARRI Image SDK 9.1.1 and ARRI MXF library 4.4.16 (private build; public only after ARRI approval) | arri-probe: ARRIRAW and ARRICORE metadata and Rec.709 thumbnails | ARRI Partner Program agreement; runtime bundled inside the app only, notices preserved. `legal/ARRI_COMPONENT_NOTICES.txt` carries the OpenCL, TinyXML, JPEG XS and MXF-library third-party notices. |
+| ARRI Image SDK 9.1.1 and ARRI MXF library 4.4.16 (bundled in the public DMG release builds and the private build; not in the source archive or Homebrew package) | arri-probe: ARRIRAW and ARRICORE metadata and Rec.709 thumbnails | ARRI Partner Program agreement; runtime bundled inside the app only, notices preserved. The Read Me.txt in the DMG states whether the ARRI runtime is bundled. When the ARRI runtime is bundled, `Dumptruck.app/Contents/Resources/legal/cameras/ARRI_COMPONENT_NOTICES.txt` inside the app carries the OpenCL, TinyXML, JPEG XS and MXF-library third-party notices. The file is not part of the source archive. |
 | Apple system frameworks | macOS application and runtime support | Supplied by macOS under Apple's terms. No Apple SDK ships in the source archive. |
 
 ASC provenance is [ascmitc/mhl at commit 0fb61f1](https://github.com/ascmitc/mhl/tree/0fb61f1e4c7c1c3ff422449aa6f091ce0d3b7687).
@@ -47,13 +47,16 @@ Private DMGs require separate GPL compliance review before redistribution.
 ## Camera components
 
 The public source archive does not include SDK helper sources, headers,
-libraries, or confidential SDK documentation. The private candidate builder
-can include compiled RED and Blackmagic helpers and their runtime libraries.
+libraries, or confidential SDK documentation. Private builds, and public DMG
+builds made with `DUMPTRUCK_CAMERA_HELPERS=1`, include compiled RED and
+Blackmagic helpers and their runtime libraries.
 Their component-only terms and Blackmagic third-party notices are in
 `Contents/Resources/legal/cameras/`. Vendor runtime bytes are preserved.
 
 ARRI Reference Tool and REDline integration code remain open source. Their
 separately installed vendor applications are not included. The July 15, 2025
-art-cmd EULA does not grant general redistribution permission. ARRI's Image
-Partner Program agreement or written permission is required before bundling
-ARRI decoding. No vendor endorsement or certification is claimed.
+art-cmd EULA does not grant general redistribution permission. Builds that
+bundle ARRI decoding (arri-probe) do so under ARRI's Image Partner Program
+permission, with ARRI's notices in `Contents/Resources/legal/cameras`. Builds
+without it use a separately installed ARRI Reference Tool. No vendor
+endorsement or certification is claimed.

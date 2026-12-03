@@ -131,7 +131,7 @@ def identity_tests(base):
     # The rename above is remembered, so forcing the collision needs the
     # name spelled out again.
     code, out = cli(env, "offload", src2, d1, d2, "--label", "A001", "--force-label")
-    check("--force-label overrides (operator's call)", code in (0, 1), out[:200])
+    check("--force-label overrides and the copy verifies (operator's call)", code == 0, out[:300])
     check("--force-label says the two cards now share the folder",
           "now share that folder" in out, out[:400])
 
@@ -224,6 +224,51 @@ def recorder_rewrite_tests(base):
     check("a changed take is still not the same card", code == 2 and "REFUSED" in out, out[:400])
 
 
+def camera_index_rewrite_tests(base):
+    """A Sony card rewrites MEDIAPRO.XML after every clip. On a card with
+    few files it used to become an anchor, so the topped-up card was a
+    stranger to its own folder."""
+    print("[camera-rewritten index files]")
+    env = {"DUMPTRUCK_HOME": os.path.join(base, "dthome_sony")}
+    src = os.path.join(base, "SONY_CARD")
+    d1, d2 = os.path.join(base, "SONY_A"), os.path.join(base, "SONY_B")
+    os.makedirs(d1), os.makedirs(d2)
+    m4 = "PRIVATE/M4ROOT"
+    rels = [f"{m4}/STATUS.BIN", f"{m4}/MEDIAPRO.XML"] + [
+        f"{m4}/CLIP/C000{i}.MP4" for i in (1, 2, 3)]
+    for rel in rels:
+        touch(src, rel, 4096)
+    old = time.time() - 3600
+    for rel in rels:
+        os.utime(os.path.join(src, rel), (old, old))
+    code, out = cli(env, "offload", src, d1, d2, "--label", "A001")
+    check("sony card first offload", code == 0, out[:300])
+    # The camera shoots again: a new clip, and MEDIAPRO.XML rewritten.
+    touch(src, f"{m4}/CLIP/C0004.MP4", 4096)
+    touch(src, f"{m4}/MEDIAPRO.XML", 4200)
+    code, out = cli(env, "offload", src, d1, d2)
+    check("topped-up sony card continues into its own folder",
+          code == 0 and "Continuing into existing card folder" in out
+          and os.path.isfile(os.path.join(d1, "A001", m4, "CLIP", "C0004.MP4"))
+          and not os.path.exists(os.path.join(d1, "A001_2")), out[:400])
+    # A record written before media-first anchoring holds MEDIAPRO.XML too.
+    db_path = os.path.join(env["DUMPTRUCK_HOME"], "datasets.json")
+    db = json.load(open(db_path))
+    db["datasets"][-1]["anchors"].append([f"{m4}/MEDIAPRO.XML", 4096, int(old)])
+    json.dump(db, open(db_path, "w"))
+    touch(src, f"{m4}/CLIP/C0005.MP4", 4096)
+    touch(src, f"{m4}/MEDIAPRO.XML", 4300)
+    code, out = cli(env, "offload", src, d1, d2)
+    check("an older record with an index-file anchor still continues",
+          code == 0 and "Continuing into existing card folder" in out
+          and not os.path.exists(os.path.join(d1, "A001_2")), out[:400])
+    # A changed clip still means a different card.
+    with open(os.path.join(src, f"{m4}/CLIP/C0001.MP4"), "ab") as f:
+        f.write(b"y")
+    code, out = cli(env, "offload", src, d1, d2, "--label", "A001")
+    check("a changed clip is still not the same card", code == 2 and "REFUSED" in out, out[:400])
+
+
 def pulled_card_tests(base):
     """A card pulled mid-copy is still itself when it comes back: its retry
     goes into the folder it half-filled (soak pass, 2026-11-12)."""
@@ -267,13 +312,128 @@ def pulled_card_tests(base):
         os.path.isfile(os.path.join(dest, "PULLED/DCIM/100MEDIA", f"C000{i}.MP4")) for i in range(3)))
 
 
+def concurrent_record_tests(base):
+    """Two jobs finishing together must both keep their card records."""
+    print("\n== two jobs record at once ==")
+    env = {"DUMPTRUCK_HOME": os.path.join(base, "home-concurrent")}
+    src = os.path.join(base, "CONCURRENT_CARD")
+    touch(src, "DCIM/100MEDIA/C0001.MP4", 4096)
+    # A slow card scan, as on a real card, gives the other job time to save.
+    snippet = (
+        "import sys, time, types\n"
+        "from dumptruck import cards, identity\n"
+        "identity.volume_uuid = lambda p: None\n"
+        "scan = identity.anchors\n"
+        "identity.anchors = lambda *a: (time.sleep(0.01), scan(*a))[1]\n"
+        "src, tag = sys.argv[1:3]\n"
+        "card = cards.CardInfo('loose', 'Picked files')\n"
+        "result = types.SimpleNamespace(destinations=[], files=[], fully_verified=True)\n"
+        "for i in range(40):\n"
+        "    identity.record_offload(src, f'{tag}{i:03d}', card, result)\n")
+    procs = [subprocess.Popen([sys.executable, "-c", snippet, src, tag], cwd=HERE,
+                              env={**os.environ, **env}, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True) for tag in ("A", "B")]
+    outs = [p.communicate()[0] for p in procs]
+    db = json.load(open(os.path.join(env["DUMPTRUCK_HOME"], "datasets.json")))
+    check("no card record is lost when two jobs save the registry together",
+          all(p.returncode == 0 for p in procs) and len(db["datasets"]) == 80,
+          f"{len(db['datasets'])} of 80 kept; {''.join(outs)[-300:]}")
+
+
+def corrupt_registry_tests(base):
+    """A registry that cannot be read is set aside and the operator is told,
+    through the job's own warnings, since the app hides engine stderr."""
+    print("\n== an unreadable card registry ==")
+    notice = "list of known cards could not be read"
+    for name, bad in (("bad-utf8", b"\xff\xfe{"), ("list", b"[]"),
+                      ("wrong-datasets", b'{"datasets": {}}')):
+        home = os.path.join(base, f"home-corrupt-{name}")
+        os.makedirs(home)
+        env = {"DUMPTRUCK_HOME": home}
+        with open(os.path.join(home, "datasets.json"), "wb") as f:
+            f.write(bad)
+        src = os.path.join(base, f"CORRUPT_{name}")
+        dest = os.path.join(base, f"CORRUPT_DEST_{name}")
+        os.makedirs(dest)
+        touch(src, "DCIM/100MEDIA/C0001.MP4", 4096)
+        code, out = cli(env, "inspect", src)
+        try:
+            info = json.loads(next(line for line in out.splitlines() if line.startswith("{")))
+        except (ValueError, StopIteration):
+            info = {}
+        check(f"inspect survives a {name} registry and says it was reset",
+              code == 0 and notice in (info.get("registry_notice") or "")
+              and not info.get("warnings")  # not counted as an uncopyable item
+              and any(n.startswith("datasets.json.corrupt-") for n in os.listdir(home)),
+              out[-300:])
+        code, out = cli(env, "offload", src, dest, "--json")
+        events = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+        check(f"the next job after a {name} registry warns about the reset",
+              code == 0 and any(e.get("event") == "source_warning" and notice in e.get("message", "")
+                                for e in events), out[-300:])
+        touch(src, "DCIM/100MEDIA/C0002.MP4", 4096)
+        code, out = cli(env, "offload", src, dest, "--json")
+        check(f"the job after that does not repeat it ({name})",
+              code == 0 and notice not in out, out[-300:])
+
+
+def source_release_tests(base):
+    """The public source export refuses a file list that forgets a source file."""
+    print("\n== public source list completeness ==")
+    sys.path.insert(0, os.path.join(HERE, "packaging"))
+    import make_source_release as msr
+    repo = os.path.join(base, "srcrel")
+    touch(repo, "dumptruck/a.py")
+    touch(repo, "DumptruckApp/Sources/X.swift")
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    try:
+        msr.check_complete(repo, {"dumptruck/a.py"})
+        refused, detail = False, ""
+    except ValueError as error:
+        refused, detail = True, str(error)
+    check("source export refuses a forgotten Swift file", refused and "X.swift" in detail, detail)
+    try:
+        msr.check_complete(repo, {"dumptruck/a.py", "DumptruckApp/Sources/X.swift"})
+        refused, detail = False, ""
+    except ValueError as error:
+        refused, detail = True, str(error)
+    check("source export refuses a listed file that is not committed", refused and "not committed" in detail, detail)
+    subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+    try:
+        msr.check_complete(repo, {"dumptruck/a.py", "DumptruckApp/Sources/X.swift"})
+        ok = True
+    except ValueError:
+        ok = False
+    check("source export accepts a complete list", ok)
+
+
+def formula_version_tests():
+    """Both Homebrew formulas name the engine's current version."""
+    print("\n== formula versions ==")
+    from dumptruck import __version__, PROTOCOL_VERSION
+    want_ver = f'version "{__version__}"'
+    want_out = f'dumptruck {__version__} (protocol {PROTOCOL_VERSION})'
+    for rel in ("packaging/dumptruck.rb", "packaging/public/dumptruck.rb"):
+        path = os.path.join(HERE, rel)
+        if not os.path.exists(path):  # an exported tree has no private formula
+            continue
+        text = open(path).read()
+        check(f"{rel} has {want_ver}", want_ver in text)
+        check(f"{rel} test asserts {want_out}", want_out in text)
+
+
 def main():
     base = os.path.realpath(tempfile.mkdtemp(prefix="dumptruck-cards-"))
     print(f"arena: {base}\n")
     detection_tests(base)
     identity_tests(base)
     recorder_rewrite_tests(base)
+    camera_index_rewrite_tests(base)
     pulled_card_tests(base)
+    concurrent_record_tests(base)
+    corrupt_registry_tests(base)
+    source_release_tests(base)
+    formula_version_tests()
     print(f"\n{'='*50}\n{len(PASS)} passed, {len(FAIL)} failed")
     if FAIL:
         print("FAILED:", *FAIL, sep="\n  - ")

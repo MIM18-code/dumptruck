@@ -408,6 +408,26 @@ enum LooseSourceStagingCheck {
             model.jobs = [writing]
             require(named("LIVE", []).label == "LIVE_2",
                     "a folder another transfer in this window is writing counts as taken")
+            // K309: a lane inside a busy card folder is refused, since no
+            // number fixes it; a busy card inside the lane takes the name.
+            let planned = firstName.plan.dests[0] as NSString
+            let outer = Job(label: planned.lastPathComponent, sourcePath: elsewhere,
+                            destinations: [planned.deletingLastPathComponent])
+            outer.phase = .copying
+            model.jobs = [outer]
+            switch model.planUnderFreeName(src: picked, rawRoots: [dest], base: "B001", registry: []) {
+            case .success(let found):
+                fatalError("a lane inside a busy card folder must be refused, got \(found.label)")
+            case .failure(let err):
+                require(err.message.contains("inside \(planned.lastPathComponent)'s card folder"),
+                        "the refusal names the busy card: \(err.message)")
+            }
+            let inner = Job(label: "A001", sourcePath: elsewhere,
+                            destinations: [firstName.plan.dests[0] + "/DAY1"])
+            inner.phase = .copying
+            model.jobs = [inner]
+            require(named("DAY1", []).label == "DAY1_2",
+                    "a busy card inside the lane moves this card to the next number")
             model.jobs = []
         }
         if let savedTemplate { defaults.set(savedTemplate, forKey: Pref.folderTemplate) }

@@ -215,7 +215,7 @@ struct ChecksumPairsView: View {
                 .font(Typo.hint)
                 .foregroundStyle(.secondary)
             Spacer()
-            Button("New deal") { deal() }
+            Button("New Deal") { deal() }
                 .buttonStyle(HoverHighlightButtonStyle())
                 .font(Typo.evidence)
                 .foregroundStyle(Semantics.sourceText)
@@ -262,7 +262,7 @@ struct ChecksumPairsView: View {
 
     private var winOverlay: some View {
         VStack(spacing: 8) {
-            Text("all pairs verified")
+            Text("all pairs matched")
                 .font(.headline)
                 .foregroundStyle(Semantics.successText)
                 .accessibilityAddTraits(.isHeader)
@@ -286,9 +286,9 @@ struct ChecksumPairsView: View {
     /// equals `pairCount` only happens by luck, so advertising it as the target
     /// would set an unreachable bar.
     private var grade: String {
-        if moves <= Self.pairCount * 3 / 2 { return "clean verify" }
-        if moves <= Self.pairCount * 2 { return "passed" }
-        return "re-verify"
+        if moves <= Self.pairCount * 3 / 2 { return "sharp" }
+        if moves <= Self.pairCount * 2 { return "solid" }
+        return "keep practising"
     }
 
     // MARK: Card
@@ -314,7 +314,7 @@ struct ChecksumPairsView: View {
                 Image(systemName: kind.symbol)
                     .font(.system(size: symbolSize, weight: .regular))
                     .foregroundStyle(card.matched ? Semantics.success : Semantics.destination)
-                Text("xxh64 \(card.hex)")
+                Text(card.hex)
                     .font(Typo.hint.weight(.medium).monospaced())
                     .foregroundStyle(.secondary)
             }
@@ -357,7 +357,7 @@ struct ChecksumPairsView: View {
             "row \(index / Self.columns + 1), column \(index % Self.columns + 1)"
             + (showFace ? ", \(kind.label) \(card.hex)" : "")
         )
-        .accessibilityValue(card.matched ? "verified" : (card.faceUp ? "face up" : "face down"))
+        .accessibilityValue(card.matched ? "matched" : (card.faceUp ? "face up" : "face down"))
         .accessibilityAction {
             cursor = index
             focused = true
@@ -488,7 +488,7 @@ struct ChecksumPairsView: View {
             // Assistive speech is NOT gated on Pref.soundEffects: that governs
             // ArcadeSounds, and gating VoiceOver on a sound toggle would
             // re-break the thing this fixes. `post()` is inert with no AT running.
-            announce("pair verified, \(matchedPairs) of \(Self.pairCount)")
+            announce("pair matched, \(matchedPairs) of \(Self.pairCount)")
             if matchedPairs == Self.pairCount {
                 // Read the record BEFORE writing it: comparing against the
                 // already-updated value called a tie a new best.
@@ -541,7 +541,7 @@ struct ChecksumPairsView: View {
                     if Task.isCancelled { return }
                     ArcadeSounds.catchGood.play(volume: 0.5)
                 }
-                announce("all pairs verified in \(moves) moves" + (isNewBest ? ", new best" : ""))
+                announce("all pairs matched in \(moves) moves" + (isNewBest ? ", new best" : ""))
             }
         } else {
             streak = 0
@@ -602,11 +602,11 @@ struct ChecksumPairsView: View {
         guard cursor >= 0, cursor < cards.count else { return }
         let card = cards[cursor]
         announce("row \(cursor / Self.columns + 1), column \(cursor % Self.columns + 1), "
-                 + (card.matched ? "verified" : (card.faceUp ? "face up" : "face down")))
+                 + (card.matched ? "matched" : (card.faceUp ? "face up" : "face down")))
     }
 
     private func announce(_ text: String) {
-        AccessibilityNotification.Announcement(text).post()
+        arcadeAnnounce(text)
     }
 
     // MARK: Helpers

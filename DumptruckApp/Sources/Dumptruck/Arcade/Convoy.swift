@@ -258,10 +258,14 @@ struct ConvoyView: View {
                 .font(.system(size: 13, weight: .semibold, design: .rounded))
                 .foregroundStyle(Semantics.runningText)
                 .monospacedDigit()
+                .accessibilityLabel("Distance")
+                .accessibilityValue("\(meters) metres")
             Text("BEST \(runBest) m")
                 .font(.system(size: 11, weight: .medium, design: .rounded))
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
+                .accessibilityLabel("Best distance")
+                .accessibilityValue("\(runBest) metres")
             if let m = flashMilestone {
                 Text("\(m) m")
                     .font(.system(size: 11, weight: .bold, design: .rounded))
@@ -344,9 +348,19 @@ struct ConvoyView: View {
                               y: ground - truckLift - ConvoyTuning.tyreInset
                                  + ConvoyTuning.truckHeight / 2)
 
-                Rectangle()
-                    .fill(Semantics.danger.opacity(impactFlash * 0.4))
-                    .allowsHitTesting(false)
+                if reduceMotion {
+                    // Reduce Motion: a held border, not a full-field wash
+                    // (same as Gravel Drop and Scavenger).
+                    Rectangle()
+                        .strokeBorder(Semantics.danger.opacity(impactFlash > 0 ? 0.7 : 0), lineWidth: 3)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                } else {
+                    Rectangle()
+                        .fill(Semantics.danger.opacity(impactFlash * 0.4))
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
 
                 // Let the hit land before the panel covers it.
                 if gameOver && impactFlash < 0.35 { gameOverPanel }
@@ -520,6 +534,8 @@ struct ConvoyView: View {
                 step(CGFloat(dt))
             }
         }
+        // The engine may be saturating the CPU; let the system coalesce wakeups.
+        t.tolerance = 1.0 / 240.0
         RunLoop.main.add(t, forMode: .common)
         ticker = t
     }
@@ -615,6 +631,9 @@ struct ConvoyView: View {
                 pendingGameOverSound = true      // the thud lands first, the sting follows
                 ArcadeSounds.bad.play()
                 Haptics.level()                  // "hit a wall"
+                // Announced alongside the cue so the end of a run is not gated
+                // on Pref.soundEffects (same as Gravel Drop and Scavenger).
+                arcadeAnnounce("Run ended. \(meters) metres." + (isNewBest ? " New best." : ""))
                 return
             }
             // Cleared it this frame, and only just. Stateless: the trailing

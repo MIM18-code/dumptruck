@@ -79,6 +79,8 @@ enum DesktopQACheck {
         require(fast.verdict == .unverified && LiveJobClearing.isClearable(fast),
                 "a clean Fast-mode copy clears with the rest")
         require(fileCount(1) == "1 file" && fileCount(3) == "3 files", "file counts read right at one")
+        // Expected text is built with the same API so the check holds in any locale.
+        require(fileCount(60001) == "\(60001.formatted()) files", "large file counts are grouped")
         // Damage on a second destination after the dismissal is a new alarm.
         let damaged = Job(label: "DMG", sourcePath: "/Volumes/CARD",
                           destinations: ["/Volumes/A/X", "/Volumes/B/X"])
@@ -213,6 +215,20 @@ enum DesktopQACheck {
             require(!noIdentityJudge.isReady, "without an identity the unreadable copy is read and fails closed")
         }
         require(chmod(newerPath, 0o644) == 0, "fixture chmod restore")
+        // The report phase counts clips so a long report does not look hung;
+        // the same event outside that phase changes nothing.
+        let reportJob = Job(label: "CARD", sourcePath: r3Root + "/RPT/SRC", destinations: [r3Root + "/RPT"])
+        reportJob.phase = .reports
+        require(AppModel.apply(event: ["event": "media_analyzed", "path": "A.mov", "n": 3, "of": 10],
+                               to: reportJob), "media_analyzed is a valid event")
+        require(reportJob.reportDone == 3 && reportJob.reportTotal == 10 && reportJob.currentFile == "A.mov",
+                "media_analyzed sets the report count: \(reportJob.reportDone)/\(reportJob.reportTotal)")
+        let copyingJob = Job(label: "CARD", sourcePath: r3Root + "/RPT/SRC", destinations: [r3Root + "/RPT"])
+        copyingJob.phase = .copying
+        copyingJob.currentFile = "B.mov"
+        _ = AppModel.apply(event: ["event": "media_analyzed", "path": "A.mov", "n": 3, "of": 10], to: copyingJob)
+        require(copyingJob.reportDone == 0 && copyingJob.reportTotal == 0 && copyingJob.currentFile == "B.mov",
+                "media_analyzed outside the report phase must change nothing")
         guard let beforeTamper = DestinationFileIdentity.current(at: newerPath) else {
             require(false, "identity before tamper"); return
         }
@@ -330,6 +346,77 @@ enum DesktopQACheck {
         try Data("damage".utf8).write(to: hiddenClip)
         hiddenBox.receiveEvent(paths: [hiddenClip.path], forced: false)
         require(hiddenBox.hasSeenMutation, "a junk-named ancestor cannot hide changes inside the selected lane")
+        // K306: a batch card's post-terminal watcher is armed before the job
+        // watcher stops, so a clip landing after that stop is still seen,
+        // and a quiet card leaves the handoff watcher ready to install.
+        let handoffCard = root.appendingPathComponent("HANDOFF_CARD").path
+        try fm.createDirectory(atPath: handoffCard, withIntermediateDirectories: true)
+        try await Task.sleep(nanoseconds: 500_000_000)
+        let jobWatcher = SourceMutationMonitor(path: handoffCard, filter: .sourceJunk(root: handoffCard)) {}
+        let handoffWatcher = SourceMutationMonitor(path: handoffCard, filter: .sourceJunk(root: handoffCard)) {}
+        require(jobWatcher != nil && handoffWatcher != nil, "both handoff watchers arm")
+        require(jobWatcher?.stop() == false, "the job watcher saw nothing")
+        try await Task.sleep(nanoseconds: 600_000_000)
+        require(handoffWatcher?.isReady == true, "a quiet card leaves the handoff watcher ready")
+        try Data("late".utf8).write(to: URL(fileURLWithPath: handoffCard + "/C0008.MOV"))
+        try await Task.sleep(nanoseconds: 600_000_000)
+        handoffWatcher?.flush()
+        require(handoffWatcher?.isReady == false,
+                "a clip added after the job watcher stopped is seen by the handoff watcher")
+        _ = handoffWatcher?.stop()
+        // A DIT locking verified copies with chmod changes no bytes.
+        let lockedLane = root.appendingPathComponent("LOCKED/lane")
+        try fm.createDirectory(at: lockedLane, withIntermediateDirectories: true)
+        let lockedClip = lockedLane.appendingPathComponent("clip.mov")
+        try Data("clip".utf8).write(to: lockedClip)
+        let lockedJudge = DestinationChangeJudge(root: lockedLane.path,
+            expectedHashes: ["clip.mov": 401716075516235880])
+        lockedJudge.capture()
+        require(lockedJudge.isReady, "locked-copy fixture is checked")
+        require(chmod(lockedClip.path, 0o444) == 0, "setup: chmod clip read-only")
+        require(!lockedJudge.provesChange(lockedClip.path, metadataOnly: true)
+                && !lockedJudge.provesChange(lockedClip.path),
+                "making a verified copy read-only withdrew it as a change")
+        var lockedStat = stat()
+        require(lstat(lockedClip.path, &lockedStat) == 0, "setup: stat locked clip")
+        require(chmod(lockedClip.path, 0o644) == 0, "setup: unlock clip")
+        try Data("CLIP".utf8).write(to: lockedClip)
+        var lockedTimes = [lockedStat.st_atimespec, lockedStat.st_mtimespec]
+        require(utimensat(AT_FDCWD, lockedClip.path, &lockedTimes, 0) == 0, "setup: restore mtime")
+        require(lockedJudge.provesChange(lockedClip.path),
+                "new bytes behind the old size and time were not caught")
+        // The live FSEvents cases further down only wait a fixed time before
+        // asserting nothing happened, so a late event passes them anyway.
+        // These drive the destination judge directly, with no waiting.
+        let judgeLane = root.appendingPathComponent("JUDGE_LANE")
+        try fm.createDirectory(at: judgeLane, withIntermediateDirectories: true)
+        let judgeClip = judgeLane.appendingPathComponent("clip.mov").path
+        try Data("clip".utf8).write(to: URL(fileURLWithPath: judgeClip))
+        let laneJudge = DestinationChangeJudge(root: judgeLane.path,
+            expectedHashes: ["clip.mov": 401716075516235880])
+        laneJudge.capture()
+        require(laneJudge.isReady, "fixture: lane judge captured its baseline")
+        let laneLitter = judgeLane.appendingPathComponent(".DS_Store").path
+        try Data("finder".utf8).write(to: URL(fileURLWithPath: laneLitter))
+        require(!laneJudge.provesChange(laneLitter), "Finder litter in a lane is not a proven change")
+        let laneStamp = Data("2026".utf8)
+        let laneXattr = laneStamp.withUnsafeBytes { raw in
+            setxattr(judgeClip, "com.apple.lastuseddate#PS", raw.baseAddress, raw.count, 0, 0)
+        }
+        require(laneXattr == 0, "fixture: lane xattr written")
+        require(!laneJudge.provesChange(judgeClip, metadataOnly: true),
+                "a metadata-only xattr on a copied clip is not a proven change")
+        let laneBox = SourceMutationCallbackBox(filter: .destinationJunk, judge: laneJudge,
+                                                settled: {}, handler: {})
+        laneBox.receiveEvent(paths: [laneLitter], forced: false)
+        laneBox.receiveEvent(paths: [judgeClip], forced: false, metadataOnly: true)
+        require(!laneBox.hasSeenMutation, "litter and an xattr in a lane withdrew authority")
+        // Positive control: the judge does not answer no to everything.
+        let laneNew = judgeLane.appendingPathComponent("new.mov").path
+        try Data("new".utf8).write(to: URL(fileURLWithPath: laneNew))
+        require(laneJudge.provesChange(laneNew), "a new file in the lane is a change")
+        laneBox.receiveEvent(paths: [laneNew], forced: false)
+        require(laneBox.hasSeenMutation, "a new file in the lane did not withdraw authority")
         let journalURL = root.appendingPathComponent("jobs.json")
         let model = AppModel(journal: JobJournal(url: journalURL, historyLimit: 10))
 
@@ -340,6 +427,8 @@ enum DesktopQACheck {
         defer {
             defaults.set(savedTemplate, forKey: Pref.folderTemplate)
             defaults.set(savedHUD, forKey: Pref.menuBarHUD)
+            // Written below only to prove an unread key does not republish.
+            defaults.removeObject(forKey: "railWidth.sources.qa")
         }
         _ = model.preferencesDidChange()   // absorb whatever init left behind
         let hud = defaults.bool(forKey: Pref.menuBarHUD)
@@ -373,7 +462,7 @@ enum DesktopQACheck {
         require(model.assignDroppedDestinations([dest]), "stage the destination")
         model.label = "../escape"
         let reason = model.startBlockedReason
-        require(reason?.contains("illegal path character") == true,
+        require(reason?.contains("can't contain") == true,
                 "the Start gate must name the bad label, got \(String(describing: reason))")
         require(!model.canStart, "Start must be disabled")
         model.start()
@@ -386,9 +475,22 @@ enum DesktopQACheck {
                 "a path-escaping label is not a valid record")
         model.label = "card_alpha"
         let after = model.startBlockedReason
-        require(after.map { !$0.contains("Card label") && !$0.contains("journal") } ?? true,
+        require(after.map { !$0.contains("Card name") && !$0.contains("journal")
+                            && !$0.localizedCaseInsensitiveContains("job history") } ?? true,
                 "correcting the name must clear the label and journal reasons, got \(String(describing: after))")
         require(model.journalError == nil, "journal still healthy after correction")
+        // A stray space passes the gate, which trims, so the job must get
+        // the trimmed name too, never a second folder "A001 ".
+        model.label = "A001 "
+        model.pauseDispatch()   // the job queues; no engine runs here
+        model.start()
+        let trimmedArgs = model.jobs.first?.launchPlanSnapshot?.args ?? []
+        require(model.jobs.first?.label == "A001" && model.label == "A001"
+                    && model.jobs.first?.launchPlanSnapshot?.cardLabel == "A001"
+                    && trimmedArgs.firstIndex(of: "--label").map { trimmedArgs[$0 + 1] == "A001" } == true,
+                "the job and the engine get the trimmed name: \(String(describing: model.jobs.first?.label)) \(trimmedArgs)")
+        if let started = model.jobs.first, started.phase == .queued { model.removeQueued(job: started) }
+        model.resumeDispatch()
         model.clearSource()
 
         let savedReverify = defaults.object(forKey: Pref.reverifyExisting)
@@ -419,6 +521,23 @@ enum DesktopQACheck {
         model.jobs.removeAll { $0.id == busy.id }
         require(model.stageRetry(retryJob), "retry fixture must stage")
         require(model.retryRefusals[retryJob.id] == nil, "a staged retry clears the card's earlier refusal")
+        // A report on an ejected drive is not a dead button: the click uses
+        // the copy that exists, or says on the card which drive to connect.
+        let localReport = r3Root + "/R3_local_report.html"
+        try Data("<html></html>".utf8).write(to: URL(fileURLWithPath: localReport))
+        let goneReport = "/Volumes/DT_GONE_\(UUID().uuidString.prefix(8))/Reports/R3_report.html"
+        var opened: String?
+        require(model.withExistingEvidence(retryJob.id, [goneReport, localReport]) { opened = $0 }
+                    && opened == localReport && model.evidenceNotes[retryJob.id] == nil,
+                "the report click skipped the copy on this Mac: \(opened ?? "nil")")
+        opened = nil
+        require(!model.withExistingEvidence(retryJob.id, [goneReport]) { opened = $0 } && opened == nil,
+                "a missing report still ran the action")
+        let goneDrive = endpointName(goneReport)
+        require(model.evidenceNotes[retryJob.id] == "Report not found. Connect \(goneDrive) and try again.",
+                "the card did not name the drive to connect: \(model.evidenceNotes[retryJob.id] ?? "nil")")
+        model.dismissEvidenceNote(retryJob.id)
+        require(model.evidenceNotes[retryJob.id] == nil, "the report message can be dismissed")
         require(model.retryUsesCurrentSettings, "retry should default to visible current settings")
         let currentRetry = model.currentEnginePlanForRetry(retryPlan)
         require(currentRetry?.args.contains("--reverify-existing") == true,
@@ -455,6 +574,18 @@ enum DesktopQACheck {
         }
         model.resumeDispatch()
         model.clearSource()
+        // K006: an edit the retry no longer matches clears it on the bench
+        // with a note; typing the same name keeps it.
+        require(model.stageRetry(retryJob), "the retry stages again")
+        model.operatorEditedLabel("RETRY")
+        require(model.stagedRetryLabel == "RETRY" && model.retryClearedNote == nil,
+                "the same name keeps the staged retry")
+        model.operatorEditedLabel("OTHER")
+        require(model.stagedRetryLabel == nil
+                    && model.retryClearedNote?.contains("the card name changed") == true,
+                "a new name clears the retry and says so: \(model.retryClearedNote ?? "nil")")
+        model.clearSource()
+        require(model.retryClearedNote == nil, "clearing the bench clears the note")
 
         // ---- DT-QA-04: a later verification lands on the job and the ledger.
         let lane = dest + "/SHOW/Raws/CARD_B"
@@ -502,17 +633,30 @@ enum DesktopQACheck {
                 "the later verification and the revoked wipe are in the ledger")
         require(document.records.first(where: { $0.label == "CARD_C" })?.laterVerification?.isClean == true,
                 "the clean later check is in the ledger too")
-        require(good.currentCustodyEcho == "custody check failed, keep the card",
+        require(good.currentCustodyEcho == "damaged copy found, keep the card",
                 "current rail must not call damaged custody verified")
         require(restored?.custodyFailures?[lane]?.failed == 1, "damage map must persist")
         let secondLane = dest + "/SECOND/CARD_B"
+        // A badly damaged lane arrives with a shortened list; the card keeps the true total.
+        model.recordLaterVerification(folder: secondLane, summary: ExistingVerificationSummary(
+            passed: 0, failed: [], missing: ["a"], new: [], unverifiable: [], chainProblems: [],
+            seconds: 1, missingCount: 30000))
+        require(good.custodyFailures[secondLane]?.missing == 30000,
+                "the card recorded the shortened list instead of the true missing total")
         model.recordLaterVerification(folder: secondLane, summary: summary(failed: ["x"], missing: [], new: []))
         require(good.custodyFailures.count == 2, "a second damaged lane must not erase the first")
         model.recordLaterVerification(folder: secondLane, summary: summary(failed: [], missing: [], new: []))
         require(good.custodyFailures.count == 1 && good.custodyFailure(for: lane) != nil,
                 "a clean unrelated lane must not clear known damage")
+        // A journal from 0.6.6 or earlier carries the old blocker wording;
+        // a clean re-check must clear it as well as the new one.
+        good.wipeBlockers.append("a previous custody check found damage; run Verify Existing Custody before wiping")
+        good.wipeBlockers.append("a previous check found damage in a copy; run Verify Old Copies before clearing")
         model.recordLaterVerification(folder: lane, summary: summary(failed: [], missing: [], new: []))
         require(!good.hasCustodyFailure, "a successful custody reread may retire the damage warning")
+        require(!good.wipeBlockers.contains { $0.hasPrefix("a previous custody check found damage")
+                    || $0.hasPrefix("a previous check found damage in a copy") },
+                "a clean re-check must clear both old and new damage blockers")
         require(!good.wipeBlockers.contains { $0.hasPrefix("a later verification found damage") },
                 "a clean custody reread must remove the obsolete damage warning")
         require(!good.safeToWipe, "clearing damage must not revive old wipe authority")
@@ -629,13 +773,37 @@ enum DesktopQACheck {
         for cleared in ["", "   "] {
             candidate.customLabel = cleared
             staging.revalidateAll(appModel: model)
-            require(candidate.status == .refused("Card label cannot be empty."),
+            require(candidate.status == .refused("Card name cannot be empty."),
                     "a cleared batch label is refused: \(candidate.status)")
             require(candidate.projectedLanes.isEmpty, "no lane is previewed for an empty label")
         }
         candidate.customLabel = "R2_BATCH_ONE"
         staging.revalidateAll(appModel: model)
         require(candidate.status == .ready, "restoring the label recovers")
+        // K309: a lane inside a busy card folder is refused (no number fixes
+        // it); a busy card folder inside the lane moves it to the next number.
+        let outerBusy = Job(label: "Raws", sourcePath: root.appendingPathComponent("OUTER").path,
+                            destinations: [batchDest + "/QA_PROJECT"])
+        outerBusy.phase = .copying
+        model.jobs.append(outerBusy)
+        staging.revalidateAll(appModel: model)
+        if case .refused(let reason) = candidate.status {
+            require(reason.contains("inside Raws's card folder"), "the refusal names the busy card: \(reason)")
+        } else {
+            require(false, "a lane inside a busy card folder is refused: \(candidate.status)")
+        }
+        model.jobs.removeAll { $0.id == outerBusy.id }
+        let innerBusy = Job(label: "A001", sourcePath: root.appendingPathComponent("INNER").path,
+                            destinations: [batchDest + "/QA_PROJECT/Raws/R2_BATCH_ONE"])
+        innerBusy.phase = .copying
+        model.jobs.append(innerBusy)
+        staging.revalidateAll(appModel: model)
+        require(candidate.status == .ready && candidate.effectiveLabel == "R2_BATCH_ONE_2",
+                "a busy card inside the lane numbers this one: \(candidate.status) \(candidate.effectiveLabel)")
+        model.jobs.removeAll { $0.id == innerBusy.id }
+        staging.revalidateAll(appModel: model)
+        require(candidate.status == .ready && candidate.effectiveLabel == "R2_BATCH_ONE",
+                "the name comes back once the busy card is gone")
 
         // Batch and single-card Start agree on the folder template: with
         // {Project} in the template and no project name, both leave the
@@ -915,7 +1083,7 @@ enum DesktopQACheck {
         lateCards[1].customLabel = "   "
         partial.candidates = lateCards
         partial.revalidateAll(appModel: model)
-        require(lateCards[0].status == .ready && lateCards[1].status == .refused("Card label cannot be empty."),
+        require(lateCards[0].status == .ready && lateCards[1].status == .refused("Card name cannot be empty."),
                 "one Ready, one with an empty name: \(lateCards.map(\.status))")
         lateCards[1].customLabel = "LATE_B"   // typed, not yet re-checked
         if case .success(let started) = partial.queueBatch(appModel: model) {
@@ -984,8 +1152,20 @@ enum DesktopQACheck {
             throw BatchSourceStagingError.timeout(seconds: 5)
         }
         if case .failed(let message) = wholeBatch {
-            require(message == BatchSourceStagingError.timeout(seconds: 5).description,
+            require(message == BatchSourceStagingModel.batchWideMessage(for: .timeout(seconds: 5)),
                     "a refusal about the whole batch still fails it")
+            require(message == "Reading the cards took longer than 5 seconds. Press Re-check.",
+                    "the timeout reads in whole seconds with a next step: \(message)")
+            let mismatch = BatchSourceStagingModel.batchWideMessage(for: .protocolMismatch(expected: 3, actual: 2, path: "/x"))
+            let limit = BatchSourceStagingModel.batchWideMessage(for: .candidateLimitExceeded(count: 65, limit: 64))
+            require(mismatch == "engine mismatch: update the engine folder (Settings > Engine), then re-select the source",
+                    "protocol mismatch matches the bench sentence: \(mismatch)")
+            require(limit == "A batch holds up to 64 cards; remove some or start these first.",
+                    "the card limit reads as cards: \(limit)")
+            for text in [message, mismatch, limit] {
+                require(!text.contains("Protocol") && !text.contains("candidate") && !text.contains("bound") && !text.contains("75.0"),
+                        "no developer words in a whole-batch message: \(text)")
+            }
         } else {
             require(false, "a timeout is not one card's fault")
         }
@@ -1022,6 +1202,77 @@ enum DesktopQACheck {
         require(heldCards[1].status == .refused("overlaps A001, which is staged or copying"),
                 "a label edit does not make a held-out card Ready: \(heldCards[1].status)")
         require(partial.canStartReadyCards, "the batch can start without the held-out card")
+        partial.updateLabel(id: heldCards[1].id, newLabel: "11/09/26", appModel: model)
+        require(heldCards[1].customLabel == "11-09-26",
+                "a typed slash becomes a dash in a batch row, as on the bench: \(heldCards[1].customLabel)")
+
+        // A re-check that finds a different card at the same path drops the
+        // name typed for the first card and says so; a replug of the same
+        // card (only the device id changes) keeps it.
+        func preflightItem(_ card: BatchSourceCandidate, _ pin: FileIdentityPin,
+                           _ label: String) -> BatchStagedSourceItem {
+            BatchStagedSourceItem(
+                originalPath: card.path, normalizedSourcePath: card.path,
+                label: label, identityPin: pin,
+                metadata: CardInspectionMetadata(label: label, totalBytes: 1, fileCount: 1,
+                                                 customProperties: [:], previousDestinations: [],
+                                                 datasetID: nil),
+                destinationLanes: [])
+        }
+        let swapCard = try sameNameCard("SWAP_CARD")
+        let swapPin = swapCard.identityPin!
+        partial.candidates = [swapCard]
+        partial.applyPreflight([preflightItem(swapCard, swapPin, "SWAP_CARD")], appModel: model)
+        swapCard.customLabel = "A001"
+        let otherCard = FileIdentityPin(deviceId: swapPin.deviceId, fileId: swapPin.fileId &+ 1,
+                                        volumeUUID: swapPin.volumeUUID)
+        partial.applyPreflight([preflightItem(swapCard, otherCard, "SWAP_CARD")], appModel: model)
+        require(swapCard.effectiveLabel == "SWAP_CARD" && swapCard.replacedNote != nil,
+                "a different card does not keep the typed name: \(swapCard.effectiveLabel)")
+        let replugCard = try sameNameCard("REPLUG_CARD")
+        let replugPin = replugCard.identityPin!
+        partial.candidates = [replugCard]
+        partial.applyPreflight([preflightItem(replugCard, replugPin, "REPLUG_CARD")], appModel: model)
+        replugCard.customLabel = "B002"
+        let replugged = FileIdentityPin(deviceId: replugPin.deviceId &+ 1, fileId: replugPin.fileId,
+                                        volumeUUID: replugPin.volumeUUID)
+        partial.applyPreflight([preflightItem(replugCard, replugged, "REPLUG_CARD")], appModel: model)
+        require(replugCard.customLabel == "B002" && replugCard.replacedNote == nil,
+                "a replugged card keeps its typed name: \(replugCard.customLabel)")
+
+        // A card pulled from the reader turns Refused when its volume
+        // leaves, not only when Start leaves it behind.
+        let goneCard = try sameNameCard("GONE_CARD")
+        let stayCard = try sameNameCard("STAY_CARD")
+        partial.candidates = [goneCard, stayCard]
+        partial.applyPreflight([preflightItem(goneCard, goneCard.identityPin!, "GONE_CARD"),
+                                preflightItem(stayCard, stayCard.identityPin!, "STAY_CARD")],
+                               appModel: model)
+        require(goneCard.status == .ready && stayCard.status == .ready,
+                "both cards start Ready: \(goneCard.status), \(stayCard.status)")
+        try fm.removeItem(atPath: goneCard.path)
+        model.revalidateBatchAfterVolumesLeft(before: Set(model.volumes.map(\.path)))
+        require(goneCard.status == .ready, "no volume left, so nothing is re-checked")
+        model.revalidateBatchAfterVolumesLeft(before: Set(model.volumes.map(\.path) + ["/Volumes/QA_GONE"]))
+        require(goneCard.status == .refused("source was removed, replaced, or became a symlink")
+                    && goneCard.projectedLanes.isEmpty,
+                "the pulled card is refused at once: \(goneCard.status)")
+        require(stayCard.status == .ready, "the card still in the reader stays Ready: \(stayCard.status)")
+        partial.cancelStaging()
+
+        // Removing one Ready card does not send the others back to the
+        // engine; with a held-out card left, the batch is read again.
+        let keepCards = try ["KEEP_A", "KEEP_B", "KEEP_C"].map { try sameNameCard($0) }
+        partial.candidates = keepCards
+        partial.applyPreflight(keepCards.map { preflightItem($0, $0.identityPin!, ($0.path as NSString).lastPathComponent) },
+                               appModel: model)
+        partial.removeCandidate(id: keepCards[2].id, appModel: model)
+        require(!partial.isInspecting && partial.candidates.count == 2
+                    && partial.candidates.allSatisfy { $0.status == .ready },
+                "the other cards stay Ready without a new read: \(partial.candidates.map(\.status))")
+        keepCards[1].preflightRefusal = "overlaps KEEP_A: one is inside the other"
+        partial.removeCandidate(id: keepCards[0].id, appModel: model)
+        require(partial.isInspecting, "a held-out card is read again once the other card is gone")
         partial.cancelStaging()
         model.jobs = []
         model.resumeDispatch()
@@ -1042,6 +1293,19 @@ enum DesktopQACheck {
         require(!UpdateCheck.isNewer("0.5.22", than: "0.5.22") && !UpdateCheck.isNewer("0.5.21", than: "0.5.22")
                     && !UpdateCheck.isNewer("0.6", than: "0.6.0") && !UpdateCheck.isNewer("junk", than: "0.5.22"),
                 "the same or an older version is not news")
+        let updateRequest = UpdateCheck.request(version: "0.6.6")
+        require(updateRequest.value(forHTTPHeaderField: "User-Agent") == "Dumptruck/0.6.6"
+                    && updateRequest.value(forHTTPHeaderField: "Accept") == "application/vnd.github+json",
+                "update request must carry only the app version as User-Agent")
+        require(UpdateCheck.isFailure(UpdateCheck.unreachableNotice) && UpdateCheck.isFailure(UpdateCheck.noVersionNotice)
+                    && !UpdateCheck.isFailure("Dumptruck 0.6.6 is the newest version."),
+                "a failed update check is not drawn as a success")
+        // The Start tooltip must not promise a verify in Fast mode.
+        require(ContentView.startHelp(batch: false, fast: true).contains("not verified")
+                    && ContentView.startHelp(batch: true, fast: true).contains("not verified")
+                    && ContentView.startHelp(batch: false, fast: false).contains("verify")
+                    && !ContentView.startHelp(batch: true, fast: false).contains("not verified"),
+                "the Start tooltip says copies are not verified in Fast mode")
         let releaseList = """
         [{"tag_name":"v0.9.0-beta","draft":true,"name":"Draft","html_url":"https://github.com/MIM18-code/dumptruck/releases/tag/v0.9.0-beta","assets":[]},
          {"tag_name":"v0.5.22-beta","draft":false,"prerelease":true,"name":"Dumptruck 0.5.22 beta",
@@ -1089,6 +1353,12 @@ enum DesktopQACheck {
         }
         require(dmgRelease?.downloadURL?.lastPathComponent == "Dumptruck-0.6.0-beta-arm64.dmg",
                 "the project's own disk image is the download")
+        if let dmgRelease {
+            require(UpdateCheck.downloadTarget(dmgRelease, isPrivate: false) == dmgRelease.downloadURL
+                        && UpdateCheck.downloadTarget(dmgRelease, isPrivate: true) == dmgRelease.pageURL,
+                    "a private build opens the release page, never the public disk image")
+        }
+        require(!AppModel.isPrivateBuild, "outside an app bundle the build is not private")
         // Hiding a version keeps the automatic check quiet about it; asking
         // by hand shows it again, and a newer version shows either way.
         let savedSkip = defaults.object(forKey: Pref.skippedUpdateVersion)
@@ -1138,8 +1408,43 @@ enum DesktopQACheck {
         require(BatchSourceStagingModel.alreadyCopyingNotice(["A001", "B002", "C003"])
                     == "A001, B002 and C003 are already copying, so they were not added.",
                 "several left-out cards read as one sentence")
+        // A card dropped again is named, not silently ignored.
+        picker.addCandidates(paths: [pickerFresh, pickerCopying], appModel: model)
+        require(picker.candidates.map(\.path) == [pickerFresh],
+                "the card already listed is not added twice: \(picker.candidates.map(\.path))")
+        require(picker.notice == "PICKER_FRESH is already in this batch. PICKER_COPYING is already copying, so it was not added.",
+                "the window says the card is already listed: \(picker.notice ?? "nil")")
+        require(BatchSourceStagingModel.alreadyInBatchNotice([]) == nil
+                    && BatchSourceStagingModel.alreadyInBatchNotice(["A001", "B002", "C003"])
+                    == "A001, B002 and C003 are already in this batch.",
+                "the already-listed sentence reads as one sentence")
+        picker.cancelStaging()
+
+        // A folder inside a drive a running transfer is writing to is left
+        // out of the window's drop and Add Folders, as the rail refuses it.
+        let pickerDest = root.appendingPathComponent("PICKER_DEST").path
+        let pickerRaws = pickerDest + "/Raws"
+        try fm.createDirectory(atPath: pickerRaws, withIntermediateDirectories: true)
+        let writingJob = Job(label: "WRITING", sourcePath: pickerCopying, destinations: [pickerDest])
+        writingJob.phase = .queued
+        model.jobs = [writingJob]
+        picker.addCandidates(paths: [pickerRaws, pickerFresh], appModel: model)
+        require(picker.candidates.map(\.path) == [pickerFresh],
+                "the folder being written is left out: \(picker.candidates.map(\.path))")
+        require(picker.notice == "Raws is being written by a running transfer, so it was not added.",
+                "the window says why it was left out: \(picker.notice ?? "nil")")
         picker.cancelStaging()
         model.jobs = []
+
+        // ---- A 65th card would refuse the whole batch, so it is left out
+        // with a notice and the first 64 stay.
+        let capped = BatchSourceStagingModel()
+        capped.addCandidates(paths: (0..<70).map { "/qa-cap/CARD_\($0)" }, appModel: model)
+        require(capped.candidates.count == 64,
+                "a batch holds at most 64 cards: \(capped.candidates.count)")
+        require(capped.notice == "Only the first 64 cards were added; start these, then add the rest.",
+                "the window says the rest were left out: \(capped.notice ?? "nil")")
+        capped.cancelStaging()
 
         // ---- R3-05: the eject control's visibility predicate.
         let usbFixed = Volume(path: "/Volumes/QA_USB", name: "QA_USB", isEjectable: false,
@@ -1159,6 +1464,18 @@ enum DesktopQACheck {
         require(model.offersEject(internalPartition), "a whole-volume source stays ejectable whatever the flags say")
         model.jobs = []
 
+        // A read-only drive is named as a warning; Start is not gated on it.
+        let readOnlyVolume = Volume(path: "/Volumes/QA_NTFS", name: "QA_NTFS", isEjectable: false,
+                                    isExternal: true, isReadOnly: true, totalBytes: nil, freeBytes: nil)
+        let readOnlyModel = AppModel(journal: JobJournal(
+            url: root.appendingPathComponent("read-only-journal.json"), historyLimit: 10))
+        readOnlyModel.volumes = [readOnlyVolume, usbFixed]
+        readOnlyModel.destinationPaths = ["/Volumes/QA_NTFS/Day2", "/Volumes/QA_USB"]
+        require(readOnlyModel.readOnlyDestinationPaths == ["/Volumes/QA_NTFS/Day2"],
+                "a destination on a read-only drive is flagged: \(readOnlyModel.readOnlyDestinationPaths)")
+        require(readOnlyModel.startBlockedReason?.contains("read-only") != true,
+                "a read-only destination warns but does not gate Start")
+
         // The Connected shelf can still show a whole volume when its source
         // is a folder inside it. Its EjectControl must use the volume-wide
         // interlock, including older destination jobs and batch candidates.
@@ -1177,6 +1494,16 @@ enum DesktopQACheck {
         require(shelfEjectVolume(for: Endpoint(path: shelfSource, kind: .folder),
                                  in: shelfModel.volumes) == nil,
                 "folder shelf tile offers no containing-volume eject control")
+        // A marquee from the shelf header only reaches tiles on screen.
+        let shelfViewport = CGRect(x: 0, y: 30, width: 500, height: 190)
+        let clipped = ConnectedShelfInteraction.visibleFrames(
+            ["above": CGRect(x: 10, y: -60, width: 240, height: 76),
+             "half": CGRect(x: 10, y: 180, width: 240, height: 76),
+             "below": CGRect(x: 10, y: 260, width: 240, height: 76)], in: shelfViewport)
+        require(clipped["above"] == nil && clipped["below"] == nil,
+                "tiles scrolled out of the shelf are not marquee targets")
+        require(clipped["half"] == CGRect(x: 10, y: 180, width: 240, height: 40),
+                "a half-visible tile is trimmed to the visible shelf")
         require(shelfModel.sourceCandidatesSnapshot.contains { $0.path == shelfRoot && $0.kind == .volume },
                 "whole volume with a staged folder source remains on the Connected shelf")
         let oldDestinationJob = Job(label: "OLD", sourcePath: source,
@@ -1193,6 +1520,32 @@ enum DesktopQACheck {
         shelfModel.batchStagingModel.candidates = []
         require(shelfModel.offersEject(shelfVolume) && shelfModel.canEject(shelfVolume),
                 "an unassigned external shelf drive keeps one-click eject")
+        // With the job journal broken no verdict is durable, so even a SAFE
+        // card asks first and the sheet says the journal is why.
+        let brokenJournalURL = root.appendingPathComponent("broken-journal.json")
+        try fm.createDirectory(at: brokenJournalURL, withIntermediateDirectories: false)
+        let brokenModel = AppModel(journal: JobJournal(url: brokenJournalURL, historyLimit: 10))
+        require(brokenModel.journalError != nil, "a directory in place of the journal did not disable it")
+        brokenModel.volumes = [shelfVolume]
+        let brokenSafe = Job(label: "BROKEN_SAFE", sourcePath: shelfSource, destinations: [dest])
+        brokenSafe.phase = .done
+        brokenSafe.fullyVerified = true
+        brokenSafe.safeToWipe = true
+        brokenSafe.wipeBlockers = []
+        brokenModel.jobs = [brokenSafe]
+        require(brokenSafe.verdict == .safeToWipe, "broken-journal fixture is SAFE")
+        require(!brokenModel.canEject(shelfVolume),
+                "a SAFE card kept one-click eject with the journal unavailable")
+        require(!brokenModel.ejectIsHarmless(shelfVolume),
+                "eject read as harmless with the journal unavailable")
+        require(!brokenModel.isCurrentSourceVerdict(brokenSafe),
+                "a verdict counted as current with the journal unavailable")
+        if case .journalUnavailable = brokenModel.ejectHold(shelfVolume) {} else {
+            require(false, "journal failure did not name itself on the eject sheet")
+        }
+        // flow-safety renamed the journal "job history" in operator text.
+        require(brokenModel.ejectHold(shelfVolume)?.summary.contains("Job history") == true,
+                "the eject tooltip does not mention the job history")
         // Eject-all only takes cards a settled job READ; a drive that merely
         // allows eject, or only received copies, is not "dumped".
         require(shelfModel.dumpedCardVolumes.isEmpty,
@@ -1224,6 +1577,24 @@ enum DesktopQACheck {
                     "ejecting a drive mid-job must still ask first")
         } else {
             require(false, "a destination receiving a job was not named as mid-transfer")
+        }
+        // Queued, paused and interrupted jobs also hold an eject, but none
+        // of them is "being copied right now".
+        let queuedHold = Job(label: "QUEUED", sourcePath: shelfSource, destinations: [dest])
+        queuedHold.phase = .queued
+        let pausedHold = Job(label: "PAUSED", sourcePath: shelfSource, destinations: [dest])
+        pausedHold.phase = .copying
+        pausedHold.markPaused()
+        let orphanHold = Job(label: "ORPHAN", sourcePath: shelfSource, destinations: [dest])
+        orphanHold.phase = .failed
+        orphanHold.unresolvedRecoveryPhase = "copying"
+        for (job, word) in [(queuedHold, "queued"), (pausedHold, "paused"), (orphanHold, "interrupted")] {
+            for asSource in [true, false] {
+                let text = EjectSheetText.plain(.transferRunning(job, asSource: asSource),
+                                                volumeName: "CARD")
+                require(!text.contains("being copied right now") && text.contains(word),
+                        "the eject sheet for a \(word) job said: \(text)")
+            }
         }
         // Cards share names. A turbo copy of an earlier card at this path must
         // not speak for the card mounted now (MixPre, Joshua 2026-11-20); a
@@ -1276,6 +1647,7 @@ enum DesktopQACheck {
         }
         for serious in ["a later verification found damage in CARD: 1 failed",
                         "a previous custody check found damage; run Verify Existing Custody before wiping",
+                        "a previous check found damage in a copy; run Verify Old Copies before clearing",
                         "source tree changed after the initial scan",
                         "2 source object(s) were not copied",
                         "full flush-to-media failed on at least one destination file",
@@ -1288,6 +1660,8 @@ enum DesktopQACheck {
             require(oneDrive.attentionBlockers == [serious], "the amber card must name \(serious)")
         }
         oneDrive.wipeBlockers = ["copies span only 1 known physical device(s); 2+ required"]
+        // The History row shows amber only for attention reasons.
+        require(oneDrive.attentionBlockers.isEmpty, "a one-drive day must keep the History row quiet")
         require(Job.plainWipeBlocker(oneDrive.wipeBlockers[0]).hasPrefix("Only one separate drive"),
                 "the one-drive reason reads in plain words")
         require(Job.plainWipeBlocker("2 source object(s) were not copied").hasPrefix("2 items"),
@@ -1296,6 +1670,26 @@ enum DesktopQACheck {
                 "one item reads as one item")
         require(Job.plainWipeBlocker("a reason added by some later version") == "a reason added by some later version",
                 "an unknown reason shows as written, never swallowed")
+        // App-made reasons read in plain words too; the stored text is unchanged.
+        require(Job.plainWipeBlocker("a later verification found damage in CARD: 1 failed")
+                    == "A later check found damage in CARD. Keep the card.",
+                "the later-damage reason names its folder in plain words")
+        for earlier in ["a previous custody check found damage; run Verify Existing Custody before wiping",
+                        "a previous check found damage in a copy; run Verify Old Copies before clearing"] {
+            require(Job.plainWipeBlocker(earlier).hasPrefix("An earlier check found damage")
+                        && Job.plainWipeBlocker(earlier).contains("Verify Old Copies"),
+                    "the earlier-damage reason reads in plain words: \(earlier)")
+        }
+        for terminal in ["terminal verification did not authorize clearing",
+                         "terminal verification did not authorize wiping"] {
+            require(Job.plainWipeBlocker(terminal) == "This run's final checks didn't pass. Keep the card.",
+                    "the terminal reason reads in plain words: \(terminal)")
+        }
+        require(Job.plainWipeBlocker("transfer interrupted before terminal verification").hasPrefix("Dumptruck quit"),
+                "the interrupted reason reads in plain words")
+        require(Job.plainWipeBlocker("picked files: this run copied chosen files, not a whole card")
+                    == "Picked files, not a whole card.",
+                "the picked-files reason reads in plain words")
         require(oneDrive.spokenResult == "ONE_DRIVE: verified",
                 "VoiceOver reads the result in words, got \(oneDrive.spokenResult)")
         // The batch summary: one line once nothing is left running, and it
@@ -1367,7 +1761,17 @@ enum DesktopQACheck {
         require(!AppModel.showsNotificationsOffHint(off: false, notifyOnCompletion: true,
                                                     dismissed: false, hasLiveJobs: true),
                 "allowed notifications get no hint")
+        // ejectState is the views' single read; it must give the same answer
+        // as the gates it replaces, for every hold below.
+        let ejectStateAgrees = { (what: String) in
+            let state = shelfModel.ejectState(shelfVolume)
+            require(state.oneClick == (shelfModel.canEject(shelfVolume)
+                                       || shelfModel.ejectIsHarmless(shelfVolume))
+                        && state.hold?.summary == shelfModel.ejectHold(shelfVolume)?.summary,
+                    "ejectState disagrees with the eject gates for \(what)")
+        }
         shelfModel.jobs = [oneDrive]
+        ejectStateAgrees("a stale single-drive verdict")
         // Ejecting after a verified copy only ends a read: one click, no
         // sheet (tester feedback, 2026-11-03).
         // This fixture has no live source session, so its verdict is stale:
@@ -1378,6 +1782,10 @@ enum DesktopQACheck {
                 "a verified verdict that no longer covers the card keeps its eject sheet")
         if case .verifiedNotSafe(let job, true) = shelfModel.ejectHold(shelfVolume) {
             require(job === oneDrive, "the single-drive hold names the verified job")
+            // A one-click eject of this card still says to keep it.
+            require(shelfModel.ejectHold(shelfVolume)?.keepReminder
+                        == "Verified to one drive only. Keep the card.",
+                    "a one-drive card's eject tooltip lost its keep-the-card line")
         } else {
             require(false, "a card verified to one drive was not named as a single-drive hold")
         }
@@ -1396,14 +1804,28 @@ enum DesktopQACheck {
         if case .verifiedNotSafe(_, false) = shelfModel.ejectHold(shelfVolume) {} else {
             require(false, "a one-drive card with another blocker hid that blocker")
         }
+        // The force-eject sheet lists these reasons in the card's plain words.
+        for blocker in oneDrive.wipeBlockers + ["cache bypass failed on at least one destination verify read"] {
+            let plain = Job.plainWipeBlocker(blocker)
+            require(!plain.contains("flush-to-media") && !plain.contains("cache bypass")
+                        && !plain.contains("physical device"),
+                    "an eject-sheet reason kept the engine's words: \(plain)")
+        }
         // Custody damage revokes SAFE but leaves fullyVerified standing; it
         // must never read as a proven copy with Eject on Return.
         oneDrive.wipeBlockers = ["copies span only 1 known physical device(s); 2+ required",
                                  "a later verification found damage in CARD: 1 failed"]
+        ejectStateAgrees("custody damage")
         if case .custodyDamaged(let job) = shelfModel.ejectHold(shelfVolume) {
             require(job === oneDrive, "the custody hold names the damaged job")
         } else {
             require(false, "a copy found damaged later was named as verified")
+        }
+        // The blocker a later run carries forward is matched by its words too.
+        oneDrive.wipeBlockers = ["copies span only 1 known physical device(s); 2+ required",
+                                 "a previous check found damage in a copy; run Verify Old Copies before wiping"]
+        if case .custodyDamaged = shelfModel.ejectHold(shelfVolume) {} else {
+            require(false, "a carried-forward damage blocker was named as verified")
         }
         oneDrive.fullyVerified = false
         if case .copiesUnverified(_, true) = shelfModel.ejectHold(shelfVolume) {} else {
@@ -1411,6 +1833,7 @@ enum DesktopQACheck {
         }
         require(!shelfModel.ejectIsHarmless(shelfVolume),
                 "an unverified card must still ask before ejecting")
+        ejectStateAgrees("an unverified card")
         oneDrive.fullyVerified = true
         oneDrive.safeToWipe = true
         oneDrive.wipeBlockers = []
@@ -1420,6 +1843,7 @@ enum DesktopQACheck {
         }
         require(!shelfModel.ejectIsHarmless(shelfVolume),
                 "a stale SAFE verdict keeps its eject warning")
+        ejectStateAgrees("a stale SAFE verdict")
         // A SAFE whose post-verdict re-check of the copies is still running
         // is not "no longer covers this card" (Joshua, 2026-09-28).
         oneDrive.destinationCheckPending = true
@@ -1436,8 +1860,12 @@ enum DesktopQACheck {
         if case .notOffloaded = shelfModel.ejectHold(shelfVolume) {} else {
             require(false, "a staged card that never ran was not named as not offloaded")
         }
+        require(shelfModel.ejectHold(shelfVolume)?.keepReminder == nil,
+                "a card never offloaded got a keep-the-card eject reminder")
+        ejectStateAgrees("a card never offloaded")
         shelfModel.sourcePath = nil
         require(shelfModel.ejectHold(shelfVolume) == nil, "an ejectable drive carries no hold")
+        ejectStateAgrees("an ejectable drive")
 
         // A retry queued behind waiting cards is inserted BELOW its own
         // older failure in display order. "Newest run" is creation order,
@@ -1516,6 +1944,47 @@ enum DesktopQACheck {
         let r7SettledRecord = JobJournalRecord(job: r7Live, plan: nil)
         require(r7SettledRecord.phase == JobPhase.failed.rawValue && r7SettledRecord.interrupted == true,
                 "a resolved interrupted record persists as failed")
+        // A blocked recovery says what to do, and Check Again keeps it
+        // blocked while a process carrying that run's token is alive, then
+        // clears it once that process is gone. (A live record with no launch
+        // plan cannot be saved or loaded, so it is not staged here.)
+        let r7HeldJob = Job(label: "R7_HELD", sourcePath: source, destinations: [r6Dest])
+        r7HeldJob.phase = .copying
+        let r7HeldPlan = JournalLaunchPlan(
+            src: source, rawRoots: [r6Dest], destinations: [r6Dest],
+            args: ["-m", "dumptruck.cli", "offload", source, r6Dest, "--label", "R7_HELD", "--json"],
+            enginePython: "/fixture-gone/.venv/bin/python", engineRoot: "/fixture-gone",
+            sourceVolumeUUID: nil, rootVolumeUUIDs: [nil], sourceFileID: "1:2", rootFileIDs: ["3:4"],
+            mirroredFolder: "", organizationFolder: "", cardLabel: "R7_HELD")
+        let r7BlockedURL = root.appendingPathComponent("r7-blocked-jobs.json")
+        switch JobJournal(url: r7BlockedURL, historyLimit: 10).save(records: [
+            JobJournalRecord(job: r7HeldJob, plan: r7HeldPlan)]) {
+        case .success: break
+        case .failure(let error): fatalError("saving an interrupted record must succeed: \(error)")
+        }
+        // Not the engine, but it carries the run token, so recovery cannot
+        // rule the run out. "; :" keeps sh from exec'ing sleep and dropping it.
+        let r7Holder = Process()
+        r7Holder.executableURL = URL(fileURLWithPath: "/bin/sh")
+        r7Holder.arguments = ["-c", "sleep 60; :", "sh", "--gui-run-id", r7HeldJob.runID.uuidString]
+        do { try r7Holder.run() } catch { fatalError("could not start the run-token holder: \(error)") }
+        let r7Blocked = AppModel(journal: JobJournal(url: r7BlockedURL, historyLimit: 10))
+        let r7Reason = r7Blocked.startBlockedReason ?? ""
+        require(r7Reason.contains("R7_HELD") && r7Reason.contains("Check Again")
+                    && !r7Reason.contains("resembled"),
+                "a blocked recovery names the card and the next step: \(r7Reason)")
+        r7Blocked.retryOrphanRecovery()
+        let r7Held = r7Blocked.jobs.first { $0.label == "R7_HELD" }
+        require(r7Blocked.orphanRecoveryError != nil && r7Held?.unresolvedRecoveryPhase != nil,
+                "Check Again cleared a card it cannot rule out")
+        r7Holder.terminate()
+        r7Holder.waitUntilExit()
+        r7Blocked.retryOrphanRecovery()
+        require(r7Held?.unresolvedRecoveryPhase == nil && r7Blocked.orphanRecoveryError == nil,
+                "Check Again did not clear a card whose engine is gone")
+        require(r7Blocked.startBlockedReason?.contains("Check Again") != true,
+                "Start still asked for Check Again after it cleared: "
+                + String(describing: r7Blocked.startBlockedReason))
 
         // ---- R3-01: current wipe authority dies with its destinations.
         //      The job card keeps its SAFE receipt; the rail echo, one-click
@@ -1557,6 +2026,9 @@ enum DesktopQACheck {
         }
         require(model.isCurrentSourceVerdict(unmountCase), "checked destinations make the verdict current, ready=\(model.destinationWatchersReady(for: unmountCase)), withdrawn=\(unmountCase.destinationAuthorityWithdrawn ?? "nil"), assignment=\(String(describing: unmountCase.sourceAssignmentID))/\(String(describing: model.sourceAssignmentID)), journal=\(model.journalError ?? "nil")")
         require(model.latestCurrentSafeVerdict == .safeToWipe, "the Dock checkmark source sees the current SAFE verdict")
+        require(model.latestCurrentSafeJob === unmountCase
+                    && model.hudPresenceLine == "\(Job.Verdict.safeToWipe.displayLine) · \(unmountCase.label)",
+                "the menu bar names the card behind a SAFE verdict")
         try fm.removeItem(atPath: r3DestB)   // the cable-pull stand-in
         model.refreshVolumes()
         require(!model.isCurrentSourceVerdict(unmountCase),
@@ -1568,9 +2040,11 @@ enum DesktopQACheck {
         require(!unmountCase.destinationAuthorityWithdrawnByEjection
                     && unmountCase.ejectedDestinationName == nil,
                 "a deleted lane folder is a change, not an ejected drive")
+        require(unmountCase.verdictLine == VerdictBadge.attentionLine,
+                "a missing copy still reads SAFE TO CLEAR: \(unmountCase.verdictLine)")
         require(unmountCase.verdict == .safeToWipe, "the historical verdict stays what the run proved")
         require(model.latestCurrentSafeVerdict == nil, "the Dock checkmark source reads no current SAFE verdict")
-        require(unmountCase.messages.contains { $0.text.contains("current wipe authority withdrawn") },
+        require(unmountCase.messages.contains { $0.text.contains("current clearing permission withdrawn") },
                 "the job records why authority went")
         try fm.createDirectory(atPath: r3DestB + "/R3_SAFE", withIntermediateDirectories: true)
         try Data("clip".utf8).write(to: URL(fileURLWithPath: r3DestB + "/R3_SAFE/clip.mov"))
@@ -1597,7 +2071,9 @@ enum DesktopQACheck {
         }
         let mutationCase = safeJob()
         try await armAndWait(mutationCase, "the mutation case")
-        // Finder litter under a lane is not damage.
+        // Finder litter under a lane is not damage. These two waits are fixed,
+        // so a late event can pass them; JUDGE_LANE above pins the same rules
+        // without waiting.
         try Data("finder".utf8).write(to: URL(fileURLWithPath: r3DestA + "/R3_SAFE/.DS_Store"))
         try await Task.sleep(nanoseconds: 1_500_000_000)
         require(model.isCurrentSourceVerdict(mutationCase),
@@ -1623,6 +2099,8 @@ enum DesktopQACheck {
         require(mutationCase.destinationAuthorityWithdrawn?.contains("changed after verification") == true,
                 "the withdrawal names the change: \(mutationCase.destinationAuthorityWithdrawn ?? "nil")")
         require(mutationCase.verdict == .safeToWipe, "the receipt is history, not permission")
+        require(mutationCase.verdictLine == VerdictBadge.attentionLine,
+                "a changed copy still reads SAFE TO CLEAR: \(mutationCase.verdictLine)")
         // A change between the verdict and baseline cannot become the new truth.
         let preBaselineCase = safeJob()
         model.jobs = [preBaselineCase]
@@ -1689,6 +2167,38 @@ enum DesktopQACheck {
                 "the ejected-drive wording names the drive")
         require(ejectedJob.verdict == .safeToWipe && ejectedJob.destinationAuthorityWithdrawn != nil,
                 "an ejection withdraws authority exactly like a change")
+        // A wrap-time eject keeps the historical words beside the amber line.
+        require(ejectedJob.verdictLine == Job.Verdict.safeToWipe.displayLine,
+                "an ejected drive turned the historical SAFE words into KEEP CARD")
+        // The Dump Yard sheet covers the job card, so it repeats the keep-card
+        // qualifiers. A routine eject stays a quiet line, not an alarm row.
+        let arcadeClean = safeJob()
+        require(!ArcadeJobStatus.needsAlarmRow(arcadeClean) && ArcadeJobStatus.qualifier(arcadeClean) == nil,
+                "a clean SAFE job needs no arcade alarm row or qualifier")
+        arcadeClean.destinationCheckPending = true
+        require(ArcadeJobStatus.qualifier(arcadeClean) == VerdictBadge.checkingLine,
+                "the arcade says keep the card while the copies are re-checked")
+        arcadeClean.withdrawDestinationAuthority("a copied file changed")
+        require(ArcadeJobStatus.needsAlarmRow(arcadeClean)
+                && ArcadeJobStatus.qualifier(arcadeClean)?.hasPrefix("Clearing is no longer safe") == true,
+                "a withdrawn SAFE gets an arcade alarm row and a keep-card line")
+        require(!ArcadeJobStatus.needsAlarmRow(ejectedJob)
+                && ArcadeJobStatus.qualifier(ejectedJob)?.hasPrefix("BACKUP_B was ejected") == true,
+                "a routine eject is a quiet qualifier, not an alarm row")
+        let arcadeDamaged = safeJob()
+        arcadeDamaged.safeToWipe = false
+        arcadeDamaged.custodyFailures[arcadeDamaged.laneRoots[0]] = LaterVerification(
+            date: Date(), folder: arcadeDamaged.laneRoots[0], passed: 0, failed: 1,
+            missing: 0, new: 0, unverifiable: 0, chainProblems: 0)
+        require(ArcadeJobStatus.needsAlarmRow(arcadeDamaged)
+                && ArcadeJobStatus.qualifier(arcadeDamaged)?.hasPrefix("A later check found a damaged copy") == true,
+                "a custody failure gets an arcade alarm row and a keep-card line")
+        let arcadeFailed = safeJob()
+        arcadeFailed.phase = .failed
+        require(ArcadeJobStatus.alarmPick([arcadeDamaged, arcadeFailed], statusID: nil) === arcadeFailed,
+                "an older failure outranks a newer keep-card note in the arcade alarm row")
+        require(ArcadeJobStatus.alarmPick([arcadeFailed, arcadeDamaged], statusID: arcadeFailed.id) === arcadeDamaged,
+                "the arcade alarm row skips the job already in the status row")
 
         // A staged card that unmounts takes its destination watchers with
         // it. A leftover watcher withdrew authority later, when the backup
@@ -1699,14 +2209,20 @@ enum DesktopQACheck {
         let unmountedCardCase = safeJob()
         try await armAndWait(unmountedCardCase, "the unmounted-card case")
         let r3SourceAside = r3Root + "/R3_CARD_ASIDE"
+        model.inspecting = true
+        model.lastSetupError = "Cannot use this source: x"
         try fm.moveItem(atPath: r3Source, toPath: r3SourceAside)   // the card unmounts
         model.refreshVolumes()
         require(model.sourcePath == nil, "an unmounted card leaves the source rail")
+        require(!model.inspecting && model.lastSetupError == nil && model.label.isEmpty,
+                "an unmounted card left its read flag, refusal or name on the bench")
         require(!model.destinationWatchersReady(for: unmountedCardCase),
                 "an unmounted card releases its destination watchers")
         let r3DestAAside = r3Root + "/R3_DEST_A_ASIDE"
         try fm.moveItem(atPath: r3DestA, toPath: r3DestAAside)     // then a backup drive goes
         model.refreshVolumes()
+        // A bounded wait: once a watcher is released there is no event to
+        // wait for, so this only catches a callback within a second.
         try await Task.sleep(nanoseconds: 1_000_000_000)          // any late FSEvents callback
         require(unmountedCardCase.destinationAuthorityWithdrawn == nil,
                 "a released watcher cannot withdraw a gone card's verdict: \(unmountedCardCase.destinationAuthorityWithdrawn ?? "nil")")

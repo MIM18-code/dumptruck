@@ -33,7 +33,10 @@ struct ContentView: View {
     @Environment(\.openWindow) private var openWindow
     @State private var forceEjectTarget: Volume?
     @AppStorage(Pref.textScale) private var textScaleRaw = TextScale.standard.rawValue
-
+    /// Why the last click on Start was refused, shown beside the button.
+    @State private var startRefusal: String?
+    // Watched so the Start tooltip follows the Settings picker at once.
+    @AppStorage(Pref.verifyMode) private var verifyModeRaw = "full"
 
     var body: some View {
         WorkbenchLayout {
@@ -63,7 +66,7 @@ struct ContentView: View {
                 } label: {
                     Image(systemName: "clock.arrow.circlepath")
                 }
-                .help("Job History & CSV Export. Search, filter, and export transfer logs.")
+                .help("Job History & CSV Export (\u{2318}Y). Search, filter, and export transfer logs.")
                 .accessibilityLabel("Open Job History and CSV Export")
                 // Always present, by Joshua's explicit call (2026-08-26): an
                 // earlier facelift pass showed this only while a job ran, and
@@ -80,8 +83,8 @@ struct ContentView: View {
                 } label: {
                     Image(systemName: "checkmark.shield")
                 }
-                .help("Verify an existing destination folder against its saved checksums (\u{21E7}\u{2318}V)")
-                .accessibilityLabel("Verify an existing destination folder")
+                .help("Re-check a card folder Dumptruck copied earlier against its saved checksums (\u{21E7}\u{2318}V)")
+                .accessibilityLabel("Verify old copies")
                 Button {
                     openWindow(id: "help")
                 } label: {
@@ -97,8 +100,11 @@ struct ContentView: View {
                 // Read the gate BEFORE starting: once start() runs, canStart
                 // is answering about the job that just launched, not the click.
                 Button("Start Offload") {
-                    if model.toolbarStartBlockedReason == nil { Haptics.alignment() } else { Haptics.level() }
+                    let blocked = model.toolbarStartBlockedReason
+                    if blocked == nil { Haptics.alignment() } else { Haptics.level() }
                     model.startOrExplain()
+                    // A refusal raised after the gate also shows at the button.
+                    startRefusal = blocked ?? model.postGateStartRefusal
                 }
                     // Brand amber, not the system accent: the one loud thing
                     // in the chrome (2026-08-26 facelift).
@@ -107,16 +113,29 @@ struct ContentView: View {
                     // staged (Joshua, 2026-11-17). A click still explains.
                     .buttonStyle(BrandProminentButtonStyle(dimmed: model.toolbarStartBlockedReason != nil))
                     .keyboardShortcut(.defaultAction)
-                    .help(model.toolbarStartBlockedReason
-                          ?? (model.startRunsBatch ? "Start the batch: copy + verify every card"
-                              : "Begin copy + verify"))
+                    .help(model.toolbarStartBlockedReason ?? model.postGateStartRefusal
+                          ?? Self.startHelp(batch: model.startRunsBatch, fast: verifyModeRaw == "fast"))
+                    // The reason also shows in the strip over the center, far
+                    // from this button, so say it here where the click was.
+                    .popover(isPresented: Binding(get: { startRefusal != nil },
+                                                  set: { if !$0 { startRefusal = nil } }),
+                             arrowEdge: .bottom) {
+                        Label(startRefusal ?? "", systemImage: "info.circle")
+                            .font(.callout)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: 300, alignment: .leading)
+                            .padding(12)
+                    }
+                    .onChange(of: model.toolbarStartBlockedReason) { _, new in
+                        if new == nil { startRefusal = nil }
+                    }
             }
         }
         .sheet(item: $forceEjectTarget) { ForceEjectSheet(volume: $0) }
         .sheet(isPresented: $model.arcadeShown) { ArcadeSheet() }
         .sheet(isPresented: $model.historyShown) { JobHistoryView() }
         .sheet(isPresented: $model.cameraTermsShown) { CameraComponentTermsSheet() }
-        // Verify Existing Custody is its own window (DumptruckCoreApplication),
+        // Verify Old Copies is its own window (DumptruckCoreApplication),
         // not a sheet: a re-read can take hours, and as a sheet it held this
         // whole window modal, with no drops, eject or Start the entire time
         // (Joshua, 2026-09-28). The app owns its model and result wiring.
@@ -131,6 +150,16 @@ struct ContentView: View {
         // Last modifier on the body so the toolbar, the force-eject sheet and
         // the arcade sheet all inherit the operator's Text Size choice.
         .environment(\.dynamicTypeSize, TextScale.current(textScaleRaw).dynamicTypeSize)
+    }
+
+    /// Fast mode only compares sizes, so the tooltip must not promise a verify.
+    static func startHelp(batch: Bool, fast: Bool) -> String {
+        switch (batch, fast) {
+        case (true, true): return "Start the batch. Fast mode: size check only, copies are not verified (\u{2318}R)"
+        case (false, true): return "Begin copy. Fast mode: size check only, copies are not verified (\u{2318}R)"
+        case (true, false): return "Start the batch: copy + verify every card (\u{2318}R)"
+        case (false, false): return "Begin copy + verify (\u{2318}R)"
+        }
     }
 
     private func updateLine(_ update: AvailableUpdate) -> String {
@@ -149,9 +178,9 @@ struct ContentView: View {
                 Label(updateLine(update), systemImage: "arrow.down.circle")
                     .font(Typo.safety)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Button("Download") { model.openUpdateDownload() }
+                Button(AppModel.isPrivateBuild ? "Release Page" : "Download") { model.openUpdateDownload() }
                     .controlSize(.small)
-                    .help("Open the new version's disk image in your browser. With Homebrew: brew upgrade --cask dumptruck")
+                    .help(model.updateDownloadHelp)
                 Button("What's New") { NSWorkspace.shared.open(update.pageURL) }
                     .buttonStyle(.link)
                     .font(.caption)
@@ -170,7 +199,7 @@ struct ContentView: View {
         }
         if let notice = model.updateNotice {
             HStack(spacing: 8) {
-                Label(notice, systemImage: "checkmark.circle")
+                Label(notice, systemImage: UpdateCheck.isFailure(notice) ? "exclamationmark.circle" : "checkmark.circle")
                     .font(Typo.safetyBody)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -181,6 +210,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(HoverHighlightButtonStyle())
                 .foregroundStyle(.secondary)
+                .help("Dismiss this message")
                 .accessibilityLabel("Dismiss message")
             }
             .padding(.horizontal, 14).padding(.vertical, 5)
@@ -226,12 +256,42 @@ struct ContentView: View {
             .background(Semantics.warning.opacity(Semantics.wash))
         }
         if let err = model.lastEjectError {
-            Label(err, systemImage: "eject.circle")
+            // Dismissable like the setup message: it can outlive its cause
+            // once the drive is ejected in Finder or unplugged.
+            HStack(spacing: 8) {
+                Label(err, systemImage: "eject.circle")
+                    .font(Typo.safety)
+                    .foregroundStyle(Semantics.dangerText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button {
+                    model.lastEjectError = nil
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(HoverHighlightButtonStyle())
+                .foregroundStyle(.secondary)
+                .help("Dismiss this message")
+                .accessibilityLabel("Dismiss eject message")
+            }
+            .padding(.horizontal, 14).padding(.vertical, 5)
+            .background(Semantics.danger.opacity(Semantics.wash))
+        }
+    }
+}
+
+/// The banner's setup refusal, repeated beside the control that caused it.
+/// Dismissing the banner clears this too.
+struct SetupRefusalLine: View {
+    @EnvironmentObject var model: AppModel
+    let place: AppModel.SetupRefusalPlace
+
+    var body: some View {
+        if let reason = model.setupRefusal(at: place) {
+            Label(reason, systemImage: "exclamationmark.triangle.fill")
                 .font(Typo.safety)
-                .foregroundStyle(Semantics.dangerText)
+                .foregroundStyle(Semantics.warningText)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 14).padding(.vertical, 5)
-                .background(Semantics.danger.opacity(Semantics.wash))
         }
     }
 }

@@ -198,6 +198,11 @@ enum LooseSourceStaging {
             if name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) {
                 throw Refusal(message: "\(display(path)) has control characters in its name")
             }
+            // The engine refuses a backslash in a picked file's path, since
+            // Verify can't read it back from the checksum manifests.
+            if name.contains("\\") {
+                throw Refusal(message: "\(display(path)) has a backslash in its name")
+            }
             accepted.append((path, st.st_dev))
         }
 

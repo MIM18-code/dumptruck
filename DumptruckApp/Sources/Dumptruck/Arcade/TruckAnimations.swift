@@ -347,8 +347,10 @@ private struct VisibilityGate: ViewModifier {
             }
             .onReceive(NotificationCenter.default
                 .publisher(for: NSWindow.didChangeOcclusionStateNotification)) { _ in
+                    // canBecomeMain skips the menu bar item's window, which is
+                    // always visible and kept the gate open under a covered window.
                     windowVisible = NSApp.windows.contains {
-                        $0.isVisible && $0.occlusionState.contains(.visible)
+                        $0.canBecomeMain && $0.isVisible && $0.occlusionState.contains(.visible)
                     }
                     push()
                 }

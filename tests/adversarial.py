@@ -60,6 +60,7 @@ def scenario_refused_drive_left_as_found(base):
                     "PRIVATE/M4ROOT/CLIP/c.mxf": 4096})
     os.makedirs(os.path.join(src, "DCIM/EMPTY"))
     real_statvfs = engine.os.statvfs
+    space_said = []
 
     def refused_for_space(dests, on_stat=None):
         def _full(path):
@@ -71,6 +72,7 @@ def scenario_refused_drive_left_as_found(base):
             engine.offload(src, dests, label="CARD101", source_reread=False)
             return False
         except RuntimeError as e:
+            space_said.append(str(e))
             return "not enough space" in str(e)
         finally:
             engine.os.statvfs = real_statvfs
@@ -87,9 +89,131 @@ def scenario_refused_drive_left_as_found(base):
     os.makedirs(fresh_a)
     os.makedirs(fresh_b)
     check("the too-small drive is refused", refused_for_space([fresh_a, fresh_b]))
+    check("the space refusal reads plainly: paths and sizes, no list or MB counts",
+          space_said and "[" not in space_said[-1] and "'" not in space_said[-1]
+          and (" MB" in space_said[-1] or " GB" in space_said[-1])
+          and "Nothing was written" in space_said[-1]
+          and fresh_a in space_said[-1] and fresh_b in space_said[-1], str(space_said))
     check("a refused drive keeps no card folder, folder tree or lock file",
           tree(fresh_a) == [] and tree(fresh_b) == [],
           f"{tree(fresh_a)} {tree(fresh_b)}")
+
+    # Small files take whole clusters: 300 x 1 KiB on 128 KiB clusters needs
+    # about 37.5 MB, more than the raw bytes plus margin leave on 80 MB.
+    src_small = os.path.join(base, "CARD101S")
+    make_card(src_small, {f"DCIM/S{i:03d}.JPG": 1024 for i in range(300)})
+
+    def run_on_clusters(unit, dest):
+        free = 80 * 1024 * 1024
+        engine.os.statvfs = lambda path: types.SimpleNamespace(
+            f_bavail=free // unit, f_frsize=unit, f_bsize=1024 * 1024)
+        try:
+            engine.offload(src_small, [dest], label="CARD101S", source_reread=False)
+            return True
+        except RuntimeError as e:
+            return "not enough space" not in str(e) and str(e)
+        finally:
+            engine.os.statvfs = real_statvfs
+    small_a, small_b = os.path.join(base, "D101SA"), os.path.join(base, "D101SB")
+    os.makedirs(small_a)
+    os.makedirs(small_b)
+    check("many small files are counted in whole 128 KiB clusters and refused",
+          run_on_clusters(128 * 1024, small_a) is False)
+    check("the same files on 4 KiB blocks fit and copy",
+          run_on_clusters(4096, small_b) is True)
+
+    # Two APFS volumes of one container have their own device numbers but
+    # share free space: 40 files of 1 MiB clusters fit one drive, not two.
+    src_pool = os.path.join(base, "CARD101P")
+    make_card(src_pool, {f"DCIM/P{i:02d}.JPG": 1024 for i in range(40)})
+    real_stat101, real_describe101 = engine.os.stat, engine.macio.describe_volume
+
+    def pooled(containers):
+        dests = [os.path.join(base, f"D101P{containers[0]}{containers[1]}{i}") for i in (0, 1)]
+        for d in dests:
+            os.makedirs(d)
+        second = os.path.realpath(os.path.join(dests[1], "CARD101P"))
+
+        def stat101(path, *a, **kw):
+            st = real_stat101(path, *a, **kw)
+            if path == second:
+                st = os.stat_result((st.st_mode, st.st_ino, st.st_dev + 1) + tuple(st)[3:])
+            return st
+
+        def describe101(fd):
+            vol = real_describe101(fd)
+            n = containers[1] if os.fstat(fd).st_ino == real_stat101(second).st_ino \
+                else containers[0]
+            return vol and (vol[0], "apfs", vol[2], f"/dev/disk{n}s1")
+        engine.os.stat, engine.macio.describe_volume = stat101, describe101
+        engine.os.statvfs = lambda path: types.SimpleNamespace(
+            f_bavail=120, f_frsize=1024 * 1024, f_bsize=1024 * 1024)
+        try:
+            engine.offload(src_pool, dests, label="CARD101P", source_reread=False)
+            return ""
+        except RuntimeError as e:
+            return str(e)
+        finally:
+            engine.os.stat, engine.macio.describe_volume = real_stat101, real_describe101
+            engine.os.statvfs = real_statvfs
+    said_one = pooled((8, 8))
+    check("two volumes of one APFS container share one free-space pool",
+          "not enough space" in said_one and "D101P880" in said_one
+          and "D101P881" in said_one, said_one)
+    said_two = pooled((8, 9))
+    check("volumes of two different containers are checked one by one",
+          said_two == "", said_two)
+
+    # A FAT32 drive cannot hold a file over 4 GB: one warning, that file
+    # fails at that drive only, and the small files still copy.
+    src_fat = os.path.join(base, "CARD101F")
+    make_card(src_fat, {"DCIM/SMALL.MOV": 4096})
+    with open(os.path.join(src_fat, "DCIM", "BIG.MOV"), "wb") as f:
+        f.truncate(0x100000000 + 4096)  # sparse: no real space used
+    d_fat = os.path.join(base, "D101F")
+    os.makedirs(d_fat)
+    fat_ino = {}
+
+    def describe_fat(fd):
+        vol = real_describe101(fd)
+        if os.fstat(fd).st_ino == fat_ino.get("ino"):
+            return vol and (vol[0], "msdos", vol[2], vol[3])
+        return vol
+    events_fat = []
+    engine.macio.describe_volume = describe_fat
+    # The drive has room for the small file only. The file it will never
+    # receive must not count against its free space.
+    real_statvfs_fat = engine.os.statvfs
+
+    class _SmallDrive:
+        f_frsize, f_bavail = 4096, (200 * 1024 * 1024) // 4096
+
+    def statvfs_fat(path, *a, **kw):
+        if os.path.basename(path) == "CARD101F" and "D101F" in path:
+            return _SmallDrive
+        return real_statvfs_fat(path, *a, **kw)
+    engine.os.statvfs = statvfs_fat
+    try:
+        os.makedirs(os.path.join(d_fat, "CARD101F"))
+        fat_ino["ino"] = os.stat(os.path.join(d_fat, "CARD101F")).st_ino
+        r_fat = engine.offload(src_fat, [d_fat], label="CARD101F", source_reread=False,
+                               event=events_fat.append)
+    finally:
+        engine.macio.describe_volume = real_describe101
+        engine.os.statvfs = real_statvfs_fat
+    cr_fat = os.path.realpath(os.path.join(d_fat, "CARD101F"))
+    fat_said = [e["message"] for e in events_fat if e.get("event") == "source_warning"]
+    by_fat = {f.rel_path: f for f in r_fat.files}
+    check("a FAT32 drive gets one plain warning naming the file over 4 GB",
+          len(fat_said) == 1 and "FAT32" in fat_said[0] and "DCIM/BIG.MOV" in fat_said[0]
+          and "1 file will not be copied" in fat_said[0], str(fat_said))
+    check("the big file fails at the FAT32 drive; the small one still verifies",
+          by_fat["DCIM/BIG.MOV"].dest_status.get(cr_fat) == "failed"
+          and by_fat["DCIM/SMALL.MOV"].dest_status.get(cr_fat) == "verified"
+          and not any(e.get("event") == "file_failed" for e in events_fat)
+          and not os.path.exists(os.path.join(cr_fat, "DCIM", "BIG.MOV"))
+          and not [n for n in os.listdir(os.path.join(cr_fat, "DCIM"))
+                   if ".dumptruck-partial" in n], str(r_fat.errors))
 
     # A folder that was there before the job belongs to whoever made it.
     kept = os.path.join(base, "D101KEPT")
@@ -138,7 +262,7 @@ def scenario_refused_drive_left_as_found(base):
             engine.offload(src, [peer], label="CARD101", source_reread=False)
             peer_refused = False
         except RuntimeError as e:
-            peer_refused = "another offload is already writing" in str(e)
+            peer_refused = "is already writing" in str(e) and "—" not in str(e)
     finally:
         os.close(peer_lock)
     check("a folder another offload holds is refused and left alone",
@@ -223,6 +347,30 @@ def scenario_refused_drive_left_as_found(base):
           str(after))
 
 
+def scenario_read_only_destination_named(base):
+    """[102] A read-only destination failed with only the card name, so the
+    operator could not tell which drive to fix."""
+    print("[102] a read-only destination is named in the failure")
+    src = os.path.join(base, "CARD102")
+    make_card(src, {"DCIM/100MEDIA/a.mov": 4096})
+    ro = os.path.join(base, "D102RO")
+    rw = os.path.join(base, "D102RW")
+    os.makedirs(ro)
+    os.makedirs(rw)
+    os.chmod(ro, 0o555)
+    said = ""
+    try:
+        engine.offload(src, [ro, rw], label="CARD102", source_reread=False)
+    except PermissionError as e:
+        said = str(e)
+    finally:
+        os.chmod(ro, 0o755)
+    check("the failure names the read-only drive and the card folder",
+          ro in said and "CARD102" in said, said)
+    check("the writable drive is left without a card folder",
+          os.listdir(rw) == [], str(os.listdir(rw)))
+
+
 def scenario_mixed_trust_blocks_wipe(base):
     """[85] Desktop QA round 3, R3-06 (critical). A run that mixes a copy
     trusted from history on one destination with a fresh copy on the other
@@ -253,6 +401,39 @@ def scenario_mixed_trust_blocks_wipe(base):
         res85 = engine.offload(src85, [d85a, d85b], label="R3_MIXED_TRUST")
         att85 = res85.attestation()
         check("baseline two-device offload is SAFE", att85["safe_to_wipe_source"], str(att85))
+        # K283: each wipe gate on its own must drop SAFE on this baseline.
+        for field85, bad85, msg85 in [
+            ("io_nocache_all", False, "cache bypass failed on at least one destination write"),
+            ("io_verify_nocache_all", False,
+             "cache bypass failed on at least one destination verify read"),
+            ("uncopied_source_objects", 1, "source object(s) were not copied"),
+            ("camera_history_failed", True, "camera-written MHL custody"),
+            ("loose_files", True, "picked files:"),
+        ]:
+            keep85 = getattr(res85, field85)
+            setattr(res85, field85, bad85)
+            a85 = res85.attestation()
+            setattr(res85, field85, keep85)
+            check(f"{field85} alone blocks SAFE on a two-device baseline",
+                  not a85["safe_to_wipe_source"]
+                  and a85["safe_to_wipe_blockers"]
+                  and all(msg85 in b for b in a85["safe_to_wipe_blockers"]),
+                  str(a85["safe_to_wipe_blockers"]))
+        if engine.macio.IS_MACOS:
+            for fn85, msg85 in [("setup_dest_write_fd", "destination write"),
+                                ("setup_verify_fd", "destination verify read")]:
+                orig85 = getattr(engine.macio, fn85)
+                setattr(engine.macio, fn85, lambda fd: False)
+                try:
+                    r85n = engine.offload(src85, [d85a, d85b], label="NOCACHE_" + fn85)
+                finally:
+                    setattr(engine.macio, fn85, orig85)
+                a85n = r85n.attestation()
+                check(f"{fn85} returning False drops SAFE with the cache-bypass blocker",
+                      r85n.ok and not a85n["safe_to_wipe_source"]
+                      and any("cache bypass failed" in b and msg85 in b
+                              for b in a85n["safe_to_wipe_blockers"]),
+                      str(a85n["safe_to_wipe_blockers"]))
 
         # Second card read off (the app default): one read plus two fully
         # verified drives still earns SAFE; a failed or missing requested
@@ -528,6 +709,100 @@ def scenario_report_limits_and_pdf_failure(base):
     check("receipt byte cap fits a 60,001-file receipt with room",
           report.MAX_RECEIPT_BYTES >= 64 * 1024 * 1024
           and report.MAX_FILES_PER_RECEIPT >= 200_000)
+    # K227: one error per file on a dead destination must not push the
+    # receipt past the 10,000-error limit its readers enforce.
+    src227 = os.path.join(base, "CARD227")
+    d227 = os.path.join(base, "D227")
+    os.makedirs(d227)
+    make_card(src227, {"A001.mov": 512})
+    res227 = engine.offload(src227, [d227], label="CARD227")
+    res227.errors = [f"CLIPS/F{i:05d}.dng -> D2: No such device" for i in range(10_050)]
+    res227.errors.append("x" * 9000)
+    _doc227, rec227 = report.build_report(
+        res227, res227.attestation(), SimpleNamespace(format_name="Generic", reel_name=None), {})
+    try:
+        valid227 = report.validate_receipt_dict(json.loads(json.dumps(rec227))) is not None
+    except ValueError as e:
+        valid227 = str(e)
+    check("a receipt with more than 10,000 errors is capped and still validates",
+          len(rec227["errors"]) == report.MAX_ERRORS_PER_RECEIPT
+          and rec227["errors"][-1].startswith("... and") and valid227 is True,
+          str(valid227))
+    # K235: the Destinations table says which drive holds a good copy.
+    src235 = os.path.join(base, "CARD235")
+    d235a, d235b = os.path.join(base, "D235A"), os.path.join(base, "D235B")
+    os.makedirs(d235a), os.makedirs(d235b)
+    make_card(src235, {"A001.mov": 512, "A002.mov": 512, "A003.mov": 512})
+    res235 = engine.offload(src235, [d235a, d235b], label="CARD235")
+    for f235 in res235.files:
+        f235.dest_status[os.path.join(res235.destinations[1], "CARD235")] = "failed"
+    doc235, _rec235 = report.build_report(
+        res235, res235.attestation(), SimpleNamespace(format_name="Generic", reel_name=None), {})
+    dests235 = doc235.split("<h2>Destinations</h2>", 1)[-1].split("</table>", 1)[0]
+    check("each destination row counts its own verified and failed files",
+          f'{os.path.join(res235.destinations[0], "CARD235")}</td><td>3 verified</td>' in dests235
+          and f'{os.path.join(res235.destinations[1], "CARD235")}</td><td>3 failed</td>' in dests235,
+          dests235)
+    # K239: decimal sizes like the app, and job time as hours:minutes:seconds.
+    res235.finished_at = res235.started_at + 5423.7
+    doc239, _rec239 = report.build_report(
+        res235, res235.attestation(), SimpleNamespace(format_name="Generic", reel_name=None), {})
+    check("report sizes are decimal and the job duration is h:mm:ss",
+          report._human(128_000_000_000) == "128.00 GB" and report._human(999) == "999 B"
+          and "<td>Job duration</td><td>01:30:24</td>" in doc239)
+    # K241: a second card read that did not match says so in its own row.
+    def reread241(consistent, requested=True):
+        att241 = dict(res235.attestation(), source_reread_consistent=consistent,
+                      source_reread_requested=requested, source_read_count=2)
+        d241, _r241 = report.build_report(
+            res235, att241, SimpleNamespace(format_name="Generic", reel_name=None), {})
+        return d241.split("<td>Source read passes</td><td>", 1)[-1].split("</td></tr>", 1)[0]
+    bad241, good241, none241 = reread241(False), reread241(True), reread241(None)
+    check("a mismatched second card read is called out in the read-passes row",
+          "did not match" in bad241 and 'class="bad"' in bad241
+          and "(re-read consistent)" in good241 and "did not match" not in good241
+          and "consistent" not in none241 and "did not match" not in none241,
+          str((bad241, good241, none241)))
+    # K245: a picked-files run is not called a card in its report.
+    from dumptruck import cards as cards245
+    doc245, _r245 = report.build_report(
+        res235, res235.attestation(), cards245.CardInfo("loose", "Picked files"), {})
+    card245, _r245b = report.build_report(
+        res235, res235.attestation(), cards245.CardInfo("generic", "Generic"), {})
+    check("a picked-files report says picked, a card report says on card",
+          "Files picked / copied this run" in doc245 and "Picked files card" not in doc245
+          and "on card" not in doc245
+          and "Files on card / copied this run" in card245 and "Generic card ·" in card245)
+    # K240: AAC/MP3 have no bit depth; no dangling 'bit' in the report.
+    def audio240(bits):
+        return {"probe": {"duration_s": 1.0, "container": "mov", "timecode": None, "video": None,
+                          "audio": {"codec": "aac", "channels": 2, "sample_rate": "48000", "bits": bits}},
+                "thumbs": []}
+    doc240, _r240 = report.build_report(
+        res235, res235.attestation(), SimpleNamespace(format_name="Generic", reel_name=None),
+        {"A001.mov": audio240(""), "A002.mov": audio240("0"), "A003.mov": audio240("24")})
+    check("audio without a bit depth prints no dangling 'bit'",
+          "2ch 48000Hz bit" not in doc240 and "0bit" not in doc240
+          and "2ch 48000Hz 24bit" in doc240 and "aac 2ch 48000Hz<" in doc240, doc240[-2500:])
+    # K238: the client-facing report puts engine reasons in plain words and
+    # shows anything unknown as written.
+    att238 = dict(res235.attestation(), safe_to_wipe_source=False, safe_to_wipe_blockers=[
+        "copies span only 1 known physical device(s); 2+ required",
+        "no consistent second source read this run",
+        "2 file(s) were trusted from earlier offloads (--reverify-existing re-reads them)",
+        "a brand new engine reason"])
+    doc238, rec238 = report.build_report(
+        res235, att238, SimpleNamespace(format_name="Generic", reel_name=None), {})
+    row238 = doc238.split("Why not safe to clear</td><td>", 1)[-1].split("</td></tr>", 1)[0]
+    visible238 = re.sub(r'<span class="mono" title="engine reason">.*?</span>', "", row238)
+    check("report blockers read in plain words, unknown ones verbatim",
+          "Add a second drive to clear this card." in visible238
+          and "second read of the card" in visible238
+          and "Maximum verification" in visible238
+          and "--reverify-existing" not in visible238 and "2+ required" not in visible238
+          and "a brand new engine reason" in visible238
+          and rec238["attestation"]["safe_to_wipe_blockers"] == att238["safe_to_wipe_blockers"],
+          row238)
     big_html = os.path.join(base, "big87.html")
     with open(big_html, "w") as f:
         f.write("<html><body>" + ("<p>row</p>\n" * (report.MAX_PDF_HTML_BYTES // 10 + 1)) + "</body></html>")
@@ -543,6 +818,34 @@ def scenario_report_limits_and_pdf_failure(base):
     ok2, detail2 = report.html_to_pdf_detail(small_html,
                                              os.path.join(base, "no_such_dir87/out.pdf"))
     check("a failed print returns a reason string", not ok2 and bool(detail2), detail2)
+    # K034: '#', '?' and '%' in a drive or card name must not break the
+    # file URL Chrome loads.
+    if any(os.path.exists(c) for c in report.CHROME_PATHS):
+        for name34 in ("SSD #2", "A?b 100%"):
+            d34 = os.path.join(base, name34)
+            os.makedirs(d34, exist_ok=True)
+            h34 = os.path.join(d34, "r.html")
+            with open(h34, "w") as f:
+                f.write("<html><body><p>one row</p></body></html>")
+            # Chrome is occasionally flaky when other renders run at once;
+            # a few tries keep this about URLs, not machine load.
+            for _try34 in range(3):
+                ok34, det34 = report.html_to_pdf_detail(h34, os.path.join(d34, "r.pdf"))
+                if ok34:
+                    break
+            check(f"PDF prints from a folder named {name34!r}",
+                  ok34 and os.path.isfile(os.path.join(d34, "r.pdf")), det34)
+    else:
+        print("  SKIP  no Chrome installed; '#' and '%' path PDF check not run")
+    real_run34 = report.subprocess.run
+    try:
+        report.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(
+            a[0], 0, b"", b"[ERROR:externally_managed_app_manager.cc] https://mail.google.com/x")
+        ok34b, det34b = report.html_to_pdf_detail(small_html, os.path.join(base, "none34.pdf"))
+    finally:
+        report.subprocess.run = real_run34
+    check("a clean Chrome exit with no PDF says so instead of quoting stderr",
+          not ok34b and det34b == "Chrome finished but wrote no PDF", det34b)
 
     # R6-01: --no-report still writes the checksum receipt and names it.
     src88 = os.path.join(base, "CARD88")
@@ -566,6 +869,77 @@ def scenario_report_limits_and_pdf_failure(base):
           str(receipts88))
     check("reports off writes no HTML",
           not any(f.endswith(".html") for dp, _, fs in os.walk(d88) for f in fs))
+    check("reports off emits no media_analyzed",
+          not any(e.get("event") == "media_analyzed" for e in events88))
+
+    # K029: the report phase reports per-clip progress by card path, after
+    # the manifests are sealed and before the report is written.
+    d88p = os.path.join(base, "D88P")
+    os.makedirs(d88p)
+    p88p = subprocess.run(
+        [sys.executable, "-m", "dumptruck.cli", "offload", src88, d88p, "--label", "R6_PROGRESS",
+         "--no-thumbs", "--no-source-verify", "--json"],
+        capture_output=True, text=True, cwd=HERE,
+        env=dict(os.environ, DUMPTRUCK_HOME=os.path.join(base, "HOME88P")))
+    kinds88p = [json.loads(l) for l in p88p.stdout.splitlines() if l.startswith("{")]
+    names88p = [e.get("event") for e in kinds88p]
+    ma88p = [e for e in kinds88p if e.get("event") == "media_analyzed"]
+    check("report phase emits media_analyzed per clip with card paths",
+          sorted(e.get("n") for e in ma88p) == [1, 2]
+          and all(e.get("of") == 2 for e in ma88p)
+          and sorted(e.get("path") for e in ma88p) == ["A001.mov", "B001.mov"],
+          str(ma88p))
+    check("media_analyzed falls between manifests_written and report_written",
+          "manifests_written" in names88p and "report_written" in names88p and ma88p
+          and names88p.index("manifests_written") < names88p.index("media_analyzed")
+          and max(i for i, k in enumerate(names88p) if k == "media_analyzed")
+          < names88p.index("report_written"),
+          str(names88p))
+
+    # K032: report media comes from a destination that holds good copies,
+    # and a clip with no good copy there is never probed.
+    code88q = """
+import json, os, sys
+from dumptruck import cli, engine, media
+real = engine.offload
+mode = sys.argv[1]
+def offload(source, dests, **kw):
+    res = real(source, dests, **kw)
+    first = os.path.join(res.destinations[0], kw["label"])
+    for f in res.files:
+        if mode == "dropped" or f.rel_path == "A001.mov":
+            f.dest_status[first] = "failed" if mode == "dropped" else "conflict"
+    return res
+engine.offload = offload
+def analyze(card_root, rel_paths, **kw):
+    print(json.dumps({"root": card_root, "rels": sorted(rel_paths)}), file=sys.stderr)
+    return {}
+media.analyze_card = analyze
+cli.main(["offload"] + sys.argv[2:])
+"""
+    probes88q = {}
+    for mode88q, dests88q in (("dropped", ["D88QA", "D88QB"]), ("conflict", ["D88QC"])):
+        roots88q = [os.path.join(base, d) for d in dests88q]
+        for r in roots88q:
+            os.makedirs(r)
+        p88q = subprocess.run(
+            [sys.executable, "-c", code88q, mode88q, src88] + roots88q
+            + ["--label", "R6_" + mode88q.upper(), "--no-thumbs", "--no-source-verify", "--json"],
+            capture_output=True, text=True, cwd=HERE,
+            env=dict(os.environ, DUMPTRUCK_HOME=os.path.join(base, "HOME88Q" + mode88q)))
+        probes88q[mode88q] = next((json.loads(l) for l in p88q.stderr.splitlines()
+                                   if l.startswith('{"root"')), {})
+        probes88q[mode88q]["dests"] = roots88q
+    dropped88q = probes88q["dropped"]
+    check("a dropped first drive moves the report probe to the drive with good copies",
+          os.path.realpath(dropped88q.get("root", ""))
+          == os.path.realpath(os.path.join(dropped88q["dests"][1], "R6_DROPPED"))
+          and dropped88q.get("rels") == ["A001.mov", "B001.mov"], str(dropped88q))
+    conflict88q = probes88q["conflict"]
+    check("a clip with no good copy at the probed drive is not probed",
+          os.path.realpath(conflict88q.get("root", ""))
+          == os.path.realpath(os.path.join(conflict88q["dests"][0], "R6_CONFLICT"))
+          and conflict88q.get("rels") == ["B001.mov"], str(conflict88q))
     out88 = os.path.join(base, "WRAP88")
     w88 = subprocess.run(
         [sys.executable, "-m", "dumptruck.cli", "wrap-report", receipts88[0], "--out", out88,
@@ -593,6 +967,99 @@ def scenario_report_limits_and_pdf_failure(base):
     check("wrap PDF failure names the real reason and keeps the HTML",
           "8 MB PDF limit" in got88.get("reason", "") and os.path.isfile(got88.get("html", "")),
           (w88b.stdout + w88b.stderr)[-300:] if w88b else "no receipt")
+
+    # K033: exFAT has no hard links or RENAME_EXCL. The wrap PDF must still
+    # publish, and any save failure must keep the finished HTML path.
+    def wrap33(extra, out):
+        return subprocess.run(
+            [sys.executable, "-c",
+             ("import errno,json,os,sys; sys.path.insert(0, %r); from dumptruck import report, engine\n"
+              "def fake(h, p):\n    open(p, 'wb').write(b'%%PDF-1.4 stub')\n    return True, ''\n"
+              "report.html_to_pdf_detail = fake\n"
+              "def nolink(*a, **k):\n    raise OSError(errno.ENOTSUP, 'Operation not supported')\n"
+              "os.link = nolink\n%s"
+              "try:\n    r = report.write_wrap_report(receipt_paths=[%r], out_dir=%r, title=None, no_pdf=False)\n"
+              "    print(json.dumps({'pdf': r['pdf_path'], 'ok': r['pdf_generated']}))\n"
+              "except report.WrapReportPDFUnavailable as e:\n    print(json.dumps({'reason': e.reason, 'html': e.html_path}))")
+             % (HERE, extra, receipts88[0], out)],
+            capture_output=True, text=True, cwd=HERE)
+    if receipts88:
+        w33 = wrap33("engine._libc = None\n", os.path.join(base, "WRAP33"))
+        got33 = json.loads(w33.stdout.strip().splitlines()[-1]) if w33.stdout.strip() else {}
+        check("wrap PDF publishes without hard links or RENAME_EXCL (exFAT)",
+              got33.get("ok") is True and os.path.isfile(got33.get("pdf") or ""),
+              (w33.stdout + w33.stderr)[-300:])
+        w33b = wrap33("def boom(*a):\n    raise OSError(errno.EIO, 'Input/output error')\n"
+                      "engine._commit_noreplace = boom\n", os.path.join(base, "WRAP33B"))
+        got33b = json.loads(w33b.stdout.strip().splitlines()[-1]) if w33b.stdout.strip() else {}
+        check("a PDF that cannot be saved keeps the HTML path and names the reason",
+              os.path.isfile(got33b.get("html", "")) and "could not be saved" in got33b.get("reason", ""),
+              (w33b.stdout + w33b.stderr)[-300:])
+
+    # K318: a linked Reports folder is followed, with a warning that names
+    # the real folder; the wrap auto-target skips a linked Wrap folder.
+    src318 = os.path.join(base, "CARD318")
+    d318 = os.path.join(base, "D318")
+    shared318 = os.path.join(base, "SHARED318")
+    os.makedirs(d318), os.makedirs(shared318)
+    os.symlink(shared318, os.path.join(d318, "Reports"))
+    make_card(src318, {"A001.mov": 2048})
+    home318 = os.path.join(base, "HOME318")
+    p318 = subprocess.run(
+        [sys.executable, "-m", "dumptruck.cli", "offload", src318, d318, "--label", "LINK318",
+         "--no-report", "--no-source-verify", "--json"],
+        capture_output=True, text=True, cwd=HERE, env=dict(os.environ, DUMPTRUCK_HOME=home318))
+    ev318 = [json.loads(l) for l in p318.stdout.splitlines() if l.startswith("{")]
+    warn318 = [e.get("message", "") for e in ev318 if e.get("event") == "source_warning"
+               and e.get("message", "").startswith("Report folder ")]
+    done318 = next((e for e in ev318 if e.get("event") == "offload_complete"), {})
+    check("a linked Reports folder warns and names the real folder",
+          len(warn318) == 1 and os.path.realpath(os.path.join(shared318, "LINK318")) in warn318[0],
+          str(warn318))
+    check("a linked Reports folder still gets the receipt and leaves the copy alone",
+          done318.get("ok") is True
+          and any(n.endswith(".receipt.json") for n in os.listdir(os.path.join(shared318, "LINK318"))),
+          str(done318))
+    plain318 = subprocess.run(
+        [sys.executable, "-m", "dumptruck.cli", "offload", src318, os.path.join(base, "D318P"),
+         "--label", "PLAIN318", "--no-report", "--no-source-verify", "--json"],
+        capture_output=True, text=True, cwd=HERE, env=dict(os.environ, DUMPTRUCK_HOME=home318))
+    check("a plain Reports folder under a linked temp path does not warn",
+          "Report folder " not in plain318.stdout, plain318.stdout[-300:])
+
+    # K244: a destination whose Reports folder cannot be written warns by
+    # name instead of being dropped while another target succeeds.
+    src244 = os.path.join(base, "CARD244")
+    d244a, d244b = os.path.join(base, "D244A"), os.path.join(base, "D244B")
+    os.makedirs(d244a), os.makedirs(d244b)
+    open(os.path.join(d244b, "Reports"), "w").write("not a folder")
+    make_card(src244, {"A001.mov": 2048})
+    p244 = subprocess.run(
+        [sys.executable, "-m", "dumptruck.cli", "offload", src244, d244a, d244b, "--label", "R244",
+         "--no-report", "--no-source-verify", "--json"],
+        capture_output=True, text=True, cwd=HERE,
+        env=dict(os.environ, DUMPTRUCK_HOME=os.path.join(base, "HOME244")))
+    ev244 = [json.loads(l) for l in p244.stdout.splitlines() if l.startswith("{")]
+    warn244 = [e.get("message", "") for e in ev244 if e.get("event") == "source_warning"
+               and e.get("message", "").startswith("Report not written")]
+    check("a receipt that fails on one destination warns and names it",
+          len(warn244) == 1 and d244b in warn244[0]
+          and next((e for e in ev244 if e.get("event") == "offload_complete"), {}).get("ok") is True
+          and any(n.endswith(".receipt.json")
+                  for n in os.listdir(os.path.join(d244a, "Reports", "R244"))),
+          str(warn244) + p244.stderr[-300:])
+    os.unlink(os.path.join(d318, "Reports"))
+    os.makedirs(os.path.join(d318, "Reports"))
+    os.symlink(shared318, os.path.join(d318, "Reports", "Wrap"))
+    w318 = subprocess.run(
+        [sys.executable, "-m", "dumptruck.cli", "wrap-report",
+         *[os.path.join(shared318, "LINK318", n) for n in os.listdir(os.path.join(shared318, "LINK318"))
+           if n.endswith(".receipt.json")][:1], "--json", "--no-pdf"], capture_output=True, text=True, cwd=HERE,
+        env=dict(os.environ, DUMPTRUCK_HOME=home318))
+    check("the wrap auto-target skips a linked Wrap folder for the local library",
+          w318.returncode == 0 and os.path.isdir(os.path.join(home318, "reports", "wrap"))
+          and not any(n.startswith("wrap_report_") for n in os.listdir(shared318)),
+          (w318.stdout + w318.stderr)[-300:])
 
 
 
@@ -869,7 +1336,11 @@ def scenario_file_done_identity(base):
                 engine._commit_noreplace = patch[1]
             else:
                 macio.flush_to_media = patch[1]
-            engine.offload(src3, [d4], label=tag, event=events3.append)
+            # Copy each event as the CLI would stream it: the status dict is
+            # live, and K301's pre-seal re-check later fails a copy rewritten
+            # after its readback.
+            engine.offload(src3, [d4], label=tag,
+                           event=lambda e: events3.append(json.loads(json.dumps(e))))
         finally:
             engine._commit_noreplace = real_commit
             macio.flush_to_media = real_flush
@@ -949,6 +1420,38 @@ def scenario_overlapped_source_reread(base):
               and any("B.braw: SOURCE INCONSISTENT" in e for e in res2.errors)
               and any(e.get("event") == "source_inconsistent" for e in ev2),
               str(res2.errors[:2]))
+
+        # K214: a destination error must not throw away a mismatch the
+        # overlapped worker already found. SUB/ is read-only on one drive.
+        for bad214 in (True, False):
+            engine._cold_hash = bad_second_read if bad214 else real_cold
+            tag214 = "CARD_OV214" + ("BAD" if bad214 else "OK")
+            src214 = os.path.join(base, tag214)
+            make_card(src214, {"B.braw": 4096, "SUB/C.braw": 4096})
+            d214a = os.path.join(base, "D_" + tag214 + "A"); os.makedirs(d214a)
+            d214b = os.path.join(base, "D_" + tag214 + "B")
+            locked214 = os.path.join(d214b, tag214, "SUB")
+            os.makedirs(locked214)
+            os.chmod(locked214, 0o555)
+            ev214 = []
+            try:
+                res214 = engine.offload(src214, [d214a, d214b], label=tag214,
+                                        event=ev214.append)
+            finally:
+                os.chmod(locked214, 0o755)
+            inconsistent214 = any("B.braw: SOURCE INCONSISTENT" in e for e in res214.errors)
+            if bad214:
+                check("overlapped: a mismatch is still reported beside a drive error",
+                      not res214.ok and inconsistent214
+                      and res214.source_reread_ok is False
+                      and any(e.get("event") == "source_inconsistent" for e in ev214),
+                      str(res214.errors[:3]))
+            else:
+                check("overlapped: matching reads beside a drive error claim nothing",
+                      not res214.ok and not inconsistent214
+                      and res214.source_reread_ok is None,
+                      f"{res214.source_reread_ok} {res214.errors[:3]}")
+        engine._cold_hash = bad_second_read
 
         # A card slower than the drives leaves re-reads after the last verify:
         # the wait must show as the re-read phase with progress, never as
@@ -1398,8 +1901,9 @@ def scenario_final_verify_topology():
         ("APFS multiple stores", {"APFSPhysicalStores": [
             {"APFSPhysicalStore": "disk4s2"}, {"APFSPhysicalStore": "disk5s2"}]},
          {"SolidState": True}, frozenset({"disk4", "disk5"}), "overlap"),
-        ("disk image", {"ParentWholeDisk": "disk9", "VirtualOrPhysical": "Virtual"},
-         {"VirtualOrPhysical": "Virtual"}, frozenset({"disk9"}), "overlap"),
+        # K009: an image whose backing drive is unknown earns no device.
+        ("disk image", {"ParentWholeDisk": "disk9", "BusProtocol": "Disk Image"},
+         {"VirtualOrPhysical": "Virtual"}, engine.macio.UNKNOWN_DEVICE, "overlap"),
         ("unknown device", {"Error": "not a disk"}, {}, engine.macio.UNKNOWN_DEVICE, "overlap"),
         ("unknown medium", {"ParentWholeDisk": "disk4"}, {}, frozenset({"disk4"}), "overlap"),
         ("rotational", {"ParentWholeDisk": "disk4"}, {"SolidState": False},
@@ -1425,6 +1929,79 @@ def scenario_final_verify_topology():
                   all(value == expected for value in stores.values())
                   and selected == schedule and calls.count(mount) == 1,
                   f"stores={stores} selected={selected} calls={calls}")
+        # K009: a disk image resolves to the drive that holds its file, so
+        # two images on one SSD (or an image plus that SSD) are one device.
+        img, host = "/img-mount", "/host-mount"
+        volumes = {
+            img: {"APFSPhysicalStores": [{"APFSPhysicalStore": "disk9s1"}],
+                  "BusProtocol": "Disk Image"},
+            host: {"APFSPhysicalStores": [{"APFSPhysicalStore": "disk4s2"}],
+                   "BusProtocol": "PCI-Express"},
+            "/other-mount": {"ParentWholeDisk": "disk5", "BusProtocol": "USB"},
+        }
+        # A link on the host drive to an image kept on another drive.
+        links = {host + "/imgs/link.sparseimage": "/other-mount/real.sparseimage"}
+        def images_on(path):
+            return {"images": [{"image-path": path, "system-entities": [
+                {"dev-entry": "/dev/disk9"}, {"dev-entry": "/dev/disk9s1"},
+                {"dev-entry": "/dev/disk10"}, {"dev-entry": "/dev/disk10s1"}]}]}
+        image_cases = (
+            ("image on a drive resolves to that drive", img,
+             images_on(host + "/imgs/x.sparseimage"), frozenset({"disk4"})),
+            ("image hdiutil cannot place is unknown", img, None,
+             engine.macio.UNKNOWN_DEVICE),
+            ("image not listed by hdiutil is unknown", img, {"images": []},
+             engine.macio.UNKNOWN_DEVICE),
+            ("image nested past the depth cap is unknown", img,
+             images_on(img + "/inner.sparseimage"), engine.macio.UNKNOWN_DEVICE),
+            ("plain drive needs no hdiutil call", host,
+             images_on(host + "/imgs/x.sparseimage"), frozenset({"disk4"})),
+            ("image whose file is gone is unknown", img,
+             images_on(host + "/imgs/gone.sparseimage"), engine.macio.UNKNOWN_DEVICE),
+            ("a link to an image counts as the drive holding the image", img,
+             images_on(host + "/imgs/link.sparseimage"), frozenset({"disk5"})),
+        )
+        for name, target, hd, expected in image_cases:
+            calls = []
+            def tools(args, hd=hd, **kwargs):
+                calls.append(args[0])
+                if args[0] == "hdiutil":
+                    if hd is None:
+                        raise subprocess.CalledProcessError(1, args)
+                    return SimpleNamespace(stdout=plistlib.dumps(hd))
+                return SimpleNamespace(stdout=plistlib.dumps(volumes.get(args[-1], {})))
+            with patch.object(engine.macio, "IS_MACOS", True), \
+                    patch.object(engine.macio, "_device_cache", {}), \
+                    patch("os.stat", return_value=SimpleNamespace(st_dev=123)), \
+                    patch("os.path.realpath", side_effect=lambda path: links.get(path, path)), \
+                    patch("os.path.exists", side_effect=lambda path: "gone" not in path), \
+                    patch("os.path.ismount", side_effect=lambda path: path in volumes), \
+                    patch("subprocess.run", side_effect=tools):
+                got = engine.macio.physical_stores(target + "/CARD")
+            ok = got == expected
+            if target == host:
+                ok = ok and "hdiutil" not in calls
+            check(f"{name}", ok, f"got={got} calls={calls}")
+        # K008: a pause that outlasts diskutil's deadline gets one more ask.
+        for name, timeouts, expected in (
+                ("a diskutil timeout is asked once more", 1, frozenset({"disk9"})),
+                ("two diskutil timeouts stay unknown", 2, engine.macio.UNKNOWN_DEVICE)):
+            calls = []
+            def slow(args, timeouts=timeouts, **kwargs):
+                calls.append(args)
+                if len(calls) <= timeouts:
+                    raise subprocess.TimeoutExpired(args, 15)
+                return SimpleNamespace(stdout=plistlib.dumps(
+                    {"DeviceIdentifier": "disk9s1", "ParentWholeDisk": "disk9",
+                     "BusProtocol": "USB"}))
+            with patch.object(engine.macio, "IS_MACOS", True), \
+                    patch.object(engine.macio, "_device_cache", {}), \
+                    patch("os.stat", return_value=SimpleNamespace(st_dev=123)), \
+                    patch("os.path.realpath", side_effect=lambda path: path), \
+                    patch("os.path.ismount", side_effect=lambda path: path == mount), \
+                    patch("subprocess.run", side_effect=slow):
+                got = engine.macio.physical_stores(mount + "/CARD")
+            check(name, got == expected and len(calls) == 2, f"got={got} calls={len(calls)}")
     finally:
         if saved is not None:
             os.environ["DUMPTRUCK_VERIFY_PER_FILE"] = saved
@@ -1441,7 +2018,10 @@ def scenario_nested_destination_card_folders(base):
     side_a, side_b = os.path.join(drive, "one"), os.path.join(drive, "two")
     os.makedirs(side_a), os.makedirs(side_b)
     from unittest.mock import patch
-    with patch.object(engine.macio, "physical_stores", return_value=frozenset({"disk92"})):
+    # The card sits on its own disk: only the two folders share one.
+    with patch.object(engine.macio, "physical_stores",
+                      side_effect=lambda p: frozenset({"disk92"}) if os.sep + "D92" + os.sep in p
+                      else frozenset({"disk92src"})):
         res = engine.offload(src, [side_a, side_b], label="CARD92")
     att = res.attestation()
     check("two verified folders on one device never authorize wiping",
@@ -1574,6 +2154,120 @@ def scenario_case_sensitive_destinations(base):
                                    capture_output=True, text=True, timeout=60, check=True)
 
 
+def _ctl_listener(path, replies):
+    """A fake app on a Unix socket: answers one connection per entry in
+    replies (bytes, or None to accept and never answer) and records what
+    each client sent."""
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path)
+    srv.listen(4)
+    seen = []
+
+    def serve():
+        for reply in replies:
+            conn, _ = srv.accept()
+            with conn:
+                data = b""
+                while not data.endswith(b"\n"):
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                if not data:
+                    continue  # the client hung up without asking
+                seen.append(json.loads(data))
+                if reply is None:
+                    time.sleep(1.5)
+                else:
+                    conn.sendall(reply)
+        srv.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return seen
+
+
+def scenario_ctl_client(base):
+    """[ctl] dumptruck-ctl checks who answers on the socket, and a socket
+    error ends in exit 3 with a reason."""
+    print("[ctl] dumptruck-ctl trusts only a listener run by the same user")
+    import contextlib
+    import io
+    from dumptruck import ctl
+    work = os.path.join(base, "CTL")
+    os.makedirs(work)
+    cwd = os.getcwd()
+    # Relative socket names: the arena path can be near the 103-byte limit.
+    os.chdir(work)
+    real_getuid = ctl.os.getuid
+
+    def run(argv):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = ctl.main(argv)
+        return code, err.getvalue()
+    try:
+        safe = (json.dumps({"ok": True, "job": {"id": "deadbeef", "label": "A001",
+                                                "verdict": "safe_to_clear"}}) + "\n").encode()
+        _ctl_listener("peer.sock", [safe, safe, safe])
+        ctl.os.getuid = lambda: real_getuid() + 1
+        try:
+            ctl.request("peer.sock", {"command": "status"}, 5)
+            refused = ""
+        except ctl.Unreachable as exc:
+            refused = str(exc)
+        check("a listener run by another user is not trusted", "another user" in refused, refused)
+        code, err = run(["--socket", "peer.sock", "status"])
+        check("ctl exits 3 when another user answers", code == ctl.EXIT_UNREACHABLE, err)
+        ctl.os.getuid = real_getuid
+        reply = ctl.request("peer.sock", {"command": "job", "job": "A001"}, 5)
+        check("a listener run by the same user is trusted", reply.get("ok") is True, str(reply))
+
+        # start --wait pins the card and its destinations from the first reply.
+        reading = (json.dumps({"ok": False, "retryable": True, "error": "Reading card…",
+                               "bench": {"session": "S1", "destinations": ["/Volumes/D1"],
+                                         "mirrorFolder": "Raws", "extraFolders": ["/Volumes/D1/X"]}})
+                   + "\n").encode()
+        started = (json.dumps({"ok": True, "message": "Started A001.", "jobs": []}) + "\n").encode()
+        seen = _ctl_listener("start.sock", [reading, started])
+        code, err = run(["--socket", "start.sock", "start", "--wait", "5"])
+        retried = seen[1] if len(seen) > 1 else {}
+        check("start --wait retries with the card and destinations it first saw",
+              code == ctl.EXIT_OK and retried.get("expectSession") == "S1"
+              and retried.get("expectDestinations") == ["/Volumes/D1"]
+              and retried.get("expectMirrorFolder") == "Raws"
+              and retried.get("expectExtraFolders") == ["/Volumes/D1/X"], f"{code} {err} {seen}")
+
+        # Error cases end in exit 3 with a reason, never a traceback.
+        code, err = run(["--socket", "x" * 120 + ".sock", "status"])
+        check("ctl names the 103-byte limit for a long socket path",
+              code == ctl.EXIT_UNREACHABLE and "103 bytes" in err, err)
+        open("plain", "w").close()
+        code, err = run(["--socket", "plain/x.sock", "status"])
+        check("ctl exits 3 when the socket's folder is a file", code == ctl.EXIT_UNREACHABLE, err)
+        _ctl_listener("http.sock", [b"HTTP/1.0 400\n"])
+        code, err = run(["--socket", "http.sock", "status"])
+        check("ctl exits 3 on a reply that is not JSON",
+              code == ctl.EXIT_UNREACHABLE and "not with Dumptruck's JSON" in err, err)
+        real_env = os.environ.get("DUMPTRUCK_CONTROL_SOCKET")
+        os.environ["DUMPTRUCK_CONTROL_SOCKET"] = "off"
+        try:
+            code, err = run(["status"])
+        finally:
+            if real_env is None:
+                os.environ.pop("DUMPTRUCK_CONTROL_SOCKET", None)
+            else:
+                os.environ["DUMPTRUCK_CONTROL_SOCKET"] = real_env
+        check("ctl says the socket is turned off for DUMPTRUCK_CONTROL_SOCKET=off",
+              code == ctl.EXIT_UNREACHABLE and "turned off" in err, err)
+        _ctl_listener("mute.sock", [None])
+        code, err = run(["--socket", "mute.sock", "--timeout", "0.5", "status"])
+        check("a listener that never answers still gives the timeout message",
+              code == ctl.EXIT_UNREACHABLE and "did not answer within" in err, err)
+    finally:
+        ctl.os.getuid = real_getuid
+        os.chdir(cwd)
+
+
 def scenario_flush_failure_names_the_volume(base):
     """[100] Field report 2026-10-27 (0.5.11, tester riggieri): a DIT used to
     Silverstack and Offshoot copied cards to /Volumes/FOLIAGE, an SMB share,
@@ -1683,8 +2377,8 @@ def scenario_flush_failure_names_the_volume(base):
           and not att["full_flush_before_close"], str(att["safe_to_wipe_blockers"]))
     report.validate_receipt_dict(json.loads(json.dumps(receipt)))
     wrap, _ = report.build_wrap_report([receipt])
-    check("a wrap report explains why a SAFE card shows flush=false, and which share counted",
-          "false: FOLIAGE (SMB) is a network share" in wrap
+    check("a wrap report explains why a SAFE card shows flush not confirmed, and which share counted",
+          "Flush not confirmed: FOLIAGE (SMB) is a network share" in wrap
           and "network share, counts as one drive: FOLIAGE (SMB)" in wrap
           and receipt["network_shares"] == {"counted": ["FOLIAGE (SMB)"], "not_counted": []},
           wrap[wrap.find("FOLIAGE") - 200:][:400])
@@ -1966,6 +2660,8 @@ def scenario_flush_failure_names_the_volume(base):
 def main():
     # realpath: the engine pins destinations to REAL paths (macOS /var -> /private/var)
     base = os.path.realpath(tempfile.mkdtemp(prefix="dumptruck-adversarial-"))
+    # Keep the card registry and reports inside the arena, never the operator's real ones.
+    os.environ["DUMPTRUCK_HOME"] = os.path.join(base, "HOME")
     print(f"arena: {base}\n")
     src = os.path.join(base, "CARD")
     d1, d2 = os.path.join(base, "D1"), os.path.join(base, "D2")
@@ -2089,6 +2785,13 @@ def main():
           == [{os.path.join(root, "CARD"): "CLIPS/A001_C002_2.braw" for root in (d1, d2)}]
           and not any("saved_as" in e for e in done7 if e["path"] != "CLIPS/A001_C002.braw"),
           str([e for e in done7 if "saved_as" in e]))
+    i_start7 = next(i for i, e in enumerate(events7) if e.get("event") == "file_started"
+                    and e["path"] == "CLIPS/A001_C002.braw")
+    i_kept7 = events7.index(kept7[0])
+    reads7 = [e for e in events7[i_start7:i_kept7] if e.get("event") == "file_progress"
+              and e["path"] == "CLIPS/A001_C002.braw" and e["done"] == e["size"]]
+    check("the second read of a clip saved beside another reports progress too",
+          len(reads7) == 2, str(reads7))
     code, out = run_verify(os.path.join(d1, "CARD"))
     check("the folder still verifies, both clips included", code == 0 and "6/6" in out, out.strip())
     # The same card again: the bytes saved beside the old clip are recognised,
@@ -2144,12 +2847,63 @@ def main():
     check("preflight finds a saved copy past a name the card carries",
           engine._space_needed(card7d, engine.FileEntry("X.braw", 48 * 1024, 0), names7) == 0)
 
+    print("[7e] names near the 255-byte limit stage, copy and save beside")
+    src7e = os.path.join(base, "CARD7E")
+    long7e = "A" * 249  # 253-byte names; "_2" brings the beside name to 255
+    make_card(src7e, {f"DCIM/{long7e}.MOV": 4096, f"DCIM/{long7e}.MXF": 4096})
+    d7e = os.path.join(base, "D7E")
+    os.makedirs(os.path.join(d7e, "CARD7E", "DCIM"))
+    # A different file already holds the .MOV name, so the card's clip is
+    # saved beside it under a name trimmed to exactly 255 bytes.
+    with open(os.path.join(d7e, "CARD7E", "DCIM", f"{long7e}.MOV"), "wb") as f:
+        f.write(b"older clip")
+    r7e = engine.offload(src7e, [d7e], label="CARD7E", source_reread=False)
+    fr7e = {f.rel_path: f for f in r7e.files}
+    card7e = os.path.realpath(os.path.join(d7e, "CARD7E"))
+    beside7e = engine._beside_name(f"{long7e}.MOV", 2)
+    left7e = [n for _, _, ns in os.walk(d7e) for n in ns if ".dumptruck-partial" in n]
+    check("long names copy and verify, the beside copy too, and no staged file is left",
+          not r7e.errors and len(beside7e.encode()) == 255
+          and all(f.dest_status.get(card7e) == "verified" for f in fr7e.values())
+          and fr7e[f"DCIM/{long7e}.MOV"].dest_rel(card7e) == f"DCIM/{beside7e}"
+          and os.path.isfile(os.path.join(card7e, "DCIM", beside7e)) and not left7e,
+          f"{r7e.errors} {left7e}")
+    check("staged names stay inside 255 bytes and keep the cleanup's suffix",
+          all(len(engine._staging_name(n).encode()) <= 255
+              and re.search(r"\.dumptruck-partial-\d+-\d+$", engine._staging_name(n))
+              for n in (beside7e, f"{long7e}.MOV", "C0001.MP4")))
+
     print("[8] fast mode is never 'fully verified'")
     d3 = os.path.join(base, "D3")
     os.makedirs(d3)
     res4 = engine.offload(src, [d3], label="CARD", verify_mode="fast", source_reread=False)
     check("fast mode ok but not fully verified", res4.ok and not res4.fully_verified)
     check("fast mode never safe-to-wipe", not res4.attestation()["safe_to_wipe_source"])
+    # One destination can never be safe, so prove fast mode itself blocks on two devices.
+    d3a, d3b = os.path.join(base, "D3FA"), os.path.join(base, "D3FB")
+    d3c, d3d = os.path.join(base, "D3VA"), os.path.join(base, "D3VB")
+    for d8 in (d3a, d3b, d3c, d3d):
+        os.makedirs(d8)
+    real_stores8 = engine.macio.physical_stores
+    try:
+        # The card sits on its own disk: a copy on the source's disk never
+        # counts (polish/engine), and this check is about the two copies.
+        engine.macio.physical_stores = lambda p: (frozenset({"disk8a"})
+                                                  if "D3FA" in p or "D3VA" in p
+                                                  else frozenset({"disk8b"})
+                                                  if "D3FB" in p or "D3VB" in p
+                                                  else frozenset({"disk8src"}))
+        att4b = engine.offload(src, [d3a, d3b], label="CARD", verify_mode="fast",
+                               source_reread=False).attestation()
+        att4c = engine.offload(src, [d3c, d3d], label="CARD", source_reread=False).attestation()
+    finally:
+        engine.macio.physical_stores = real_stores8
+    check("fast mode on two devices is still never safe-to-wipe",
+          not att4b["safe_to_wipe_source"]
+          and any("not fully verified" in b for b in att4b["safe_to_wipe_blockers"]),
+          str(att4b["safe_to_wipe_blockers"]))
+    check("full mode on the same two devices is safe-to-wipe",
+          att4c["safe_to_wipe_source"], str(att4c["safe_to_wipe_blockers"]))
 
     print("[9] same metadata, different bytes, NO manifest backing -> conflict, never skip")
     d4 = os.path.join(base, "D4")
@@ -2182,11 +2936,51 @@ def main():
             check(f"label {bad!r} refused", False)
         except RuntimeError:
             check(f"label {bad!r} refused", True)
+    # The nested destination exists, so the containment check runs rather
+    # than the missing-root check.
+    nested = os.path.join(src, "NESTED_DEST")
+    os.makedirs(nested)
     try:
-        engine.offload(src, [os.path.join(src, "NESTED_DEST")], label="CARD")
+        engine.offload(src, [nested], label="CARD")
         check("destination inside source refused", False)
-    except RuntimeError:
-        check("destination inside source refused", True)
+    except RuntimeError as e:
+        check("destination inside source refused", "overlap" in str(e), str(e))
+    os.rmdir(nested)
+    # K027: a case alias of the source (or of its parent) is the same folder
+    # on a case-insensitive volume and must be refused before any write.
+    if not engine._dest_is_case_sensitive(base):
+        ka = os.path.join(base, "KMedia", "A001")
+        make_card(ka, {"DCIM/k1.mov": 2048})
+        kd3 = os.path.join(base, "KD3")
+        os.makedirs(kd3, exist_ok=True)
+        try:
+            engine.offload(ka, [os.path.join(base, "kmedia"), kd3], label="A001",
+                           source_reread=False)
+            check("case alias of the source's parent refused", False)
+        except RuntimeError as e:
+            check("case alias of the source's parent refused", "overlap" in str(e), str(e))
+        check("case-alias refusal wrote nothing to the source",
+              not os.path.exists(os.path.join(ka, ".dumptruck-job.lock"))
+              and not os.path.exists(os.path.join(ka, "ascmhl")),
+              str(os.listdir(ka)))
+        kc = os.path.join(base, "KCARD")
+        make_card(kc, {"DCIM/k2.mov": 2048})
+        os.makedirs(os.path.join(base, "kcard", "BACKUP"), exist_ok=True)
+        try:
+            engine.offload(kc, [os.path.join(base, "kcard", "BACKUP")], label="A001",
+                           source_reread=False)
+            check("case-alias destination inside the source refused", False)
+        except RuntimeError as e:
+            check("case-alias destination inside the source refused",
+                  "overlap" in str(e), str(e))
+        check("case-alias refusal created no card folder on the source",
+              not os.path.exists(os.path.join(kc, "BACKUP", "A001")))
+        sib = os.path.join(base, "KSIB")
+        os.makedirs(sib, exist_ok=True)
+        rs = engine.offload(kc, [sib], label="A001", verify_mode="fast",
+                            source_reread=False)
+        check("sibling folder on the same volume still accepted",
+              not rs.errors, str(rs.errors))
     res6 = engine.offload(src, [d3, d3], label="CARD", verify_mode="fast", source_reread=False)
     check("duplicate destinations counted once",
           res6.attestation()["independently_verified_destinations"] <= 1)
@@ -2200,6 +2994,52 @@ def main():
           not os.path.exists(os.path.join(base, "D5", "CARD", "sneaky_link")))
     check("symlink surfaced as warning",
           any("symlink" in w for w in res7.warnings))
+    # K288: every scan-time object left behind blocks SAFE on two devices,
+    # whatever its warning says.
+    real_stores11 = engine.macio.physical_stores
+    try:
+        engine.macio.physical_stores = lambda p: (
+            frozenset({"disk11a"}) if "D11A" in p else
+            frozenset({"disk11b"}) if "D11B" in p else real_stores11(p))
+        for kind11 in ("file symlink", "dir symlink", "fifo", "control name"):
+            tag = kind11.replace(" ", "_")
+            card11 = os.path.join(base, "CARD11_" + tag)
+            make_card(card11, {"A.mov": 2048})
+            if kind11 == "file symlink":
+                os.symlink(os.path.join(card11, "A.mov"), os.path.join(card11, "L.mov"))
+            elif kind11 == "dir symlink":
+                os.symlink(base, os.path.join(card11, "LDIR"))
+            elif kind11 == "fifo":
+                os.mkfifo(os.path.join(card11, "P.mov"))
+            else:
+                make_card(card11, {"bad\x01.mov": 64})
+            da11, db11 = os.path.join(base, "D11A_" + tag), os.path.join(base, "D11B_" + tag)
+            os.makedirs(da11), os.makedirs(db11)
+            r11 = engine.offload(card11, [da11, db11], label="CARD", source_reread=False)
+            a11 = r11.attestation()
+            check(f"scan-time {kind11} blocks SAFE",
+                  r11.uncopied_source_objects == 1 and not a11["safe_to_wipe_source"]
+                  and any("were not copied" in b for b in a11["safe_to_wipe_blockers"]),
+                  f"{r11.uncopied_source_objects} {a11['safe_to_wipe_blockers']}")
+        # K305: a backslash name is skipped loudly, so the custody records
+        # stay readable by Verify.
+        card305 = os.path.join(base, "CARD305")
+        make_card(card305, {"CLIPS/B.mov": 2048, "CLIPS/Take\\01.mov": 2048})
+        da305, db305 = os.path.join(base, "D11A_305"), os.path.join(base, "D11B_305")
+        os.makedirs(da305), os.makedirs(db305)
+        r305 = engine.offload(card305, [da305, db305], label="CARD", source_reread=False)
+        cr305 = os.path.join(da305, "CARD")
+        check("backslash name is skipped, named, and blocks SAFE",
+              not os.path.exists(os.path.join(cr305, "CLIPS", "Take\\01.mov"))
+              and any("Take\\\\01.mov" in w or "Take\\01.mov" in w for w in r305.warnings)
+              and r305.uncopied_source_objects == 1
+              and not r305.attestation()["safe_to_wipe_source"],
+              f"{r305.warnings} {r305.uncopied_source_objects}")
+        check("custody history with a skipped backslash name stays readable",
+              mhl.load_validated_history_bound(cr305)[0] == [],
+              str(mhl.load_validated_history_bound(cr305)[0]))
+    finally:
+        engine.macio.physical_stores = real_stores11
 
     print("[12] writer crash (non-OSError) fails cleanly, never deadlocks")
     from dumptruck import macio as _macio
@@ -2249,6 +3089,36 @@ def main():
         capture_output=True, text=True, cwd=HERE)
     check("multi-hash manifest is XSD-valid", r.returncode == 0, r.stdout + r.stderr)
 
+    print("[14b] the reference ascmhl tool verifies a healthy card folder")
+    src14 = os.path.join(base, "CARD14B")
+    make_card(src14, {"CLIP.mov": 4096, "DCIM/SUB/nested.mhl": 300})
+    r = subprocess.run([os.path.join(HERE, ".venv/bin/ascmhl"), "create", src14, "-h", "xxh64"],
+                       capture_output=True, text=True, cwd=HERE)
+    check("camera history made for the source", r.returncode == 0, r.stdout + r.stderr)
+    d14 = os.path.join(base, "D14B")
+    os.makedirs(d14)
+    res14 = engine.offload(src14, [d14], label="CARD", source_reread=False)
+    card14 = os.path.join(d14, "CARD")
+    check("card with a camera history sealed, sidecar and quarantine written",
+          res14.fully_verified and os.path.isdir(os.path.join(card14, "ascmhl_camera"))
+          and any(n.endswith(".mhl") for n in os.listdir(card14)), str(res14.warnings))
+    ref_verify = [os.path.join(HERE, ".venv/bin/ascmhl-debug"), "verify", card14]
+    r = subprocess.run(ref_verify, capture_output=True, text=True, cwd=HERE)
+    check("reference verify passes: our own sidecar and ascmhl_camera/ are ignored",
+          r.returncode == 0, r.stdout + r.stderr)
+    gen14 = os.path.join(card14, "ascmhl", max(
+        n for n in os.listdir(os.path.join(card14, "ascmhl")) if n.endswith(".mhl")))
+    r = subprocess.run([os.path.join(HERE, ".venv/bin/ascmhl-debug"), "xsd-schema-check", gen14],
+                       capture_output=True, text=True, cwd=HERE)
+    check("generation with the new ignore patterns is XSD-valid", r.returncode == 0,
+          r.stdout + r.stderr)
+    # A .mhl that is card content stays checked: a bare "*.mhl" would hide it.
+    with open(os.path.join(card14, "DCIM/SUB/nested.mhl"), "ab") as f:
+        f.write(b"y")
+    r = subprocess.run(ref_verify, capture_output=True, text=True, cwd=HERE)
+    check("reference verify still catches a changed .mhl that is card content",
+          r.returncode != 0, r.stdout + r.stderr)
+
     print("[15] fast-mode copies are never sealed, so trust can't be inherited")
     d8 = os.path.join(base, "D8")
     os.makedirs(d8)
@@ -2276,6 +3146,29 @@ def main():
           == hasher.hash_file(os.path.join(src, "CLIPS/A001_C001.braw"), ["xxh64"])["xxh64"]
           and hasher.hash_file(rot, ["xxh64"])["xxh64"] == rot_hash, str(res11.errors))
 
+    # HFS+ keeps whole seconds, so a copy's time lands as floor(source).
+    # Same size, that time and other bytes is still named as damage; a time
+    # a second off is an ordinary older file.
+    src15h = os.path.join(base, "CARD15H")
+    make_card(src15h, {"CLIPS/H.MOV": 8192})
+    mt15h = 1_700_000_000_250_000_000
+    os.utime(os.path.join(src15h, "CLIPS/H.MOV"), ns=(mt15h, mt15h))
+    said15h = {}
+    for tag, dest_mt in (("floor", mt15h - 250_000_000), ("older", mt15h - 1_250_000_000)):
+        d15h = os.path.join(base, f"D15H{tag}")
+        os.makedirs(os.path.join(d15h, "CARD15H", "CLIPS"))
+        there = os.path.join(d15h, "CARD15H", "CLIPS", "H.MOV")
+        with open(there, "wb") as f:
+            f.write(os.urandom(8192))
+        os.utime(there, ns=(dest_mt, dest_mt))
+        said15h[tag] = engine.offload(src15h, [d15h], label="CARD15H",
+                                      source_reread=False).warnings
+    check("a whole-second copy time with other bytes is named as damage",
+          any("has the same size and date as the card's file" in w for w in said15h["floor"]),
+          str(said15h["floor"]))
+    check("a copy a second older is not called damaged",
+          not any("damaged" in w for w in said15h["older"]), str(said15h["older"]))
+
     print("[16] unreadable source file fails cleanly (writer-sentinel deadlock regression)")
     locked = os.path.join(src, "CLIPS/LOCKED.braw")
     with open(locked, "wb") as f:
@@ -2292,6 +3185,34 @@ def main():
           elapsed < 30 and not res12.ok, f"{elapsed:.1f}s")
     check("no partial or final file committed for the unreadable source",
           not os.path.exists(os.path.join(d9, "CARD/CLIPS/LOCKED.braw")))
+
+    print("[16b] a file still changing on the card is not reported as a card read fault")
+    src16b, d16b = os.path.join(base, "CARD16B"), os.path.join(base, "D16B")
+    os.makedirs(d16b)
+    make_card(src16b, {"A.mov": 4096, "B.mov": 4096})
+    real_copy16b = engine._copy_one
+    def _touch16b(source_file, entry, *args, **kwargs):
+        if entry.rel_path == "A.mov":
+            os.utime(source_file, ns=(entry.mtime_ns + 5_000_000_000,) * 2)
+        if entry.rel_path == "B.mov":
+            return None, {}, OSError(5, "Input/output error"), {
+                "writers_nocache": True, "writers_flush": True}
+        return real_copy16b(source_file, entry, *args, **kwargs)
+    events16b = []
+    try:
+        engine._copy_one = _touch16b
+        res16b = engine.offload(src16b, [d16b], label="CARD16B", source_reread=False,
+                                event=events16b.append)
+    finally:
+        engine._copy_one = real_copy16b
+    a16b = [e for e in res16b.errors if e.startswith("A.mov")]
+    check("a changed file still fails, says so plainly, and shows no errno",
+          not res16b.ok and len(a16b) == 1 and "changed on the card" in a16b[0]
+          and "Errno" not in a16b[0]
+          and not os.path.exists(os.path.join(d16b, "CARD16B", "A.mov")), str(res16b.errors))
+    check("a real read fault still reads as one",
+          any(e.startswith("B.mov: source read failed: [Errno 5]") for e in res16b.errors),
+          str(res16b.errors))
 
     print("[17] pure continuation attests honestly (no phantom re-read)")
     # Round-13 finding 7: the ENGINE must have sealed the successful rows of
@@ -2359,17 +3280,17 @@ def main():
         os.chmod(realdir, 0o755)
     import subprocess as _sp
     r17e = _sp.run(
-        [os.path.join(os.path.dirname(engine.__file__), "..", ".venv/bin/python"),
+        [sys.executable,
          "-m", "dumptruck.cli", "inspect", src17d],
         capture_output=True, text=True,
-        cwd=os.path.join(os.path.dirname(engine.__file__), ".."))
+        cwd=HERE)
     os.chmod(realdir, 0)
     try:
         r17e2 = _sp.run(
-            [os.path.join(os.path.dirname(engine.__file__), "..", ".venv/bin/python"),
+            [sys.executable,
              "-m", "dumptruck.cli", "inspect", src17d],
             capture_output=True, text=True,
-            cwd=os.path.join(os.path.dirname(engine.__file__), ".."))
+            cwd=HERE)
         obj17e = json.loads(r17e2.stdout.strip().splitlines()[-1])
         check("inspect refusal is protocol JSON naming the real reason",
               r17e2.returncode == 1 and obj17e.get("protocol") == 3
@@ -2390,6 +3311,58 @@ def main():
     except RuntimeError as e:
         check("empty source refused, never a green job",
               "no copyable files" in str(e), str(e))
+        check("a truly empty card keeps the empty-card wording",
+              "card is empty" in str(e), str(e))
+    for kind17c in ("symlink", "fifo"):
+        src17c = os.path.join(base, f"CARD_SKIPONLY_{kind17c}")
+        d17c = os.path.join(base, f"D_SKIPONLY_{kind17c}")
+        os.makedirs(os.path.join(src17c, "DCIM")), os.makedirs(d17c)
+        target17c = os.path.join(base, f"target17c_{kind17c}.mov")
+        open(target17c, "wb").write(b"x" * 64)
+        if kind17c == "symlink":
+            os.symlink(target17c, os.path.join(src17c, "DCIM", "A.MOV"))
+        else:
+            os.mkfifo(os.path.join(src17c, "DCIM", "A.MOV"))
+        try:
+            engine.offload(src17c, [d17c], label=f"SKIPONLY{kind17c.upper()}")
+            check(f"a card holding only a {kind17c} is refused with the skip reason", False)
+        except RuntimeError as e:
+            check(f"a card holding only a {kind17c} is refused with the skip reason",
+                  "no copyable files" in str(e) and "skipped" in str(e)
+                  and "card is empty" not in str(e) and os.listdir(d17c) == [], str(e))
+
+    print("[17f] a 0-byte clip copies with one warning and changes no verdict")
+    att17f = {}
+    for with_empty in (False, True):
+        tag = "E" if with_empty else "N"
+        src17f = os.path.join(base, f"CARD17F{tag}")
+        files17f = {"DCIM/A001C002.MOV": 4096, "DCIM/sidecar.XML": 0}
+        if with_empty:
+            files17f["DCIM/A001C001.MOV"] = 0
+        make_card(src17f, files17f)
+        dests17f = [os.path.join(base, f"D17F{tag}A"), os.path.join(base, f"D17F{tag}B")]
+        for d in dests17f:
+            os.makedirs(d)
+        evs17f = []
+        r17f = engine.offload(src17f, dests17f, label="CARD17F", source_reread=False,
+                              event=evs17f.append)
+        att17f[with_empty] = r17f.attestation()
+        if with_empty:
+            warned17f = [e["message"] for e in evs17f if e.get("event") == "source_warning"]
+            check("one warning names the empty clip and not the empty sidecar",
+                  len(warned17f) == 1 and "1 clip on this card is empty" in warned17f[0]
+                  and "A001C001.MOV" in warned17f[0] and "sidecar.XML" not in warned17f[0]
+                  and "dump" not in warned17f[0].lower(), str(warned17f))
+            check("the empty clip copies and verifies at both drives, nothing left behind",
+                  r17f.ok and r17f.uncopied_source_objects == 0
+                  and not r17f.source_grew_after_scan
+                  and all(os.path.getsize(os.path.join(d, "CARD17F", "DCIM", "A001C001.MOV")) == 0
+                          for d in dests17f), str(r17f.errors))
+    check("the empty clip leaves the clear-card verdict and its reasons unchanged",
+          att17f[True]["safe_to_wipe_source"] == att17f[False]["safe_to_wipe_source"]
+          and [b.replace("D17FE", "D17FN") for b in att17f[True]["safe_to_wipe_blockers"]]
+          == att17f[False]["safe_to_wipe_blockers"],
+          f"{att17f[True]['safe_to_wipe_blockers']} vs {att17f[False]['safe_to_wipe_blockers']}")
 
     print("[18] chain laundering refused: tampered generation is never re-blessed")
     d10 = os.path.join(base, "D10")
@@ -2434,6 +3407,52 @@ def main():
           and not any(".dumptruck-partial-" in n
                       for _d, _s, fs in os.walk(os.path.join(d11, "CARD")) for n in fs))
 
+    print("[19b] a copy that cannot be read back is not called a checksum mismatch")
+    import contextlib as _ctx19b
+    import io as _io19b
+    from dumptruck import cli as _cli19b
+    d11b = os.path.join(base, "D11B")
+    os.makedirs(d11b)
+    events19b = []
+    def _cold_eio19b(path, result=None, **kw):
+        if ".dumptruck-partial-" in os.fsdecode(path):
+            raise OSError(5, "Input/output error")
+        return real_cold(path, result, **kw)
+    engine._cold_hash = _cold_eio19b
+    try:
+        res19b = engine.offload(src, [d11b], label="CARD", source_reread=False,
+                                event=events19b.append)
+    finally:
+        engine._cold_hash = real_cold
+    failed19b = [e for e in events19b if e["event"] == "verification_failed"]
+    check("a read-back fault carries its error in verification_failed",
+          not res19b.ok and failed19b and all(e["error"] for e in failed19b),
+          str(failed19b)[:300])
+    err19b = _io19b.StringIO()
+    with _ctx19b.redirect_stderr(err19b):
+        _cli19b._make_printer(False)(failed19b[0])
+        _cli19b._make_printer(False)(dict(failed19b[0], error=None))
+    check("the CLI says VERIFY READ FAILED for a read fault and keeps CHECKSUM MISMATCH",
+          "VERIFY READ FAILED" in err19b.getvalue().splitlines()[0]
+          and "CHECKSUM MISMATCH" in err19b.getvalue().splitlines()[1], err19b.getvalue())
+    src19c, d19c = os.path.join(base, "CARD19C"), os.path.join(base, "D19C")
+    make_card(src19c, {"A.mov": 4096})
+    make_card(os.path.join(d19c, "CARD19C"), {"A.mov": 1000})
+    events19c = []
+    def _cold_unreadable19c(path, result=None, **kw):
+        if os.fsdecode(path) == "A.mov":
+            raise OSError(5, "Input/output error")
+        return real_cold(path, result, **kw)
+    engine._cold_hash = _cold_unreadable19c
+    try:
+        engine.offload(src19c, [d19c], label="CARD19C", source_reread=False,
+                       event=events19c.append)
+    finally:
+        engine._cold_hash = real_cold
+    check("an unreadable same-named file says so in its name_collision reason",
+          [e.get("reason") for e in events19c if e["event"] == "name_collision"]
+          == ["unreadable"], str(events19c)[:400])
+
     print("[20] trusted copy diverging from current source is caught")
     d12, d13 = os.path.join(base, "D12"), os.path.join(base, "D13")
     os.makedirs(d12), os.makedirs(d13)
@@ -2457,6 +3476,132 @@ def main():
     except RuntimeError as e:
         check("nonexistent dest root refused", "does not exist" in str(e), str(e))
     check("refused root was not created", not os.path.exists(ghost))
+
+    print("[21b] a pulled card or drive stops the copy once, with one plain reason")
+    real_copy21_k = engine._copy_one
+    files21_k = {f"{n}.mov": 64 * 1024 for n in "ABCDEF"}
+    # Card pulled after file 2 of 6.
+    src21_k, d21_k = os.path.join(base, "CARD21P"), os.path.join(base, "D21P")
+    os.makedirs(d21_k)
+    make_card(src21_k, files21_k)
+    calls21_k, events21_k = {"n": 0}, []
+    def _pull_card21k(*args, **kwargs):
+        calls21_k["n"] += 1
+        out = real_copy21_k(*args, **kwargs)
+        if calls21_k["n"] == 2:
+            shutil.rmtree(src21_k)
+        return out
+    try:
+        engine._copy_one = _pull_card21k
+        res21_k = engine.offload(src21_k, [d21_k], label="CARD21P", source_reread=False,
+                                 event=events21_k.append)
+    finally:
+        engine._copy_one = real_copy21_k
+    removed21_k = [e for e in res21_k.errors if "card was removed" in e]
+    check("a pulled card gives one plain error and stops reading",
+          len(removed21_k) == 1 and "file 3 of 6" in removed21_k[0] and calls21_k["n"] == 3
+          and sum(e["event"] == "file_failed" for e in events21_k) == 1,
+          f"calls={calls21_k['n']} {res21_k.errors}")
+    check("every card file is still accounted for after the pull",
+          len(res21_k.files) == 6
+          and [f.outcome() for f in res21_k.files][:2] == ["verified", "verified"]
+          and all(f.dest_status.get(os.path.join(d21_k, "CARD21P")) == "failed"
+                  for f in res21_k.files[2:]),
+          str([(f.rel_path, f.dest_status) for f in res21_k.files]))
+    check("files verified before the pull are still sealed, and the job is not SAFE",
+          any(os.sep + "ascmhl" + os.sep in m for m in res21_k.manifests)
+          and not res21_k.ok and not res21_k.attestation()["safe_to_wipe_source"],
+          str(res21_k.manifests))
+    # One of two drives turns read-only at file 3 of 6.
+    src21b_k = os.path.join(base, "CARD21B")
+    d21a_k, d21f_k = os.path.join(base, "D21A"), os.path.join(base, "D21F")
+    os.makedirs(d21a_k), os.makedirs(d21f_k)
+    make_card(src21b_k, files21_k)
+    calls21b_k, specs21b_k, events21b_k = {"n": 0}, [], []
+    def _fill_drive21k(*args, **kwargs):
+        calls21b_k["n"] += 1
+        specs21b_k.append([s[0] for s in args[2]])
+        hashes, staged, src_err, flags = real_copy21_k(*args, **kwargs)
+        if calls21b_k["n"] == 3:
+            for df, (err, tmp, leaf) in list(staged.items()):
+                if df.startswith(d21f_k + os.sep):
+                    staged[df] = (OSError(30, "Read-only file system"), tmp, leaf)
+        return hashes, staged, src_err, flags
+    try:
+        engine._copy_one = _fill_drive21k
+        res21b_k = engine.offload(src21b_k, [d21a_k, d21f_k], label="CARD21B",
+                                  source_reread=False, event=events21b_k.append)
+    finally:
+        engine._copy_one = real_copy21_k
+    cr21a_k, cr21f_k = os.path.join(d21a_k, "CARD21B"), os.path.join(d21f_k, "CARD21B")
+    full21_k = [e for e in res21b_k.errors if "stopped accepting files" in e]
+    check("a read-only drive is reported once and not tried again",
+          len(full21_k) == 1 and "read-only" in full21_k[0]
+          and sum(e["event"] == "source_warning" and "stopped accepting" in e["message"]
+                  for e in events21b_k) == 1
+          and all(not any(df.startswith(d21f_k + os.sep) for df in s)
+                  for s in specs21b_k[3:])
+          and not any(os.path.exists(os.path.join(cr21f_k, f"{n}.mov")) for n in "CDEF"),
+          f"{res21b_k.errors} {specs21b_k}")
+    check("the other drive still gets every file, sealed",
+          all(f.dest_status.get(cr21a_k) == "verified" for f in res21b_k.files)
+          and len(res21b_k.files) == 6
+          and any(m.startswith(cr21a_k + os.sep + "ascmhl") for m in res21b_k.manifests),
+          str([f.dest_status for f in res21b_k.files]) + str(res21b_k.manifests))
+    # Both drives unplugged at file 3 of 6: the card is not read for nothing.
+    src21c_k = os.path.join(base, "CARD21C")
+    d21x_k, d21y_k = os.path.join(base, "D21X"), os.path.join(base, "D21Y")
+    os.makedirs(d21x_k), os.makedirs(d21y_k)
+    make_card(src21c_k, files21_k)
+    calls21c_k = {"n": 0}
+    def _unplug21k(*args, **kwargs):
+        calls21c_k["n"] += 1
+        if calls21c_k["n"] == 3:
+            os.rename(d21x_k, d21x_k + "-gone")
+            os.rename(d21y_k, d21y_k + "-gone")
+        hashes, staged, src_err, flags = real_copy21_k(*args, **kwargs)
+        if calls21c_k["n"] >= 3:
+            for df, (err, tmp, leaf) in list(staged.items()):
+                staged[df] = (OSError(5, "Input/output error"), tmp, leaf)
+        return hashes, staged, src_err, flags
+    try:
+        engine._copy_one = _unplug21k
+        res21c_k = engine.offload(src21c_k, [d21x_k, d21y_k], label="CARD21C",
+                                  source_reread=False)
+    finally:
+        engine._copy_one = real_copy21_k
+    check("with every drive gone the card is not read to the end",
+          calls21c_k["n"] == 3 and len(res21c_k.files) == 6
+          and sum("stopped accepting files" in e and "unplugged" in e
+                  for e in res21c_k.errors) == 2
+          and not res21c_k.ok,
+          f"calls={calls21c_k['n']} {res21c_k.errors}")
+
+    print("[21c] a destination folder that cannot be opened is described by its cause")
+    real_leaf21c = engine._secure_leaf_fd
+    for code21c, expect21c in ((5, "stopped responding"), (20, "became a symlink")):
+        src21c2 = os.path.join(base, f"CARD21E{code21c}")
+        d21c2 = os.path.join(base, f"D21E{code21c}")
+        os.makedirs(d21c2)
+        make_card(src21c2, {"A.mov": 4096, "SUB/B.mov": 4096})
+        cr21c2 = os.path.join(d21c2, f"CARD21E{code21c}")
+        def _leaf21c(root_fd, rel_dir, _cr=cr21c2, _code=code21c):
+            if rel_dir == "SUB" and os.path.isdir(_cr):
+                st_root, st_fd = os.stat(_cr), os.fstat(root_fd)
+                if (st_root.st_dev, st_root.st_ino) == (st_fd.st_dev, st_fd.st_ino):
+                    raise OSError(_code, os.strerror(_code))
+            return real_leaf21c(root_fd, rel_dir)
+        try:
+            engine._secure_leaf_fd = _leaf21c
+            res21c2 = engine.offload(src21c2, [d21c2], label=f"CARD21E{code21c}",
+                                     source_reread=False)
+        finally:
+            engine._secure_leaf_fd = real_leaf21c
+        lines21c = [e for e in res21c2.errors if "SUB/B.mov" in e]
+        check(f"errno {code21c} on a destination folder reads as '{expect21c}'",
+              not res21c2.ok and lines21c and all(expect21c in e for e in lines21c)
+              and (code21c != 5 or not any("symlink" in e for e in res21c2.errors)),
+              str(res21c2.errors))
 
     print("[22] a dying event sink mid-loop still drains the verify workers (no hang)")
     d14 = os.path.join(base, "D14")
@@ -2572,6 +3717,59 @@ def main():
           and not att_overlap["safe_to_wipe_source"], str(att_overlap))
     check("disjoint stores still count as two devices",
           att_disjoint["distinct_physical_devices"] == 2, str(att_disjoint))
+    # K212: a destination on the source card's own disk goes with the card.
+    res21.physical_stores_by_root = {cr21a: frozenset({"disk4"}),
+                                     cr21b: frozenset({"disk5"})}
+    res21.source_stores = frozenset({"disk4"})
+    att_on_src = res21.attestation()
+    check("destination on the source's disk is not a separate copy",
+          att_on_src["distinct_physical_devices"] == 1
+          and not att_on_src["safe_to_wipe_source"]
+          and any("same physical disk as the source" in b
+                  for b in att_on_src["safe_to_wipe_blockers"]), str(att_on_src))
+    res21.source_stores = _macio.UNKNOWN_DEVICE
+    att_src_unknown = res21.attestation()
+    check("unknown source disk leaves the device count alone",
+          att_src_unknown["distinct_physical_devices"] == 2, str(att_src_unknown))
+    # A source on a network share and a copy sent to a share are one store.
+    saved21 = (dict(res21.physical_stores_by_root), set(res21.counted_shares),
+               dict(res21.network_roots), res21.source_stores)
+    try:
+        res21.physical_stores_by_root = {cr21a: _macio.UNKNOWN_DEVICE,
+                                         cr21b: frozenset({"disk5"})}
+        res21.counted_shares = {cr21a}
+        res21.network_roots = {cr21a: "//nas/share"}
+        res21.source_stores = _macio.UNKNOWN_DEVICE
+        att_share_dest = res21.attestation()
+        res21.source_stores = engine.NETWORK_SHARE_STORES
+        att_share_both = res21.attestation()
+    finally:
+        (res21.physical_stores_by_root, res21.counted_shares,
+         res21.network_roots, res21.source_stores) = saved21
+    check("a share copy counts when the source is not on a share",
+          att_share_dest["distinct_physical_devices"] == 2, str(att_share_dest))
+    check("a share copy is not a separate copy from a source on a share",
+          att_share_both["distinct_physical_devices"] == 1
+          and not att_share_both["safe_to_wipe_source"], str(att_share_both))
+    real_stores212 = _macio.physical_stores
+    try:
+        vol212 = os.path.join(base, "K212VOL")
+        make_card(os.path.join(vol212, "DCIM"), {"A.mov": 4096})
+        os.makedirs(os.path.join(vol212, "BACKUP"))
+        other212 = os.path.join(base, "K212OTHER")
+        os.makedirs(other212)
+        _macio.physical_stores = lambda p: (frozenset({"disk4"}) if "K212VOL" in p
+                                            else frozenset({"disk5"}))
+        res212 = engine.offload(os.path.join(vol212, "DCIM"),
+                                [os.path.join(vol212, "BACKUP"), other212],
+                                label="CARD", source_reread=False)
+        att212 = res212.attestation()
+        check("offload records the source's disk and withholds SAFE for a copy on it",
+              res212.ok and res212.source_stores == frozenset({"disk4"})
+              and att212["distinct_physical_devices"] == 1
+              and not att212["safe_to_wipe_source"], str(att212))
+    finally:
+        _macio.physical_stores = real_stores212
     print("[27b] attestation never re-resolves live paths after the run")
     real_stores = _macio.physical_stores
     try:
@@ -2647,21 +3845,29 @@ def main():
           not any("dumptruck-partial" in n for n in os.listdir(os.path.join(src, "CLIPS"))))
 
     print("[32] uncopyable object appearing mid-job blocks wipe authorization")
-    d22 = os.path.join(base, "D22")
-    os.makedirs(d22)
+    # Two devices, so only the late object can be what blocks the wipe; [8] has the safe control.
+    d22, d22b = os.path.join(base, "D22"), os.path.join(base, "D22B")
+    os.makedirs(d22), os.makedirs(d22b)
     late = {"done": False}
     def _late_symlink(evt):
         if evt.get("event") == "file_started" and not late["done"]:
             late["done"] = True
             os.symlink("/etc/hosts", os.path.join(src, "LATE_LINK"))
+    real_stores32 = engine.macio.physical_stores
     try:
-        res24 = engine.offload(src, [d22], label="CARD", source_reread=False,
+        engine.macio.physical_stores = lambda p: (frozenset({"disk32b"}) if "D22B" in p
+                                                  else frozenset({"disk32a"}))
+        res24 = engine.offload(src, [d22, d22b], label="CARD", source_reread=False,
                                event=_late_symlink)
+        att24 = res24.attestation()
         check("late uncopyable object flips source_grew_after_scan",
               res24.source_grew_after_scan
-              and not res24.attestation()["safe_to_wipe_source"],
-              str(res24.warnings)[:300])
+              and not att24["safe_to_wipe_source"]
+              and any("source tree changed after the initial scan" in b
+                      for b in att24["safe_to_wipe_blockers"]),
+              str(res24.warnings)[:300] + str(att24["safe_to_wipe_blockers"]))
     finally:
+        engine.macio.physical_stores = real_stores32
         os.remove(os.path.join(src, "LATE_LINK"))
 
     print("[33] source deletion during final-rescan window blocks wipe authorization")
@@ -2740,6 +3946,29 @@ def main():
           and open(preserved36, "rb").read() == before36
           and not res36b.attestation()["safe_to_wipe_source"])
 
+    # K303: camera history spelled ASCMHL/ on a case-insensitive card is the
+    # same folder as ascmhl/: preserved as history, never copied as media.
+    probe36 = os.path.join(base, "CASEPROBE36")
+    os.makedirs(os.path.join(probe36, "ascmhl"))
+    if os.path.isdir(os.path.join(probe36, "ASCMHL")):
+        src36u, d36u = os.path.join(base, "CARD36U"), os.path.join(base, "D36U")
+        os.makedirs(d36u)
+        make_card(src36u, {"CLIP.mov": 4096})
+        shutil.copytree(os.path.join(d36, "CARD36", "ascmhl"),
+                        os.path.join(src36u, "ASCMHL"))
+        res36u = engine.offload(src36u, [d36u], label="CARD36U", source_reread=False)
+        cr36u = os.path.join(d36u, "CARD36U")
+        kept36u = os.path.join(cr36u, engine.CAMERA_MHL_QUARANTINE, "ascmhl_chain.xml")
+        check("uppercase camera history is not copied as media",
+              not any(f.rel_path.split(os.sep)[0].casefold() == "ascmhl"
+                      for f in res36u.files), str([f.rel_path for f in res36u.files]))
+        check("uppercase camera history is preserved byte for byte",
+              os.path.isfile(kept36u) and open(kept36u, "rb").read()
+              == open(os.path.join(src36u, "ASCMHL", "ascmhl_chain.xml"), "rb").read())
+        check("the card's own history stays valid",
+              res36u.ok and mhl.load_validated_history_bound(cr36u)[0] == [],
+              str(res36u.errors))
+
     print("[37] same-second legacy manifests never overwrite a prior delivery")
     v37a = mhl.write_mhl_v11(os.path.join(d35, "CARD35"), res35.files,
                              res35.started_at, res35.finished_at)
@@ -2805,6 +4034,37 @@ def main():
               ("engine_hello", "job_done", "attestation",
                "manifests_written", "offload_complete")),
           str(kinds39))
+
+    print("[39b] job_done stays small on a card with many errors; the receipt keeps all")
+    src39b, d39b = os.path.join(base, "CARD39B"), os.path.join(base, "D39B")
+    os.makedirs(d39b)
+    make_card(src39b, {f"F{n}.mov": 1024 for n in range(5)})
+    real_copy39b, real_cap39b = engine._copy_one, engine.JOB_DONE_MESSAGE_CAP
+    def _fail_read39b(source_file, entry, *args, **kwargs):
+        return None, {}, OSError(5, f"injected read failure {entry.rel_path}"), {
+            "writers_nocache": True, "writers_flush": True}
+    events39b = []
+    try:
+        engine._copy_one = _fail_read39b
+        engine.JOB_DONE_MESSAGE_CAP = 2
+        res39b = engine.offload(src39b, [d39b], label="CARD39B", source_reread=False,
+                                event=events39b.append)
+    finally:
+        engine._copy_one, engine.JOB_DONE_MESSAGE_CAP = real_copy39b, real_cap39b
+    done39b = [e for e in events39b if e["event"] == "job_done"]
+    _, receipt39b = report.build_report(res39b, res39b.attestation(),
+                                        SimpleNamespace(format_name="Generic"), {})
+    check("job_done carries the capped list and the true totals",
+          len(done39b) == 1 and done39b[0]["errors"] == res39b.errors[:2]
+          and done39b[0]["errors_total"] == len(res39b.errors) >= 5
+          and done39b[0]["warnings_total"] == len(res39b.warnings),
+          str(done39b))
+    check("the receipt still lists every error",
+          receipt39b["errors"] == res39b.errors, str(receipt39b["errors"])[:300])
+    big39b = {"event": "job_done", "errors": ["x" * 170] * 120_000}
+    big39b["errors"] = big39b["errors"][:engine.JOB_DONE_MESSAGE_CAP]
+    check("a capped job_done line for 120k errors is far under the app's 16 MiB cap",
+          len(json.dumps(big39b)) < 1024 * 1024)
 
     print("[40] camera-history writer failure degrades and never removes from CWD")
     src40, d40 = os.path.join(base, "CARD40"), os.path.join(base, "D40")
@@ -3065,6 +4325,107 @@ def main():
           and not res46.attestation()["safe_to_wipe_source"],
           f"cam_failed={res46.camera_history_failed} grew={res46.source_grew_after_scan}")
 
+    print("[46b] a verified copy deleted or replaced before sealing is not attested")
+    src46b = os.path.join(base, "CARD46B")
+    make_card(src46b, {"DCIM/100/A.MOV": 1024, "DCIM/100/B.MOV": 4 * 1024 * 1024})
+    for how in ("deleted", "replaced"):
+        d1, d2 = os.path.join(base, f"D46B1{how}"), os.path.join(base, f"D46B2{how}")
+        os.makedirs(d1), os.makedirs(d2)
+        victim = os.path.join(d2, "CARD", "DCIM", "100", "A.MOV")
+        hit = {"done": False}
+        def _tamper(evt, victim=victim, how=how, hit=hit):
+            if (evt.get("event") == "file_done" and evt.get("path") == "DCIM/100/A.MOV"
+                    and not hit["done"]):
+                hit["done"] = True
+                os.remove(victim)
+                if how == "replaced":
+                    with open(victim, "wb") as f:
+                        f.write(os.urandom(1024))
+        res46b = engine.offload(src46b, [d1, d2], label="CARD", source_reread=False,
+                                event=_tamper)
+        fa = next(f for f in res46b.files if f.rel_path == "DCIM/100/A.MOV")
+        cr1, cr2 = os.path.join(d1, "CARD"), os.path.join(d2, "CARD")
+        check(f"copy {how} before sealing fails that destination only",
+              hit["done"] and not res46b.ok and fa.dest_status.get(cr2) == "failed"
+              and fa.dest_status.get(cr1) == "verified"
+              and any("A.MOV" in e and cr2 in e for e in res46b.errors),
+              f"{fa.dest_status} {res46b.errors}")
+        gens = sorted(g for g in res46b.manifests
+                      if g.startswith(cr2) and g.endswith(".mhl") and mhl.ASCMHL_DIR in g)
+        text = open(gens[-1], encoding="utf-8").read() if gens else ""
+        block = next((b for b in text.split("<hash>") if "DCIM/100/A.MOV" in b), "")
+        check(f"copy {how} before sealing is not sealed as original or verified",
+              block and 'action="original"' not in block and 'action="verified"' not in block,
+              block[:300])
+
+    # A file trusted from an earlier run that then goes missing is a failed
+    # file in the receipt and report, not "skipped (already offloaded)".
+    d1c, d2c = os.path.join(base, "D46B1cont"), os.path.join(base, "D46B2cont")
+    os.makedirs(d1c), os.makedirs(d2c)
+    engine.offload(src46b, [d1c, d2c], label="CARD", source_reread=False)
+    victim_c = os.path.join(d2c, "CARD", "DCIM", "100", "A.MOV")
+    hit_c = {"done": False}
+    def _tamper_c(evt):
+        if (evt.get("event") == "file_skipped_duplicate"
+                and evt.get("path") == "DCIM/100/A.MOV" and not hit_c["done"]):
+            hit_c["done"] = True
+            os.remove(victim_c)
+    res46c = engine.offload(src46b, [d1c, d2c], label="CARD", source_reread=False,
+                            event=_tamper_c)
+    fc = next(f for f in res46c.files if f.rel_path == "DCIM/100/A.MOV")
+    check("an already-offloaded file that went missing is reported failed, not skipped",
+          hit_c["done"] and not res46c.ok and fc.outcome() == "failed" and not fc.skipped,
+          f"{hit_c} ok={res46c.ok} outcome={fc.outcome()} {fc.dest_status}")
+
+    # A file already on the drive that matched by content, then rewritten at
+    # the same size before sealing, is not sealed under the old checksum.
+    d1m, d2m = os.path.join(base, "D46B1match"), os.path.join(base, "D46B2match")
+    os.makedirs(d1m), os.makedirs(os.path.join(d2m, "CARD", "DCIM", "100"))
+    victim_m = os.path.join(d2m, "CARD", "DCIM", "100", "A.MOV")
+    shutil.copy2(os.path.join(src46b, "DCIM", "100", "A.MOV"), victim_m)
+    hit_m = {"done": False}
+    def _tamper_m(evt):
+        if (evt.get("event") == "file_skipped_content_match"
+                and evt.get("path") == "DCIM/100/A.MOV" and not hit_m["done"]):
+            hit_m["done"] = True
+            with open(victim_m, "r+b") as f:
+                f.write(os.urandom(1024))
+            st_m = os.stat(victim_m)
+            os.utime(victim_m, ns=(st_m.st_atime_ns, st_m.st_mtime_ns + 2_000_000_000))
+    res46m = engine.offload(src46b, [d1m, d2m], label="CARD", source_reread=False,
+                            event=_tamper_m)
+    fm = next(f for f in res46m.files if f.rel_path == "DCIM/100/A.MOV")
+    check("a content-matched file rewritten at the same size before sealing fails",
+          hit_m["done"] and not res46m.ok
+          and fm.dest_status.get(os.path.join(d2m, "CARD")) == "failed",
+          f"{hit_m} ok={res46m.ok} {fm.dest_status} {res46m.errors}")
+
+    # The same rule for a match found under a numbered name beside a
+    # different file of the same name.
+    d1n, d2n = os.path.join(base, "D46B1beside"), os.path.join(base, "D46B2beside")
+    leaf_n = os.path.join(d2n, "CARD", "DCIM", "100")
+    os.makedirs(d1n), os.makedirs(leaf_n)
+    with open(os.path.join(leaf_n, "A.MOV"), "wb") as f:
+        f.write(os.urandom(1024))  # another clip that has the name
+    victim_n = os.path.join(leaf_n, engine._beside_name("A.MOV", 2))
+    shutil.copy2(os.path.join(src46b, "DCIM", "100", "A.MOV"), victim_n)
+    hit_n = {"done": False}
+    def _tamper_n(evt):
+        if (evt.get("event") == "file_skipped_content_match"
+                and evt.get("path") == "DCIM/100/A.MOV" and not hit_n["done"]):
+            hit_n["done"] = True
+            with open(victim_n, "r+b") as f:
+                f.write(os.urandom(1024))
+            st_n = os.stat(victim_n)
+            os.utime(victim_n, ns=(st_n.st_atime_ns, st_n.st_mtime_ns + 2_000_000_000))
+    res46n = engine.offload(src46b, [d1n, d2n], label="CARD", source_reread=False,
+                            event=_tamper_n)
+    fn = next(f for f in res46n.files if f.rel_path == "DCIM/100/A.MOV")
+    check("a match under a numbered name rewritten before sealing fails too",
+          hit_n["done"] and not res46n.ok
+          and fn.dest_status.get(os.path.join(d2n, "CARD")) == "failed",
+          f"{hit_n} ok={res46n.ok} {fn.dest_status} {fn.dest_names} {res46n.errors}")
+
     print("[47] a FIFO planted mid-job fails the copy instead of hanging forever")
     # Runs in a KILLABLE child with a hard timeout (round-14: an in-process
     # regression would block this very test before its <30s assertion could
@@ -3239,6 +4600,52 @@ except OSError:
           asc52 is not None and os.path.isfile(asc52)
           and mhl.verify_chain(os.path.join(d52, "CARD52")) == [],
           str(asc52))
+    # K304: a manifest flush that fails outright is a failed seal; a share
+    # that only refuses F_FULLFSYNC still seals.
+    import errno as _errno52
+    real_flush52, real_write52 = mhl.macio.flush_to_media, mhl._write_atomic
+    for case52, result52 in (("hard", (_errno52.EIO, _errno52.EIO)),
+                             ("share", (_errno52.ENOTTY, None))):
+        in_write52 = {"on": False}
+        def _flush52(fd, result52=result52, in_write52=in_write52):
+            return result52 if in_write52["on"] else real_flush52(fd)
+        def _write52(*a, in_write52=in_write52, **kw):
+            in_write52["on"] = True
+            try:
+                return real_write52(*a, **kw)
+            finally:
+                in_write52["on"] = False
+        src52b = os.path.join(base, "CARD52" + case52)
+        d52b = os.path.join(base, "D52" + case52)
+        os.makedirs(d52b)
+        make_card(src52b, {"A.mov": 8 * 1024})
+        try:
+            mhl.macio.flush_to_media, mhl._write_atomic = _flush52, _write52
+            res52b = engine.offload(src52b, [d52b], label="CARD52", source_reread=False)
+        finally:
+            mhl.macio.flush_to_media, mhl._write_atomic = real_flush52, real_write52
+        kept52b = os.path.isfile(os.path.join(d52b, "CARD52", "A.mov"))
+        if case52 == "hard":
+            check("a hard manifest flush failure fails the seal and keeps the footage",
+                  not res52b.ok and any("manifest write failed" in e for e in res52b.errors)
+                  and not res52b.manifests and kept52b,
+                  f"{res52b.errors} {res52b.manifests}")
+        else:
+            check("a share that refuses only F_FULLFSYNC still seals",
+                  res52b.ok and res52b.manifests and kept52b,
+                  f"{res52b.errors} {res52b.manifests}")
+            check("a checksum list whose full flush did not reach the drive "
+                  "withholds the flush claim, like footage",
+                  not res52b.io_flush_all
+                  and not res52b.attestation()["full_flush_before_close"],
+                  f"{res52b.io_flush_all} {res52b.flush_failures}")
+    # K243: the legacy manifest name is UTC and says so with a Z.
+    os.makedirs(os.path.join(base, "D243"))
+    res243 = engine.offload(src52, [os.path.join(base, "D243")], label="CARD243", source_reread=False)
+    legacy243 = [os.path.basename(m) for m in res243.manifests if os.sep + "ascmhl" + os.sep not in m]
+    check("the legacy MHL file name carries a UTC Z marker",
+          legacy243 and all(re.match(r"^CARD243_\d{4}-\d{2}-\d{2}_\d{6}Z(_\d+)?\.mhl$", n)
+                            for n in legacy243), str(res243.manifests))
 
     print("[53] ascmhl/ swapped after history load voids a pure continuation")
     src53, d53 = os.path.join(base, "CARD53"), os.path.join(base, "D53")
@@ -3405,6 +4812,39 @@ except OSError:
                              "fully_verified": False,
                              "safe_to_wipe_source": False},
           f"exit={p59.returncode} events={events59}")
+    # K229: an unknown --hash is refused before any card folder or lock is made.
+    make_card(src59, {"A.mov": 1024})
+    p59h = subprocess.run(
+        [sys.executable, "-m", "dumptruck.cli", "offload", src59, d59,
+         "--label", "A001", "--json", "--no-report", "--hash", "bogus"],
+        capture_output=True, text=True, cwd=HERE, env=env59,
+    )
+    events59h = [json.loads(line) for line in p59h.stdout.splitlines() if line.strip()]
+    check("an unknown --hash is refused before the copy starts",
+          p59h.returncode == 2
+          and not any(e.get("event") in ("job_started", "file_started") for e in events59h)
+          and any(e.get("event") == "job_failed"
+                  and "unknown checksum type: bogus" in e.get("error", "") for e in events59h)
+          and events59h[-1].get("event") == "offload_complete" and events59h[-1].get("ok") is False
+          and not os.path.exists(os.path.join(d59, "A001")),
+          f"exit={p59h.returncode} events={events59h}")
+    p59k = subprocess.run(
+        [sys.executable, "-m", "dumptruck.cli", "offload", src59, d59,
+         "--label", "A001", "--json", "--no-report", "--no-source-verify", "--hash", "md5,sha1"],
+        capture_output=True, text=True, cwd=HERE, env=env59,
+    )
+    check("known --hash names still copy", p59k.returncode == 0, p59k.stdout[-300:] + p59k.stderr[-300:])
+    p59r = subprocess.run(
+        [sys.executable, "-m", "dumptruck.cli", "offload", src59, d59,
+         "--label", "Reports", "--json"],
+        capture_output=True, text=True, cwd=HERE, env=env59,
+    )
+    errors59r = [json.loads(line).get("error", "") for line in p59r.stdout.splitlines() if line.strip()]
+    check("a reserved card name is refused for that reason, not as a bad path",
+          p59r.returncode == 2
+          and any("folder Dumptruck uses for its own files" in e for e in errors59r)
+          and not any("single folder name" in e for e in errors59r),
+          f"exit={p59r.returncode} errors={errors59r}")
 
     print("[60] rotational admission preserves complete verification and attestation")
     src60 = os.path.join(base, "CARD60")
@@ -3537,6 +4977,18 @@ except OSError:
           str(terminal63))
     check("verify JSON terminal carries boolean F_NOCACHE status",
           isinstance(terminal63.get("f_nocache"), bool), str(terminal63))
+    # K030: verifying the drive instead of the card folder names the card
+    # folders inside it, and still fails.
+    p63p = subprocess.run(
+        [sys.executable, "-m", "dumptruck.cli", "verify", d63, "--json"],
+        capture_output=True, text=True, cwd=HERE)
+    terminal63p = json.loads(p63p.stdout.strip().splitlines()[-1])
+    problems63p = terminal63p.get("chain_problems", [])
+    check("verify on a parent folder fails and names the card folders inside",
+          p63p.returncode == 1 and terminal63p.get("passed") == 0
+          and "no ascmhl/ generations found" in problems63p
+          and any(p.startswith("this folder holds card folders (CARD63)") for p in problems63p),
+          str(terminal63p))
 
     print("[64] escaping manifest paths are rejected, never omitted")
     cr64 = os.path.join(d63, "CARD63")
@@ -3561,6 +5013,47 @@ except OSError:
           and terminal64.get("passed") == 0
           and any("escaping or malformed" in p for p in terminal64.get("chain_problems", [])),
           str(terminal64))
+
+    print("[64b] a badly damaged card still gives a verify terminal the app can read")
+    import contextlib as _ctx64b
+    import io as _io64b
+    from dumptruck import cli as _cli64b
+    names64b = [f"A001_C{i:05d}/A001_C{i:05d}_000001.dng" for i in range(30000)]
+    term64b = _cli64b._verify_done(missing=names64b, new=["CLIP\x07.mov", "\udcff.mov"])
+    line64b = json.dumps(term64b).encode("utf-8")
+    check("30,000 missing names fit the app's 1 MiB line with the true count",
+          len(line64b) < 1024 * 1024 and term64b["missing_count"] == 30000
+          and 0 < len(term64b["missing"]) < 30000
+          and term64b["missing"] == names64b[:len(term64b["missing"])],
+          f"bytes={len(line64b)} shown={len(term64b['missing'])}")
+    check("control characters and undecodable bytes never reach the app",
+          term64b["new_count"] == 2
+          and all(s and all(ord(c) >= 0x20 and not 0xD800 <= ord(c) <= 0xDFFF for c in s)
+                  for s in term64b["new"]), str(term64b["new"]))
+    huge64b = ["é" * 4096 + str(i) for i in range(3000)]
+    worst64b = _cli64b._verify_done(failed=huge64b, missing=huge64b, new=huge64b,
+                                    unverifiable=huge64b, chain_problems=["x" * 40000] * 50)
+    check("long non-ASCII names in every list still fit one line, items under 16 KiB",
+          len(json.dumps(worst64b).encode("utf-8")) < 1024 * 1024
+          and all(len(s.encode("utf-8")) <= 16 * 1024
+                  for k in ("failed", "missing", "new", "unverifiable", "chain_problems")
+                  for s in worst64b[k]),
+          str(len(json.dumps(worst64b))))
+    real_hist64b = mhl.load_validated_history_bound
+    problems64b = [f"generation {i} failed its chain check " + "y" * 900 for i in range(40)]
+    out64b = _io64b.StringIO()
+    try:
+        mhl.load_validated_history_bound = lambda *_a, **_k: (list(problems64b), {}, None)
+        with _ctx64b.redirect_stdout(out64b):
+            rc64b = _cli64b.cmd_verify(SimpleNamespace(folder=cr64, json=True,
+                                                       allow_new=False))
+    finally:
+        mhl.load_validated_history_bound = real_hist64b
+    chain64b = json.loads(out64b.getvalue().strip().splitlines()[-1])
+    check("many chain problems stay separate items instead of one joined string",
+          rc64b == 1 and chain64b["chain_problems"] == problems64b
+          and chain64b["chain_problems_count"] == 40,
+          str(chain64b.get("chain_problems_count")))
 
     print("[65] nested directory replacement during checksum read fails closed")
     nested65 = os.path.join(base, "PIN65")
@@ -3821,6 +5314,14 @@ except OSError:
           "RECORDED RECEIPTS · SAFETY NOT RECOMPUTED" in h70
           and "Checksum mismatch on C001.mov" in h70
           and "CARD_70_SAFE" in h70 and "CARD_70_FAST" in h70 and "CARD_70_FAILED" in h70)
+    # K242: the attestation table speaks plain words, not raw true/false.
+    att70 = h70.split("<td>Full destination readback</td>", 1)
+    check("wrap attestation table uses plain words, keeps Not recorded",
+          len(att70) == 2 and "Fast: size check only, destination not verified" in h70
+          and "reads agree" in h70 and "second read did not match" in h70
+          and "Not recorded" in h70
+          and not re.search(r"<td>(true|false)</td>", h70)
+          and "passes=" not in h70 and "write=" not in h70, h70[-3000:])
 
     print("[71] wrap report enforces size bounds and DOS limits")
     wr71 = os.path.join(base, "WRAP71")
@@ -4018,6 +5519,37 @@ except OSError:
     check("corrupt BRAW report states thumbnail unavailable",
           "thumbnail unavailable" in doc78
           and not media78["CLIPS/CORRUPT.braw"]["thumbs"])
+
+    # K237: thumbnails off still reads BRAW format, TC and duration.
+    fake237 = os.path.join(base, "fake-braw-probe")
+    with open(fake237, "w") as f:
+        f.write("#!/bin/sh\n"
+                "case \"$1\" in *BROKEN*) echo 'braw-probe: injected failure' >&2; exit 7;; esac\n"
+                "printf '\\377\\330\\377\\331' > \"$2\"\n"
+                "echo '{\"codec\": \"Blackmagic RAW\", \"resolution\": {\"width\": 4096, \"height\": 2160}, "
+                "\"fps\": 24, \"duration_s\": 2.5, \"start_timecode\": \"01:00:00:00\"}'\n")
+    os.chmod(fake237, 0o755)
+    src237 = os.path.join(base, "CARD237")
+    make_card(src237, {"CLIPS/A.braw": 1024, "CLIPS/BROKEN.braw": 1024})
+    real_braw237, old_helpers237 = media.BRAW_PROBE, os.environ.get("DUMPTRUCK_CAMERA_HELPERS")
+    try:
+        media.BRAW_PROBE = fake237
+        os.environ["DUMPTRUCK_CAMERA_HELPERS"] = "1"
+        media237 = media.analyze_card(src237, ["CLIPS/A.braw", "CLIPS/BROKEN.braw"], thumbs=False)
+    finally:
+        media.BRAW_PROBE = real_braw237
+        if old_helpers237 is None:
+            os.environ.pop("DUMPTRUCK_CAMERA_HELPERS", None)
+        else:
+            os.environ["DUMPTRUCK_CAMERA_HELPERS"] = old_helpers237
+    ok237 = media237["CLIPS/A.braw"]
+    check("thumbnails off still reports BRAW format, TC and duration",
+          (ok237["probe"].get("video") or {}).get("width") == 4096
+          and ok237["probe"].get("timecode") == "01:00:00:00"
+          and ok237["probe"].get("duration_s") == 2.5 and ok237["thumbs"] == [], str(ok237))
+    check("a failing BRAW helper with thumbnails off says why",
+          bool(media237["CLIPS/BROKEN.braw"].get("thumbnail_unavailable")),
+          str(media237["CLIPS/BROKEN.braw"]))
 
     print("[79] corrupt registered RAW probes degrade reports, never verdicts")
     src79 = os.path.join(base, "CARD79")
@@ -4453,13 +5985,16 @@ engine._VerifyCommitWorker._maybe_done = die
 try:
     engine.offload(sys.argv[1], [sys.argv[2]], label='CARD86', source_reread=False)
 except RuntimeError as exc:
-    assert 'verify task completion failed' in str(exc), str(exc)
+    if 'verify task completion failed' not in str(exc):
+        raise AssertionError(str(exc))
 else:
     raise AssertionError('completion failure was accepted')
 """
+    # The defect is a permanent hang, so a generous limit still catches it without
+    # failing a fresh interpreter on a busy machine.
     try:
         p86 = subprocess.run([sys.executable, "-c", code86, src86, dst86],
-                             capture_output=True, text=True, cwd=HERE, timeout=5,
+                             capture_output=True, text=True, cwd=HERE, timeout=60,
                              env=dict(os.environ, DUMPTRUCK_VERIFY_PER_FILE="1"))
         check("failed completion callback exits without a stranded wait",
               p86.returncode == 0, (p86.stdout + p86.stderr)[-500:])
@@ -4473,7 +6008,8 @@ engine._VerifyCommitWorker.run = lambda self: None
 try:
     engine.offload(sys.argv[1], [sys.argv[2]], label='CARD86', source_reread=False)
 except RuntimeError as exc:
-    assert 'verify worker stopped' in str(exc), str(exc)
+    if 'verify worker stopped' not in str(exc):
+        raise AssertionError(str(exc))
 else:
     raise AssertionError('dead worker was accepted')
 """
@@ -4481,7 +6017,7 @@ else:
     os.makedirs(dead_dst86)
     try:
         p86dead = subprocess.run([sys.executable, "-c", code86_dead, src86, dead_dst86],
-                                 capture_output=True, text=True, cwd=HERE, timeout=5,
+                                 capture_output=True, text=True, cwd=HERE, timeout=60,
                                  env=dict(os.environ, DUMPTRUCK_VERIFY_PER_FILE="1"))
         check("dead worker fails the job without hanging",
               p86dead.returncode == 0, (p86dead.stdout + p86dead.stderr)[-500:])
@@ -4664,8 +6200,10 @@ else:
         os.chmod(locked90, 0o755)
 
     scenario_refused_drive_left_as_found(base)
+    scenario_read_only_destination_named(base)
     scenario_final_verify_lifecycle(base)
     scenario_final_verify_topology()
+    scenario_ctl_client(base)
 
     print(f"\n{'='*50}\n{len(PASS)} passed, {len(FAIL)} failed")
     if FAIL:

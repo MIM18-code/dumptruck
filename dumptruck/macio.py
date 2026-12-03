@@ -335,7 +335,7 @@ def physical_device_id(path) -> str:
     return "+".join(sorted(stores))
 
 
-def physical_stores(path):
+def physical_stores(path, _depth=0):
     """Resolve a path to the SET of underlying whole disks (frozenset), or
     UNKNOWN_DEVICE.
 
@@ -372,10 +372,22 @@ def physical_stores(path):
                 if parent == mount:
                     break
                 mount = parent
-            out = subprocess.run(
-                ["diskutil", "info", "-plist", mount],
-                capture_output=True, timeout=15, check=True,
-            ).stdout
+            # A timeout gets one more ask, as in smb_server_addresses: Pause
+            # suspends this process, and a pause that outlasts the deadline
+            # throws away the answer diskutil already gave. Cached UNKNOWN
+            # would then cost a healthy drive its place as a copy.
+            out = None
+            for _attempt in range(2):
+                try:
+                    out = subprocess.run(
+                        ["diskutil", "info", "-plist", mount],
+                        capture_output=True, timeout=15, check=True,
+                    ).stdout
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            if out is None:
+                raise OSError(f"diskutil timed out twice for {mount}")
             info = plistlib.loads(out)
             if "Error" in info:
                 raise OSError(f"diskutil error for {mount}")
@@ -383,15 +395,103 @@ def physical_stores(path):
             stores = info.get("APFSPhysicalStores") or []
             wholes = {re.sub(r"s\d+$", "", s.get("APFSPhysicalStore", ""))
                       for s in stores if s.get("APFSPhysicalStore")}
-            if wholes:
-                result = frozenset(wholes)
-            else:
+            if not wholes:
                 whole = info.get("ParentWholeDisk")
                 if not whole and info.get("DeviceIdentifier"):
                     whole = re.sub(r"s\d+.*$", "", info["DeviceIdentifier"])
                 if whole:
-                    result = frozenset({whole})
+                    wholes = {whole}
+            if wholes:
+                result = _resolve_disk_images(wholes, info, _depth)
         except (subprocess.SubprocessError, plistlib.InvalidFileException, OSError):
             pass
-    _device_cache[dev] = result
+    # An answer cut short by the nesting limit is not cached: asked from the
+    # top, the same volume may resolve.
+    if _depth == 0 or result != UNKNOWN_DEVICE:
+        _device_cache[dev] = result
     return result
+
+
+def _image_backing_paths():
+    """{whole disk id: image file path} from `hdiutil info`, or None."""
+    import plistlib
+    import re
+    import subprocess
+
+    out = None
+    for _attempt in range(2):  # one more ask after a timeout, as for diskutil
+        try:
+            out = subprocess.run(["hdiutil", "info", "-plist"],
+                                 capture_output=True, timeout=15, check=True).stdout
+            break
+        except subprocess.TimeoutExpired:
+            continue
+        except (subprocess.SubprocessError, OSError):
+            return None
+    try:
+        info = plistlib.loads(out) if out is not None else None
+    except plistlib.InvalidFileException:
+        return None
+    if info is None:
+        return None
+    paths = {}
+    for image in info.get("images") or []:
+        path = image.get("image-path")
+        if not path:
+            continue
+        for entity in image.get("system-entities") or []:
+            entry = entity.get("dev-entry") or ""
+            if entry.startswith("/dev/"):
+                paths[re.sub(r"s\d+.*$", "", entry[len("/dev/"):])] = path
+    return paths
+
+
+def _resolve_disk_images(wholes, volume_info, depth):
+    """Swap any disk-image whole disk for the disks of the drive that holds
+    the image file. An image's own disk id is new on every attach, so two
+    images on one SSD would otherwise count as two devices. Unresolvable
+    images give UNKNOWN_DEVICE, which earns no independence."""
+    import os
+    import plistlib
+    import subprocess
+
+    bus = volume_info.get("BusProtocol")
+    if bus is not None and bus != "Disk Image":
+        return frozenset(wholes)  # a real drive: no extra queries
+    resolved = set()
+    images = None
+    for w in wholes:
+        if bus is None:
+            # The volume did not say; ask its whole disk. A timeout gets one
+            # more ask, as in physical_stores: a pause can outlast the first.
+            wout = None
+            for _attempt in range(2):
+                try:
+                    wout = subprocess.run(
+                        ["diskutil", "info", "-plist", w],
+                        capture_output=True, timeout=15, check=True).stdout
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            if wout is None:
+                return UNKNOWN_DEVICE
+            winfo = plistlib.loads(wout)
+            if winfo.get("BusProtocol") != "Disk Image":
+                resolved.add(w)
+                continue
+        if images is None:
+            images = _image_backing_paths() or {}
+        backing = images.get(w)
+        if not backing or depth >= 3:
+            return UNKNOWN_DEVICE
+        # Judge by where the image file really is: a link to an image on
+        # another disk, or an image that has gone, must not borrow the disk
+        # of the folder its path names.
+        real = os.path.realpath(backing)
+        if not os.path.exists(real):
+            return UNKNOWN_DEVICE
+        host = physical_stores(os.path.dirname(real), _depth=depth + 1)
+        if host == UNKNOWN_DEVICE or not host:
+            return UNKNOWN_DEVICE
+        resolved |= host
+    return frozenset(resolved) if resolved else UNKNOWN_DEVICE

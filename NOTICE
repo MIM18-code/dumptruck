@@ -10,7 +10,8 @@ notice. Other third-party components retain their own licenses. See
 THIRD_PARTY_NOTICES.md and LICENSES/.
 
 The Apache license grant does not cover proprietary SDKs or helper sources in
-tools/braw-probe-src/ and tools/r3d-probe-src/, or internal research/,
-reviews/, DESIGN.md and HANDOFF.md in the private development checkout.
+tools/arri-probe-src/, tools/braw-probe-src/ and tools/r3d-probe-src/, or
+internal research/, reviews/, DESIGN.md and HANDOFF.md in the private
+development checkout.
 These items are excluded from the public source archive pending rights review.
 This notice grants no rights to third-party trademarks or proprietary SDKs.

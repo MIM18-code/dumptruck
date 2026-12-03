@@ -268,7 +268,12 @@ enum EnginePipeReader {
 
 @MainActor
 final class AppModel: ObservableObject {
-    @Published var volumes: [Volume] = [] { didSet { refreshCandidateSnapshots() } }
+    @Published var volumes: [Volume] = [] {
+        didSet {
+            refreshCandidateSnapshots()
+            refreshSameDriveSnapshot()
+        }
+    }
     @Published var sourcePath: String? { didSet { refreshCandidateSnapshots() } }
     @Published private(set) var sourceAssignmentID: UUID?
     @Published private(set) var sourceChangedSinceVerification = false
@@ -290,6 +295,7 @@ final class AppModel: ObservableObject {
                 exactDestinationRoots.removeAll { orphaned.contains($0) }
             }
             refreshCandidateSnapshots()
+            refreshSameDriveSnapshot()
             // Cards waiting in the batch were held for "no destinations";
             // re-inspect them here, not in the batch window, because that
             // window is no longer forced open by rail drops. Only on a real
@@ -297,12 +303,24 @@ final class AppModel: ObservableObject {
             if destinationPaths != oldValue, !batchStagingModel.candidates.isEmpty {
                 batchStagingModel.startSerialInspection(appModel: self)
             }
+            // A destination added again answers the went-offline notice.
+            if destinationPaths.contains(where: { !oldValue.contains($0) }) {
+                destinationsRemovedNotice = nil
+            }
         }
     }
     /// Extra destination folders on a drive that is already a destination,
     /// used exactly as picked (no mirrored folder below them). Tucked away in
     /// the drive row's context menu; the engine still counts the drive once.
-    @Published private(set) var exactDestinationRoots: [String] = []
+    @Published private(set) var exactDestinationRoots: [String] = [] {
+        didSet { refreshSameDriveSnapshot() }
+    }
+    /// Staged drives and folders that share a volume with another one. Extra
+    /// folders are left out: they were picked on purpose and already say they
+    /// are not a second copy. Worked out here, off the render path, so the
+    /// rail never reads the disk in body. Volume UUID only; physical-disk
+    /// resolution stays the engine's job at Start.
+    @Published private(set) var sameDriveDestinationPaths: Set<String> = []
     /// The drives (and plain folders) that carry the mirrored folder.
     var destinationAnchorsWithoutExtraFolders: [String] {
         destinationPaths.filter { !exactDestinationRoots.contains($0) }
@@ -358,6 +376,9 @@ final class AppModel: ObservableObject {
     /// cannot be matched/terminated remains visible and blocks Start.
     @Published private(set) var orphanRecoveryError: String?
     @Published private(set) var stagedRetryLabel: String?
+    /// Says on the bench why a staged retry went away after an edit, so a
+    /// fresh offload is never mistaken for the retry.
+    @Published private(set) var retryClearedNote: String?
     @Published var lastEjectError: String?
     /// Why the last eject of a volume did not happen, by mount (path and
     /// appearance time), shown on that volume's eject control, not only in
@@ -380,6 +401,11 @@ final class AppModel: ObservableObject {
     /// an eject button in two places, and its reason belongs on that one.
     @Published private(set) var ejectInitiators: [String: UUID] = [:]
 
+    /// Appearance times already read from DiskArbitration, by mount path,
+    /// so the 30 s refresh does not ask the daemon for every volume. Mount
+    /// and unmount events drop the path's entry.
+    private var mountAppearanceCache: [String: (source: String, appeared: Date?)] = [:]
+
     /// The control that opened the force-eject sheet, handed to the eject
     /// only if the sheet is confirmed for that same mount.
     private var pendingForceEject: (key: String, control: UUID)?
@@ -401,7 +427,41 @@ final class AppModel: ObservableObject {
     /// Rows use the set as a cosmetic hook; failure removes the path so the
     /// existing error strip and restored row tell the whole story.
     @Published private(set) var ejectingVolumePaths: Set<String> = []
-    @Published var lastSetupError: String?
+    /// Only from the last eject check until diskutil exits. A transfer
+    /// started on one of these would just fail or make the eject fail.
+    @Published private(set) var diskutilInFlightPaths: Set<String> = []
+    /// Why staged destinations vanished from the rail on an unmount.
+    @Published var destinationsRemovedNotice: String?
+    @Published var lastSetupError: String? {
+        // Any new message, success clear or dismissal drops the anchor, so a
+        // later refusal from elsewhere never shows under the wrong control.
+        didSet {
+            setupErrorWrites &+= 1
+            if lastSetupError != oldValue { setupRefusalPlace = nil }
+        }
+    }
+    /// Counts writes, so a control that repeats the banner's exact refusal
+    /// still takes the anchor instead of leaving it under another control.
+    private var setupErrorWrites = 0
+
+    /// The control a setup refusal came from, so its reason shows beside it
+    /// and not only in the window banner (no silent buttons, 2026-11-19).
+    enum SetupRefusalPlace: Hashable {
+        case sourcesRail, destinationsRail, presets, shelfTile(String), continueCard
+    }
+    @Published var setupRefusalPlace: SetupRefusalPlace?
+
+    func setupRefusal(at place: SetupRefusalPlace) -> String? {
+        setupRefusalPlace == place ? lastSetupError : nil
+    }
+
+    /// Runs a control's action and anchors any new refusal it wrote to that
+    /// control. For actions that return nothing, such as an Open panel.
+    func anchoringSetupRefusal(at place: SetupRefusalPlace, _ action: () -> Void) {
+        let writesBefore = setupErrorWrites
+        action()
+        if lastSetupError != nil, setupErrorWrites != writesBefore { setupRefusalPlace = place }
+    }
     // Two-sided workbench: chosen folders get real rail rows and survive
     // being unassigned (they used to vanish after the open panel closed).
     @Published var folderEndpoints: [Endpoint] = [] { didSet { refreshCandidateSnapshots() } }
@@ -425,9 +485,21 @@ final class AppModel: ObservableObject {
     }
     private var batchCandidatesSubscription: AnyCancellable?
     private var sleepAssertion: NSObjectProtocol?
+    /// When the Mac went to sleep, and which copies were running then, so
+    /// each one can say so on wake.
+    private var sleptAt: Date?
+    private var jobsRunningAtSleep: [UUID] = []
     private var inspectionProcess: Process?
     private var volumeRefreshTimer: Timer?
     private var throughputTimer: Timer?
+    /// Feeds the menu bar a speed that follows the 1 s tick. A Job publish
+    /// does not reach views that watch only the model, and publishing the
+    /// model every second would redraw the whole window.
+    let hudTicker = HUDTicker()
+
+    func tickHUD() {
+        hudTicker.update(title: hudTitle, speed: hudAggregateSpeed)
+    }
     private let dockProgressView = DockProgressView()
     private var sourceMutationMonitor: SourceMutationMonitor?
     private var sourceMutationRefreshTask: Task<Void, Never>?
@@ -528,17 +600,41 @@ final class AppModel: ObservableObject {
             let mountedPath = (note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL)?.path
             Task { @MainActor in
                 guard let self else { return }
+                if let mountedPath { self.mountAppearanceCache.removeValue(forKey: mountedPath) }
                 self.refreshVolumes()
                 if UserDefaults.standard.bool(forKey: Pref.autoSourceOnMount),
                    self.sourcePath == nil,
                    let mountedPath,
                    mountedPath.hasPrefix("/Volumes/") {
-                    self.setSource(mountedPath)
+                    // A drive holding the remembered destinations, or one a
+                    // queued or running job writes (the assignment gate), is
+                    // a backup coming back, not a new card. Skipped quietly:
+                    // nobody clicked anything, so it stays on the shelf.
+                    let path = URL(fileURLWithPath: mountedPath).standardizedFileURL.path
+                    let remembered = IngestPresetStore.shared.lastDestinations?.destinationAnchors ?? []
+                    if !remembered.contains(where: { pathIsAtOrInsideLexically($0, root: path) }),
+                       self.assignmentBlockedReason(path, as: .source) == nil {
+                        self.setSource(path)
+                    }
                 }
             }
         }
-        nc.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.refreshVolumes() }
+        nc.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { [weak self] note in
+            // A card swapped into the same reader can reuse this path and
+            // device name, so it must not inherit the old appearance time.
+            let unmountedPath = (note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL)?.path
+            Task { @MainActor in
+                if let unmountedPath { self?.mountAppearanceCache.removeValue(forKey: unmountedPath) }
+                self?.refreshVolumes()
+            }
+        }
+        // The idle-sleep hold does not stop a lid close or Apple menu Sleep.
+        // Record it synchronously: a Task may not run before the Mac sleeps.
+        nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.noteSystemWillSleep() }
+        }
+        nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.noteSystemDidWake() }
         }
         // Settings edits land in UserDefaults, which nothing here publishes —
         // without this, the main window's Start gate and blocked-reason text
@@ -558,7 +654,9 @@ final class AppModel: ObservableObject {
         // Free-space gauges must track reality, not mount-time state: bytes
         // written by anything (including our own running jobs) show within
         // 30s. statfs per volume is microseconds — polling is cheap.
-        volumeRefreshTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in
+        // Both timers run in common modes so they keep firing while a folder
+        // picker, the Quit alert or a menu is open.
+        let volumeTimer = Timer(timeInterval: 30, repeats: true) { _ in
             Task { @MainActor [weak self] in
                 self?.refreshVolumes()
                 // An app left open for days still hears about a release:
@@ -567,19 +665,24 @@ final class AppModel: ObservableObject {
                 self?.checkForUpdatesIfDue()
             }
         }
+        RunLoop.main.add(volumeTimer, forMode: .common)
+        volumeRefreshTimer = volumeTimer
         // Throughput must advance on wall-clock time, not only when progress
         // events happen. This tick turns a stalled transfer into 0 B/s instead
         // of leaving the last healthy speed and ETA frozen indefinitely.
-        throughputTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+        let tick = Timer(timeInterval: 1, repeats: true) { _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.jobs.filter { $0.isRunning }.forEach { $0.sampleThroughput() }
                 self.updateDockTile()
+                self.tickHUD()
             }
         }
+        RunLoop.main.add(tick, forMode: .common)
+        throughputTimer = tick
     }
 
-    /// Verify Existing Custody finished over `folder`. Attach the result to
+    /// Verify Old Copies finished over `folder`. Attach the result to
     /// every job that wrote that lane, so the workbench and the journal both
     /// carry the newest fact about the copy, and revoke SAFE TO WIPE when the
     /// check found damage (Codex desktop QA 2026-09-15, DT-QA-04).
@@ -590,9 +693,9 @@ final class AppModel: ObservableObject {
         func result(for lane: String) -> LaterVerification {
             LaterVerification(
                 date: date, folder: lane, passed: summary.passed,
-                failed: summary.failed.count, missing: summary.missing.count,
-                new: summary.new.count, unverifiable: summary.unverifiable.count,
-                chainProblems: summary.chainProblems.count)
+                failed: summary.failedCount, missing: summary.missingCount,
+                new: summary.newCount, unverifiable: summary.unverifiableCount,
+                chainProblems: summary.chainProblemsCount)
         }
         var touched = false
         for job in jobs where !job.isRunning {
@@ -611,17 +714,21 @@ final class AppModel: ObservableObject {
             if result.isClean {
                 job.custodyFailures.removeValue(forKey: lane)
                 if !job.hasCustodyFailure {
+                    // The old wording stays so journals from 0.6.6 and earlier still clear.
                     job.wipeBlockers.removeAll { $0.hasPrefix("a later verification found damage")
-                        || $0.hasPrefix("a previous custody check found damage") }
+                        || $0.hasPrefix("a previous custody check found damage")
+                        || $0.hasPrefix("a previous check found damage in a copy") }
                 }
             } else {
                 job.custodyFailures[lane] = result
-                stopJobDestinationMonitoring(job.id)
                 job.safeToWipe = false
                 let blocker = "a later verification found damage in "
                     + "\((lane as NSString).lastPathComponent): \(result.line)"
                 if !job.wipeBlockers.contains(blocker) { job.wipeBlockers.append(blocker) }
-                retireSafeNotifications(for: job.sourcePath)
+                // After the damage is recorded: stopping the watch sends any
+                // held-back webhook, and it must say keep the card.
+                stopJobDestinationMonitoring(job.id)
+                retireSafeNotifications(for: job.sourcePath, revoking: job.id)
             }
             touched = true
         }
@@ -665,10 +772,12 @@ final class AppModel: ObservableObject {
     }
 
     func refreshVolumes() {
+        let mountedBefore = volumes.map(\.path)
         let keys: [URLResourceKey] = [.volumeNameKey, .volumeIsEjectableKey, .volumeIsBrowsableKey,
-                                      .volumeIsInternalKey, .volumeIsLocalKey]
+                                      .volumeIsInternalKey, .volumeIsLocalKey, .volumeIsReadOnlyKey]
         let urls = FileManager.default.mountedVolumeURLs(
             includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? []
+        let volumePathsBefore = Set(volumes.map(\.path))
         volumes = urls.compactMap { url in
             let path = url.path
             guard path.hasPrefix("/Volumes/") else { return nil }  // never offer the boot disk
@@ -679,10 +788,19 @@ final class AppModel: ObservableObject {
                           isEjectable: vals?.volumeIsEjectable ?? false,
                           isExternal: vals?.volumeIsInternal == false,
                           isLocal: vals?.volumeIsLocal == true,
+                          isReadOnly: vals?.volumeIsReadOnly == true,
                           totalBytes: cap?.total,
                           freeBytes: cap?.free,
-                          appearedAt: Volume.appearanceDate(ofPath: path))
+                          appearedAt: Volume.cachedAppearanceDate(
+                            path: path, source: Volume.mountSource(ofPath: path),
+                            cache: &mountAppearanceCache,
+                            probe: Volume.appearanceDate(mountSource:)))
         }.sorted { $0.name < $1.name }
+        let mountedPaths = Set(volumes.map(\.path))
+        mountAppearanceCache = mountAppearanceCache.filter { mountedPaths.contains($0.key) }
+        // A mount or unmount can fix "is the drive mounted?" without a bench
+        // change. Only a real change: this also runs on a 30 s poll.
+        if volumes.map(\.path) != mountedBefore { startRefusal = nil }
         // An eject reason belongs to one mount; drop it once that mount is gone.
         let mounted = Set(volumes.map(Self.ejectRefusalKey))
         if ejectRefusals.keys.contains(where: { !mounted.contains($0) }) {
@@ -718,9 +836,32 @@ final class AppModel: ObservableObject {
             sourceChangedSinceVerification = false
             inspection = nil
             inspectionError = nil
+            // The rest of clearSource's reset, without its hand-off of a
+            // path that is gone: the killed card read never reports back.
+            inspectionToken += 1
+            inspecting = false
+            clearStagedRetry()
+            label = ""
+            labelEditedByUser = false
+            stagedSourceFileID = nil
+            lastSetupError = nil
         }
-        destinationPaths.removeAll { !FileManager.default.fileExists(atPath: $0) }
+        let destsBefore = destinationPaths, relativeBefore = destinationFolderRelativePath
+        // A drive that unmounts, even briefly, leaves the plan. Say so: the
+        // rail changed with no reason given. Not remembered as the new set.
+        let lostDestinations = destinationPaths.filter { !FileManager.default.fileExists(atPath: $0) }
+        destinationPaths.removeAll { lostDestinations.contains($0) }
+        if !lostDestinations.isEmpty {
+            let names = lostDestinations.map { ($0 as NSString).lastPathComponent }
+            destinationsRemovedNotice = names.joined(separator: ", ")
+                + (names.count == 1 ? " went offline and was" : " went offline and were")
+                + " removed from destinations. Reconnect and add again."
+        }
         if destinationPaths.isEmpty { destinationFolderRelativePath = "" }
+        if stagedRetryPlan != nil,
+           destinationPaths != destsBefore || destinationFolderRelativePath != relativeBefore {
+            dropStagedRetry(because: "a destination drive is no longer connected")
+        }
         folderEndpoints.removeAll { !FileManager.default.fileExists(atPath: $0.path) }
         // An unmounted batch card ends its session; a later remount at the
         // same path is a different card until a new batch queues it.
@@ -729,6 +870,17 @@ final class AppModel: ObservableObject {
             batchSourceSessions.removeValue(forKey: path)
             batchAuthorityMonitors.removeValue(forKey: path)?.stop()
         }
+        revalidateBatchAfterVolumesLeft(before: volumePathsBefore)
+    }
+
+    /// A card pulled from the reader must not keep reading Ready in the
+    /// batch until Start leaves it behind. Only when a volume left: each
+    /// check reads the card record and probes lanes, and this runs on every
+    /// volume refresh.
+    func revalidateBatchAfterVolumesLeft(before: Set<String>) {
+        guard !before.isSubset(of: Set(volumes.map(\.path))),
+              !batchStagingModel.candidates.isEmpty else { return }
+        batchStagingModel.revalidateAll(appModel: self)
     }
 
     // MARK: source / destinations
@@ -764,8 +916,10 @@ final class AppModel: ObservableObject {
     func setSource(_ path: String) {
         stagedRetryPlan = nil
         continuationFreeze = nil
+        continuationRefusal = nil
         stagedRetryJobID = nil
         stagedRetryLabel = nil
+        retryClearedNote = nil
         // Before the staged watcher stops: a finished SAFE card keeps its
         // verdict under its own watcher instead of losing it.
         let handedOff = sourcePath.map { $0 != path && handOffStagedVerdict(from: $0) } ?? false
@@ -809,6 +963,9 @@ final class AppModel: ObservableObject {
         // The field shows what was typed until it is told otherwise.
         if newValue != typed { objectWillChange.send() }
         guard newValue != label else { return }
+        if let staged = stagedRetryPlan, staged.cardLabel != newValue {
+            dropStagedRetry(because: "the card name changed")
+        }
         label = newValue
         labelEditedByUser = true
         // Whatever Start said about the old name no longer applies, and the
@@ -834,6 +991,7 @@ final class AppModel: ObservableObject {
         continuationFreeze = nil
         stagedRetryJobID = nil
         stagedRetryLabel = nil
+        retryClearedNote = nil
         inspectionProcess?.terminate()
         inspectionProcess = nil
         inspectionToken += 1
@@ -997,6 +1155,10 @@ final class AppModel: ObservableObject {
         if destinationWatchersReady(for: job), isCurrentSourceVerdict(job),
            pendingDestinationNotifications.remove(jobID) != nil {
             notify(job: job)
+        } else if destinationWatchersReady(for: job),
+                  pendingDestinationNotifications.remove(jobID) != nil {
+            // Settled but no longer current: the completion still goes out.
+            dispatchWebhookNotification(for: job, withheldSafe: true)
         }
     }
 
@@ -1085,7 +1247,12 @@ final class AppModel: ObservableObject {
     }
 
     private func stopJobDestinationMonitoring(_ jobID: UUID) {
-        pendingDestinationNotifications.remove(jobID)
+        if pendingDestinationNotifications.remove(jobID) != nil,
+           let job = jobs.first(where: { $0.id == jobID }) {
+            // The fresh SAFE claim is withheld, but the completion still goes
+            // out. Webhook only: the caller already speaks for VoiceOver.
+            dispatchWebhookNotification(for: job, withheldSafe: true)
+        }
         jobs.first(where: { $0.id == jobID })?.destinationCheckPending = false
         guard let monitors = jobDestinationMonitors.removeValue(forKey: jobID) else { return }
         for m in monitors { m.stop() }
@@ -1128,8 +1295,11 @@ final class AppModel: ObservableObject {
 
     private func withdrawDestinationAuthority(_ job: Job, reason: String, root: String? = nil,
                                               ejected: Bool = false) {
+        // Withdraw first: stopping the watch sends any held-back webhook, and
+        // its words depend on why the claim was withdrawn.
+        let withdrew = job.withdrawDestinationAuthority(reason, root: root, ejected: ejected)
         stopJobDestinationMonitoring(job.id)
-        guard job.withdrawDestinationAuthority(reason, root: root, ejected: ejected) else { return }
+        guard withdrew else { return }
         retireSafeNotifications(for: job.sourcePath)
         // Also the only word VoiceOver gets if this lands before the
         // post-copy check finished and "safe to clear" was still held back.
@@ -1191,6 +1361,16 @@ final class AppModel: ObservableObject {
             !sources.contains { role == .source ? endpoint.path == $0 : pathsOverlap(endpoint.path, $0) }
                 && !destinationPaths.contains { pathsOverlap(endpoint.path, $0) }
         }
+    }
+
+    private func refreshSameDriveSnapshot() {
+        var byUUID: [String: [String]] = [:]
+        for p in destinationAnchorsWithoutExtraFolders {
+            if let uuid = Self.volumeUUID(p) { byUUID[uuid, default: []].append(p) }
+        }
+        let grouped = Set(byUUID.values.filter { $0.count > 1 }.flatMap { $0 })
+        // Assign only on change: the volume refresh rewrites this every pass.
+        if grouped != sameDriveDestinationPaths { sameDriveDestinationPaths = grouped }
     }
 
     private func refreshCandidateSnapshots(batchPaths: [String]? = nil) {
@@ -1266,7 +1446,13 @@ final class AppModel: ObservableObject {
         /// the match and the click, and either would write a folder that is
         /// not the one the banner promised (codex v0.4.x review, F1).
         let organizationRender: String
+        /// The recorded card folders the proposal relies on. Continue checks
+        /// they still exist, since a drive is matched by its name only.
+        let cardRoots: [String]
     }
+
+    /// Why the last Continue click did not stage, shown under that button.
+    @Published var continuationRefusal: String?
 
     /// Everything the Continue click promised, frozen together. A bare
     /// render string leaked: a mirrored-folder edit after a blocked Continue
@@ -1330,6 +1516,7 @@ final class AppModel: ObservableObject {
         var stagingTargets: [String] = []
         var anchors: [String] = []
         var rels = Set<String>()
+        var cardRoots: [String] = []
         var unreachable = 0
         for root in matching {
             guard let vol = volumes.first(where: {
@@ -1360,6 +1547,7 @@ final class AppModel: ObservableObject {
             // review: inserting after the dedupe let same-drive conflicts
             // slip past the one-suffix guard by registry order)…
             rels.insert(rel)
+            cardRoots.append(root)
             // …then one target per physical anchor: a card that historically
             // used two folders on one drive is one copy, not two — and its
             // conflicting suffixes now refuse the proposal above.
@@ -1372,7 +1560,28 @@ final class AppModel: ObservableObject {
                                     anchors: anchors,
                                     relativePath: rels.first ?? "",
                                     unreachablePriors: unreachable,
-                                    organizationRender: orgRender)
+                                    organizationRender: orgRender,
+                                    cardRoots: cardRoots)
+    }
+
+    /// Whether a staged lane writes into a card folder this card used before.
+    /// nil when the card is not known or nothing is staged. Pure strings, no
+    /// stat: it renders in the bench body (Ox F3).
+    var stagedLanesContinueCard: Bool? {
+        guard !label.isEmpty, !destinationPaths.isEmpty else { return nil }
+        let lanes = effectiveDestinations(destinationPaths, forSource: sourcePath)
+            .map { ($0 as NSString).appendingPathComponent(label) }
+        return Self.lanesContinueCard(lanes, inspection: inspection)
+    }
+
+    static func lanesContinueCard(_ lanes: [String], inspection: CardInspection?) -> Bool? {
+        // No recorded folders (an older card record): no claim either way.
+        guard let ins = inspection, ins.known, !lanes.isEmpty,
+              !ins.previousDestinations.isEmpty else { return nil }
+        return lanes.contains {
+            BatchCardNaming.laneBelongsToCard($0, known: true,
+                previousDestinations: ins.previousDestinations, resolve: { $0 })
+        }
     }
 
     /// The banner's Continue button: stage the proposal, then start. Every
@@ -1380,9 +1589,24 @@ final class AppModel: ObservableObject {
     /// explains itself exactly like a manual click (never a silently dead
     /// control), and nothing weaker than the normal start can launch here.
     func continueKnownCard() {
+        continuationRefusal = nil
         guard let proposal = continuationProposal else { return }
+        // Another drive with the same name mounts at the same path; the
+        // card's own folder on it is what tells them apart.
+        if let missing = proposal.cardRoots.first(where: { !FileManager.default.fileExists(atPath: $0) }) {
+            let drive = proposal.anchors.first(where: { missing.hasPrefix($0 + "/") })
+                .map(endpointDisplayName) ?? "The drive"
+            let reason = "\(drive) is mounted but has no \(label) folder where this card went before. "
+                + "It may be a different drive with the same name. Use Set Up Manually to choose the drive."
+            lastSetupError = reason
+            continuationRefusal = reason
+            return
+        }
         for target in proposal.stagingTargets {
-            guard assign(target, as: .destination) else { return }
+            guard assign(target, as: .destination) else {
+                continuationRefusal = lastSetupError
+                return
+            }
         }
         // AFTER the assigns (which clear it, like every staging mutation):
         // freeze the WHOLE promise — source, anchors, mirrored suffix,
@@ -1409,6 +1633,19 @@ final class AppModel: ObservableObject {
     static let sourceOverlapReason = "That folder overlaps the source (one is inside "
         + "the other), so the copy would end up copying itself."
 
+    /// A folder on the drive that holds the source. Its drive root becomes
+    /// the destination, which contains the source, so Start used to refuse
+    /// later with a message about the card name.
+    static func sourceDriveReason(_ drive: String) -> String {
+        "\(drive) also holds the source. Copies go to the same folder path on each whole drive, "
+            + "so choose a folder on a different drive."
+    }
+
+    /// Shared with the control socket so the window and dumptruck-ctl say the same thing.
+    static func destinationOverlapReason(_ name: String) -> String {
+        "\(name) overlaps a destination already staged, so the destinations did not change."
+    }
+
     /// nil when the assignment is legal; otherwise the reason it is not —
     /// the startOrExplain doctrine extended to assignment: never a silently
     /// dead control (Opus workbench spec §2.5).
@@ -1416,18 +1653,24 @@ final class AppModel: ObservableObject {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir),
               isDir.boolValue else {
-            return "Only an existing folder or mounted volume can be assigned"
+            return "Only an existing folder or mounted volume can be assigned."
         }
-        if jobs.contains(where: { $0.isRunning &&
-            ([$0.sourcePath] + $0.destinations).contains(where: { pathsOverlap($0, path) }) }) {
+        // A transfer only reads its source, so name what it is doing. A
+        // path that overlaps both reports the write.
+        let running = jobs.filter { $0.isRunning }
+        if running.contains(where: { $0.destinations.contains { pathsOverlap($0, path) } }) {
             return "\(endpointDisplayName(path)) is being written by a running transfer. "
-                 + "Wait for it to finish before changing its role."
+                 + "Wait for it to finish before using it here."
+        }
+        if running.contains(where: { pathsOverlap($0.sourcePath, path) }) {
+            return "\(endpointDisplayName(path)) is being read by a running transfer. "
+                 + "Wait for it to finish before using it here."
         }
         if role == .destination, stagedSourcePaths.contains(where: { pathsOverlap(path, $0) }) {
             return Self.sourceOverlapReason
         }
         if role == .source, destinationPaths.contains(where: { pathsOverlap($0, path) }) {
-            return "\(endpointDisplayName(path)) is already a destination for this card"
+            return "\(endpointDisplayName(path)) is already a destination for this card."
         }
         return nil
     }
@@ -1445,6 +1688,11 @@ final class AppModel: ObservableObject {
             return false
         }
         lastSetupError = nil
+        // Before the tile append below: this path can still refuse (symlink,
+        // leaves its drive), and it adds its own tile once its gates pass.
+        if role == .destination, let volume = containingVolume(for: path), path != volume.path {
+            return setMirroredDestinationFolder(path, anchor: volume.path)
+        }
         // Finder drops and Open-panel picks share this path. Any chosen
         // subfolder (including one under /Volumes) must remain in AVAILABLE
         // after it is unassigned; only exact mounted-volume roots are already
@@ -1456,10 +1704,9 @@ final class AppModel: ObservableObject {
         switch role {
         case .source: setSource(path)
         case .destination:
-            if let volume = containingVolume(for: path), path != volume.path {
-                return setMirroredDestinationFolder(path, anchor: volume.path)
-            }
             if !destinationPaths.contains(path) { toggleDestination(path) }
+            // toggleDestination refuses an overlap by setting the reason; it was cleared above.
+            return lastSetupError == nil
         }
         return true
     }
@@ -1495,17 +1742,18 @@ final class AppModel: ObservableObject {
     /// a drop on the destinations rail releases source and batch roles, a
     /// drop on the sources rail releases destination roles, and nil (the
     /// shelf) releases everything. A path a running transfer is using keeps
-    /// its role; the gate after this refuses it with the running reason.
+    /// its role; on a rail the gate after this refuses it with the running
+    /// reason, and the shelf drop reports it through
+    /// `pathsHeldByRunningTransfer`.
     /// Joshua, 2026-10-05: dragging the staged card to the other rail was
     /// refused as "overlaps the source", and nothing took a drag back.
     @discardableResult
     func releaseStaged(_ rawPaths: [String], except keep: EndpointRole? = nil) -> Bool {
         let paths = Self.standardizedDropPaths(rawPaths)
+        let held = Set(pathsHeldByRunningTransfer(paths))
         var released = false
         for path in paths {
-            let busy = jobs.contains { $0.isRunning &&
-                ([$0.sourcePath] + $0.destinations).contains(where: { pathsOverlap($0, path) }) }
-            if busy { continue }
+            if held.contains(path) { continue }
             if keep != .source {
                 if sourcePath == path {
                     clearSource()
@@ -1523,6 +1771,15 @@ final class AppModel: ObservableObject {
             }
         }
         return released
+    }
+
+    /// The dropped paths a running transfer is reading or writing. They
+    /// keep their role, and the shelf uses this to say why one bounced.
+    func pathsHeldByRunningTransfer(_ rawPaths: [String]) -> [String] {
+        Self.standardizedDropPaths(rawPaths).filter { path in
+            jobs.contains { $0.isRunning &&
+                ([$0.sourcePath] + $0.destinations).contains(where: { pathsOverlap($0, path) }) }
+        }
     }
 
     @discardableResult
@@ -1557,6 +1814,10 @@ final class AppModel: ObservableObject {
                       let rel = DestinationFolderProjection.relativePath(
                           selected: path, under: vol.path) else {
                     lastSetupError = "That folder uses a symlink. Choose the real folder so the same path can be used on every drive."
+                    return false
+                }
+                if stagedSourcePaths.contains(where: { pathsOverlap(vol.path, $0) }) {
+                    lastSetupError = Self.sourceDriveReason(endpointDisplayName(vol.path))
                     return false
                 }
                 nestedRels.insert(rel)
@@ -1618,6 +1879,13 @@ final class AppModel: ObservableObject {
     }
 
     func toggleDestination(_ path: String) {
+        // A refused overlap changes nothing, so it must not drop a staged retry either.
+        let overlapsSource = sourcePath.map { pathsOverlap(path, $0) } ?? false
+        if !destinationPaths.contains(path), !overlapsSource,
+           destinationPaths.contains(where: { pathsOverlap($0, path) }) {
+            lastSetupError = Self.destinationOverlapReason(endpointDisplayName(path))
+            return
+        }
         stagedRetryPlan = nil
         continuationFreeze = nil
         stagedRetryJobID = nil
@@ -1638,7 +1906,7 @@ final class AppModel: ObservableObject {
     /// True when one path contains the other (or they are the same).
     /// Symlinks are resolved: an interlock that compares unresolved text can
     /// clear a volume a job is actually writing through a link.
-    private func pathsOverlap(_ a: String, _ b: String) -> Bool {
+    func pathsOverlap(_ a: String, _ b: String) -> Bool {
         let ra = (URL(fileURLWithPath: a).standardizedFileURL.path as NSString).resolvingSymlinksInPath
         let rb = (URL(fileURLWithPath: b).standardizedFileURL.path as NSString).resolvingSymlinksInPath
         return ra == rb || ra.hasPrefix(rb + "/") || rb.hasPrefix(ra + "/")
@@ -1698,7 +1966,7 @@ final class AppModel: ObservableObject {
     func useChosenFolder(_ path: String, inside boundary: String?, as role: EndpointRole) -> Bool {
         if let boundary,
            DestinationFolderProjection.relativePath(selected: path, under: boundary) == nil {
-            lastSetupError = "Choose a folder inside \(endpointDisplayName(boundary))"
+            lastSetupError = "Choose a folder inside \(endpointDisplayName(boundary))."
             return false
         }
         if role == .destination,
@@ -1764,7 +2032,7 @@ final class AppModel: ObservableObject {
     private func setMirroredDestinationFolder(_ selected: String, anchor: String) -> Bool {
         guard let relative = DestinationFolderProjection.relativePath(
             selected: selected, under: anchor) else {
-            lastSetupError = "Choose a folder inside \(endpointDisplayName(anchor))"
+            lastSetupError = "Choose a folder inside \(endpointDisplayName(anchor))."
             return false
         }
         // Refuse symlink redirection at selection time, before the displayed
@@ -1782,6 +2050,14 @@ final class AppModel: ObservableObject {
         if let reason = assignmentBlockedReason(selected, as: .destination) {
             lastSetupError = reason
             return false
+        }
+        if stagedSourcePaths.contains(where: { pathsOverlap(anchor, $0) }) {
+            lastSetupError = Self.sourceDriveReason(endpointDisplayName(anchor))
+            return false
+        }
+        if stagedRetryPlan != nil,
+           relative != destinationFolderRelativePath || !destinationPaths.contains(anchor) {
+            dropStagedRetry(because: "the destination folder changed")
         }
         if !volumes.contains(where: { $0.path == selected }),
            !folderEndpoints.contains(where: { $0.path == selected }) {
@@ -1818,11 +2094,11 @@ final class AppModel: ObservableObject {
     func addExtraDestinationFolder(_ rawPath: String, onDrive anchor: String) -> Bool {
         let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
         guard destinationPaths.contains(anchor), !exactDestinationRoots.contains(anchor) else {
-            lastSetupError = "Add the drive as a destination first"
+            lastSetupError = "Add the drive as a destination first."
             return false
         }
         guard path != anchor, pathIsAtOrInsideLexically(path, root: anchor) else {
-            lastSetupError = "Choose a folder inside \(endpointDisplayName(anchor))"
+            lastSetupError = "Choose a folder inside \(endpointDisplayName(anchor))."
             return false
         }
         guard DestinationPathCheck.unsafeComponent(
@@ -1843,7 +2119,7 @@ final class AppModel: ObservableObject {
         }
         guard !destinationPaths.contains(path),
               !exactDestinationRoots.contains(where: { pathsOverlap($0, path) }) else {
-            lastSetupError = "That folder is already a destination, or overlaps one"
+            lastSetupError = "That folder is already a destination, or overlaps one."
             return false
         }
         // Checked again with the final card name when the plan is built.
@@ -1916,23 +2192,54 @@ final class AppModel: ObservableObject {
         retryRefusals[jobID] = nil
     }
 
+    /// Why the last report or folder click on a card found nothing, by job.
+    /// A report on an ejected drive must not look like a dead button.
+    @Published private(set) var evidenceNotes: [UUID: String] = [:]
+
+    func dismissEvidenceNote(_ jobID: UUID) {
+        evidenceNotes[jobID] = nil
+    }
+
+    /// Acts on the first candidate that exists right now (checked at click
+    /// time, never in a view body), or says on the card which drive to
+    /// connect. Candidates come primary first, so a local report copy is
+    /// used when the first destination is gone.
+    @discardableResult
+    func withExistingEvidence(_ jobID: UUID, _ candidates: [String], noun: String = "Report",
+                              _ act: (String) -> Void) -> Bool {
+        if let path = candidates.first(where: { FinderEvidenceActions.isSafeExistingPath($0) }) {
+            evidenceNotes[jobID] = nil
+            act(path)
+            return true
+        }
+        var drives: [String] = []
+        for path in candidates where path.hasPrefix("/Volumes/") {
+            let name = endpointName(path)
+            if !drives.contains(name) { drives.append(name) }
+        }
+        evidenceNotes[jobID] = drives.isEmpty
+            ? "\(noun) not found. It may have been moved or deleted."
+            : "\(noun) not found. Connect \(drives.joined(separator: ", ")) and try again."
+        return false
+    }
+
     private func stageRetryChecked(_ historical: Job) -> Bool {
         // Never leave an older retry armed when a new staging request is
         // refused; otherwise a later Start could launch the wrong card.
         clearStagedRetry()
         guard !historical.isRunning else {
-            lastSetupError = "Stop the running transfer before staging a retry"
+            lastSetupError = "Stop the running transfer before staging a retry."
             return false
         }
         guard let saved = historical.launchPlanSnapshot else {
-            lastSetupError = "This older job has no frozen plan to retry safely"
+            lastSetupError = "This job is too old to retry automatically. Pick the card and destinations again and press Start."
             return false
         }
         let plan = launchPlan(saved)
         guard LaunchPlanValidation.isStructurallySafe(saved),
               validateRetryPlan(plan) else {
             if lastSetupError == nil {
-                lastSetupError = "The saved retry flags or invocation are unsafe. Retry refused."
+                lastSetupError = "This job's saved settings can't be reused. Pick the card and destinations again and press Start."
             }
             return false
         }
@@ -1969,6 +2276,7 @@ final class AppModel: ObservableObject {
         retryUsesCurrentSettings = true
         stagedRetryJobID = historical.id
         stagedRetryLabel = plan.cardLabel
+        retryClearedNote = nil
         benchCollapsed = false
         lastSetupError = nil
         objectWillChange.send()
@@ -1985,7 +2293,7 @@ final class AppModel: ObservableObject {
         }
         guard plan.rawRoots.count == plan.rootFileIDs.count,
               plan.rawRoots.count == plan.rootVolumeUUIDs.count else {
-            lastSetupError = "The saved destination identity record is incomplete. Retry refused."
+            lastSetupError = "This job's saved destinations are incomplete. Pick the card and destinations again and press Start."
             return false
         }
         func identityHolds(_ path: String, uuid: String?, fid: String?) -> Bool {
@@ -2015,7 +2323,7 @@ final class AppModel: ObservableObject {
             }
             let dest = plan.dests.indices.contains(index) ? plan.dests[index] : ""
             guard !dest.isEmpty else {
-                lastSetupError = "The saved destination path is incomplete. Retry refused."
+                lastSetupError = "This job's saved destinations are incomplete. Pick the card and destinations again and press Start."
                 return false
             }
             // Every existing folder on the way, even when the last one is
@@ -2049,6 +2357,14 @@ final class AppModel: ObservableObject {
         stagedRetryLabel = nil
     }
 
+    /// An edit that the retry's plan no longer matches: clear it where the
+    /// operator can see it rather than let Start quietly run a fresh offload.
+    private func dropStagedRetry(because why: String) {
+        guard let label = stagedRetryLabel else { return }
+        clearStagedRetry()
+        retryClearedNote = "Retry of \(label) cleared: \(why). Start runs a new offload with current settings."
+    }
+
     var retrySettingsSummary: String {
         guard let plan = stagedRetryPlan else { return "" }
         let d = UserDefaults.standard
@@ -2064,14 +2380,14 @@ final class AppModel: ObservableObject {
     /// choice. Destination identity is checked again at Start.
     func currentEnginePlanForRetry(_ frozen: LaunchPlan) -> LaunchPlan? {
         guard LaunchPlanValidation.isStructurallySafe(journalPlan(frozen)) else {
-            lastSetupError = "The saved retry flags or invocation are unsafe. Retry refused."
+            lastSetupError = "This job's saved settings can't be reused. Pick the card and destinations again and press Start."
             return nil
         }
         let fm = FileManager.default
         var isDirectory: ObjCBool = false
         guard fm.fileExists(atPath: engineRoot, isDirectory: &isDirectory),
               isDirectory.boolValue else {
-            lastSetupError = "The current engine folder is missing. Retry refused."
+            lastSetupError = "Dumptruck's copy engine is missing. Reinstall Dumptruck, then try again."
             return nil
         }
         guard fm.fileExists(atPath: enginePython, isDirectory: &isDirectory),
@@ -2079,7 +2395,7 @@ final class AppModel: ObservableObject {
               let attrs = try? fm.attributesOfItem(atPath: enginePython),
               let permissions = (attrs[.posixPermissions] as? NSNumber)?.intValue,
               permissions & 0o111 != 0 else {
-            lastSetupError = "The current engine Python is missing or not executable. Retry refused."
+            lastSetupError = "Dumptruck's copy engine can't run. Reinstall Dumptruck, then try again."
             return nil
         }
         var retryArguments = frozen.args
@@ -2139,7 +2455,10 @@ final class AppModel: ObservableObject {
         job.stopRequested = true
         job.fullyVerified = false
         job.safeToWipe = false
-        job.error(Job.stoppedMessage)
+        // Once the checked copy is in, Stop only skips the report; say that.
+        job.error(job.sawAttestation
+            ? "You stopped the report after the copy finished. Run the card again to get a verdict."
+            : Job.stoppedMessage)
         // Stopping a paused transfer ends the pause: the card shows
         // "Stopping…", and terminateEngine wakes the process to hear it.
         job.markResumed()
@@ -2166,7 +2485,7 @@ final class AppModel: ObservableObject {
     /// are never removable by this method.
     func removeQueued(job: Job) {
         guard job.phase == .queued else {
-            lastSetupError = "Only a queued transfer can be removed from the queue"
+            lastSetupError = "Only a queued transfer can be removed from the queue."
             return
         }
         queuedParams.removeValue(forKey: job.id)
@@ -2257,6 +2576,15 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Staged destinations on a read-only drive. A warning, not a gate: the
+    /// run fails closed there, so no footage is at risk. Lexical only, since
+    /// the rail reads it on every render.
+    var readOnlyDestinationPaths: [String] {
+        destinationPaths.filter { p in
+            volumes.first { p == $0.path || p.hasPrefix($0.path + "/") }?.isReadOnly == true
+        }
+    }
+
     private func containingVolume(for path: String) -> Volume? {
         volumes
             .filter { pathIsContained(path, in: $0.path) }
@@ -2282,8 +2610,11 @@ final class AppModel: ObservableObject {
     private func inspect(_ path: String) {
         inspecting = true
         inspection = nil
+        // Only an earlier read's own refusal goes with it. A refusal from
+        // another click stays until the operator acts: a background re-read
+        // (a card change, the post-run refresh) must not wipe it.
+        if let shown = lastSetupError, shown == inspectionError { lastSetupError = nil }
         inspectionError = nil
-        lastSetupError = nil
         // Never carry the PREVIOUS card's label onto a new source. A name the
         // operator typed for THIS card is theirs: setSource already reset the
         // flag for any other card, so a set flag here means the same card.
@@ -2323,7 +2654,8 @@ final class AppModel: ObservableObject {
                 // THAT, never the generic install hint (which sent the first
                 // alpha field report chasing a healthy engine).
                 if !self.labelEditedByUser { self.label = "" }
-                let message = "Cannot use this source: \(engineError)"
+                let message = Self.permissionMessage(engineError)
+                    ?? "Cannot use this source: \(engineError)"
                 self.inspectionError = message
                 self.lastSetupError = message
                 return
@@ -2339,6 +2671,9 @@ final class AppModel: ObservableObject {
             ins.files = obj["files"] as? Int ?? 0
             ins.bytes = (obj["bytes"] as? NSNumber)?.int64Value ?? 0
             ins.previousDestinations = obj["previous_destinations"] as? [String] ?? []
+            ins.ambiguous = obj["ambiguous"] as? Bool ?? false
+            ins.skippedItems = (obj["warnings"] as? [String])?.count ?? 0
+            ins.registryNotice = obj["registry_notice"] as? String
             if LooseSourceStaging.isStagedSet(path) {
                 // The engine sees a generic folder; the operator dropped files.
                 ins.format = "loose"
@@ -2350,6 +2685,7 @@ final class AppModel: ObservableObject {
                 ins.datasetID = nil
                 ins.mounts = 0
                 ins.previousDestinations = []
+                ins.ambiguous = false
             }
             self.inspection = ins
             self.inspectedMutationSeq = mutationSeq
@@ -2368,6 +2704,24 @@ final class AppModel: ObservableObject {
                 self.lastSetupError = nil
             }
         }
+    }
+
+    /// When macOS denies a drive, the engine reports a raw "Operation not
+    /// permitted" with the path. Say what to switch on instead. Nil for any
+    /// other error, so those keep the engine's own words. The same text serves
+    /// a source and a destination, so it names the drive and does not say which.
+    nonisolated static func permissionMessage(_ raw: String) -> String? {
+        guard raw.contains("Operation not permitted"),
+              let start = raw.range(of: "/Volumes/", options: .backwards) else { return nil }
+        // Python quotes the path with ' or ", and a drive name can hold the
+        // other one ("Joe's SSD"), so stop only at the quote that opened it.
+        let opener = start.lowerBound > raw.startIndex ? raw[raw.index(before: start.lowerBound)] : " "
+        let end: Character = opener == "'" || opener == "\"" ? opener : ":"
+        let drive = raw[start.upperBound...].prefix { $0 != "/" && $0 != end }
+        let which = drive.isEmpty ? "this drive" : "the drive \(drive)"
+        return "macOS is blocking Dumptruck from \(which). Turn on Removable Volumes "
+            + "(Network Volumes for a network share) for Dumptruck in System Settings > "
+            + "Privacy & Security > Files & Folders, then try again."
     }
 
     /// Which name the bench shows once an inspection lands. The operator's
@@ -2395,6 +2749,16 @@ final class AppModel: ObservableObject {
             return nil
         }
         return data
+    }
+
+    /// The engine's stated reason for refusing a source, or nil when it
+    /// succeeded or gave no usable reason. The batch shows it on the card's
+    /// row, as the bench already does.
+    nonisolated static func inspectionRefusalReason(_ data: Data, exitStatus: Int32) -> String? {
+        guard exitStatus != 0, let accepted = inspectionResponse(data, exitStatus: exitStatus),
+              let obj = try? JSONSerialization.jsonObject(with: accepted) as? [String: Any],
+              let error = obj["error"] as? String else { return nil }
+        return error.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func runEngine(
@@ -2473,8 +2837,8 @@ final class AppModel: ObservableObject {
         continuationFreeze = nil
             stagedRetryJobID = nil
             journalError = nil
-            journalQuarantineNotice = "The unusable journal was retained at \(quarantineURL.path). "
-                + "A new empty ledger is ready; its historical records cannot authorize wipe or eject."
+            journalQuarantineNotice = "The old job history was kept at \(quarantineURL.path). "
+                + "A new, empty history is ready. Old jobs can't be used to eject or clear a card."
             objectWillChange.send()
         case .failure(let error):
             // Prefer the operation's concrete failure (including the
@@ -2493,10 +2857,10 @@ final class AppModel: ObservableObject {
         startBlockedReason == Self.runningTransferReason
     }
 
-    static let pickSourceReason = "Pick a source disk or folder first"
-    static let noDestinationReason = "Add at least one destination"
+    static let pickSourceReason = "Pick a source disk or folder first."
+    static let noDestinationReason = "Add at least one destination."
     static let readingCardReason = "Reading card…"
-    static let nameCardReason = "Name the card"
+    static let nameCardReason = "Name the card."
     static let sourceChangedReason = "The card changed after it was read. "
         + "Re-read it before starting."
 
@@ -2509,19 +2873,30 @@ final class AppModel: ObservableObject {
             || reason == readingCardReason || reason == nameCardReason
     }
 
+    /// Names a drive diskutil is ejecting under any of these paths.
+    private func ejectInFlightReason(source: String?, destinations: [String]) -> String? {
+        for path in [source].compactMap({ $0 }) + destinations {
+            guard let root = diskutilInFlightPaths.first(where: {
+                pathIsAtOrInsideLexically(path, root: $0) }) else { continue }
+            let name = volumes.first(where: { $0.path == root })?.name ?? (root as NSString).lastPathComponent
+            return "\(name) is ejecting. Start when it finishes."
+        }
+        return nil
+    }
+
     /// Refusals that block every launch, single card or batch.
     private var launchBlockedReason: String? {
         if journalError != nil {
-            return "Job journal unavailable. Resolve it before starting a transfer."
+            return "Job history unavailable. Fix it before starting a transfer."
         }
-        if let orphanRecoveryError {
-            return "Interrupted engine recovery is blocked: \(orphanRecoveryError)"
+        if let orphanRecoveryBlockedReason {
+            return orphanRecoveryBlockedReason
         }
         return engineConfigurationError
     }
 
     /// With cards in the batch, Start Offload starts the batch. It used to
-    /// answer "Pick a source disk or folder first" over three Ready cards
+    /// answer "Pick a source disk or folder first." over three Ready cards
     /// (Joshua, 2026-10-12), and then to copy only the first card dragged
     /// over: that card stays on the bench after it joins the batch, and
     /// the bench won over the batch (Joshua, 2026-11-10).
@@ -2547,6 +2922,7 @@ final class AppModel: ObservableObject {
     var batchStartBlockedReason: String? {
         if let reason = launchBlockedReason { return reason }
         if destinationPaths.isEmpty { return Self.noDestinationReason }
+        if let reason = ejectInFlightReason(source: nil, destinations: destinationPaths) { return reason }
         let staging = batchStagingModel
         // One Ready card is enough: Start copies the Ready cards and leaves
         // the rest on the rail with their reasons (issue #25).
@@ -2577,8 +2953,9 @@ final class AppModel: ObservableObject {
                 ? Self.readingCardReason : Self.sourceChangedReason
         }
         if destinationPaths.isEmpty { return Self.noDestinationReason }
+        if let reason = ejectInFlightReason(source: sourcePath, destinations: destinationPaths) { return reason }
         // Before the name check: while the card is read the field may still
-        // be empty, and "Name the card" told the operator to do something
+        // be empty, and "Name the card." told the operator to do something
         // the read was about to do for them. It also keeps Start from
         // launching on a name typed before the card's facts are in.
         if inspecting { return Self.readingCardReason }
@@ -2733,7 +3110,7 @@ final class AppModel: ObservableObject {
             journalError = nil
             return true
         case .failure:
-            journalError = journal.failure ?? journal.rejection ?? "job journal unavailable"
+            journalError = journal.failure ?? journal.rejection ?? "Job history unavailable"
             objectWillChange.send()
             return false
         }
@@ -2741,8 +3118,9 @@ final class AppModel: ObservableObject {
 
     private func loadJournalAndRecover() {
         orphanRecoveryError = nil
+        planlessRecoveryLabels = []
         guard journal.acquireInstanceLock() else {
-            journalError = journal.failure ?? "another Dumptruck instance owns the job journal"
+            journalError = journal.failure ?? "Another copy of Dumptruck is using the job history"
             return
         }
         switch journal.load() {
@@ -2754,27 +3132,46 @@ final class AppModel: ObservableObject {
         case .loaded(let document):
             var restored: [Job] = []
             var recoveryBlocks: [String] = []
-            for record in document.records {
-                let wasLive = JobPhase(rawValue: record.phase).map {
+            func recordWasLive(_ record: JobJournalRecord) -> Bool {
+                JobPhase(rawValue: record.phase).map {
                     $0 == .queued || $0 == .starting || $0 == .copying
                         || $0 == .sourceVerify || $0 == .reports
                 } ?? true
-                if wasLive {
+            }
+            func launchIdentity(_ record: JobJournalRecord,
+                                _ plan: JournalLaunchPlan) -> OrphanEngineLaunchIdentity {
+                OrphanEngineLaunchIdentity(
+                    executablePath: plan.enginePython,
+                    currentDirectory: plan.engineRoot,
+                    arguments: plan.args,
+                    runID: record.runID)
+            }
+            // A record still reading "queued" never launched: launchQueued
+            // commits .starting to the journal before any engine runs, so
+            // there is no engine to look for.
+            func neverLaunched(_ record: JobJournalRecord) -> Bool {
+                record.phase == JobPhase.queued.rawValue
+            }
+            // Parallel jobs leave one engine each; every live record's identity
+            // is passed in so one record's orphan does not block another's.
+            var liveIdentities: [UUID: OrphanEngineLaunchIdentity] = [:]
+            for record in document.records where recordWasLive(record) && !neverLaunched(record) {
+                if let plan = record.plan { liveIdentities[record.runID] = launchIdentity(record, plan) }
+            }
+            for record in document.records {
+                let wasLive = recordWasLive(record)
+                if wasLive && !neverLaunched(record) {
                     guard let plan = record.plan else {
                         recoveryBlocks.append("job \(record.label) has no frozen launch plan")
+                        planlessRecoveryLabels.append(record.label)
                         restored.append(restoreJob(record, interrupted: true))
                         continue
                     }
-                    let identity = OrphanEngineLaunchIdentity(
-                        executablePath: plan.enginePython,
-                        currentDirectory: plan.engineRoot,
-                        arguments: plan.args,
-                        runID: record.runID)
-                    switch OrphanEngineRecovery().recover(identity: identity) {
-                    case .noMatchingProcess, .terminated:
-                        break
-                    case .blocked(let reason):
-                        recoveryBlocks.append("job \(record.label): \(reason)")
+                    let others = liveIdentities.filter { $0.key != record.runID }.map(\.value)
+                    if let reason = interruptedEngineBlock(label: record.label, plan: plan,
+                                                           runID: record.runID,
+                                                           otherLiveIdentities: others) {
+                        recoveryBlocks.append(reason)
                         // Not ruled out: keep the record live in the journal
                         // so the next launch recovers it (round 7, R7-02).
                         let job = restoreJob(record, interrupted: true)
@@ -2797,6 +3194,70 @@ final class AppModel: ObservableObject {
                 _ = persistJournal()
             }
         }
+    }
+
+    /// Cards whose interrupted record had no launch plan. Nothing can rule
+    /// their engine out, so Check Again keeps them blocked until a relaunch.
+    private var planlessRecoveryLabels: [String] = []
+
+    private static func orphanIdentity(plan: JournalLaunchPlan, runID: UUID) -> OrphanEngineLaunchIdentity {
+        OrphanEngineLaunchIdentity(
+            executablePath: plan.enginePython,
+            currentDirectory: plan.engineRoot,
+            arguments: plan.args,
+            runID: runID)
+    }
+
+    /// nil when no engine from that run can still be writing; otherwise why not.
+    /// `otherLiveIdentities` are the other unresolved records' engines, so
+    /// parallel orphans from one crash do not block each other.
+    private func interruptedEngineBlock(label: String, plan: JournalLaunchPlan, runID: UUID,
+                                        otherLiveIdentities: [OrphanEngineLaunchIdentity] = []) -> String? {
+        let identity = Self.orphanIdentity(plan: plan, runID: runID)
+        switch OrphanEngineRecovery().recover(identity: identity,
+                                              otherLiveIdentities: otherLiveIdentities) {
+        case .noMatchingProcess, .terminated:
+            return nil
+        case .blocked(let reason):
+            return "job \(label): \(reason)"
+        }
+    }
+
+    /// Check Again: the blocked recovery ran once at launch, and a copy that
+    /// has since finished used to lock Start until Dumptruck was reopened.
+    func retryOrphanRecovery() {
+        guard orphanRecoveryError != nil else { return }
+        var remaining = planlessRecoveryLabels.map { "job \($0) has no frozen launch plan" }
+        var cleared = false
+        let unresolved = jobs.filter { $0.unresolvedRecoveryPhase != nil }
+        for job in unresolved {
+            let others = unresolved.filter { $0.id != job.id }.compactMap { other in
+                other.launchPlanSnapshot.map { Self.orphanIdentity(plan: $0, runID: other.runID) }
+            }
+            if let plan = job.launchPlanSnapshot,
+               let reason = interruptedEngineBlock(label: job.label, plan: plan, runID: job.runID,
+                                                   otherLiveIdentities: others) {
+                remaining.append(reason)
+            } else if job.launchPlanSnapshot == nil {
+                remaining.append("job \(job.label) has no frozen launch plan")
+            } else {
+                job.unresolvedRecoveryPhase = nil
+                cleared = true
+            }
+        }
+        orphanRecoveryError = remaining.isEmpty ? nil : remaining.joined(separator: " ")
+        if cleared { _ = persistJournal() }
+        if orphanRecoveryError == nil { startNextQueued() }
+    }
+
+    /// What Start says while recovery is blocked, in words an operator can act on.
+    /// The raw reasons stay in orphanRecoveryError.
+    var orphanRecoveryBlockedReason: String? {
+        guard orphanRecoveryError != nil else { return nil }
+        let labels = jobs.filter { $0.unresolvedRecoveryPhase != nil }.map(\.label) + planlessRecoveryLabels
+        let named = labels.isEmpty ? "" : " (\(labels.joined(separator: ", ")))"
+        return "A copy from before Dumptruck closed may still be running\(named). "
+            + "Wait for it to finish, then press Check Again or reopen Dumptruck."
     }
 
     private func restoreJob(_ record: JobJournalRecord, interrupted: Bool) -> Job {
@@ -2831,6 +3292,7 @@ final class AppModel: ObservableObject {
         job.safeToWipe = interrupted ? false : record.safeToWipe
         job.physicalDevices = record.physicalDevices
         job.mediaFlushConfirmed = record.mediaFlushConfirmed
+        job.sourceReadCount = record.sourceReadCount
         job.wipeBlockers = record.wipeBlockers
         job.reportPath = record.reportPath
         job.reportFailed = record.reportFailed
@@ -2886,7 +3348,7 @@ final class AppModel: ObservableObject {
         } else {
             job.phase = phase
             if !job.safeToWipe, job.wipeBlockers.isEmpty, !job.isRunning {
-                job.wipeBlockers.append("terminal verification did not authorize wiping")
+                job.wipeBlockers.append("terminal verification did not authorize clearing")
             }
         }
         return job
@@ -2933,10 +3395,26 @@ final class AppModel: ObservableObject {
         updateDockTile()
     }
 
+    /// Armed before the job watcher stops so a batch card is never unwatched
+    /// between the engine's exit and its post-terminal watcher (same rule as
+    /// handOffStagedVerdict).
+    private func prearmBatchAuthorityMonitor(for job: Job) -> SourceMutationMonitor? {
+        guard sourcePath != job.sourcePath,
+              batchSourceSessions[job.sourcePath] != nil,
+              batchAuthorityMonitors[job.sourcePath] == nil else { return nil }
+        let path = job.sourcePath
+        return SourceMutationMonitor(
+            path: path, filter: .sourceJunk(root: path), handler: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.retireBatchSourceAuthority(for: path)
+            }
+        })
+    }
+
     /// Called from finalizeTerminal for batch jobs that settled SAFE while
     /// their session is still live. Failing to start the watcher fails closed:
     /// the verdict simply never becomes current.
-    private func startBatchAuthorityMonitoring(for job: Job) {
+    private func startBatchAuthorityMonitoring(for job: Job, prearmed: SourceMutationMonitor?) {
         // Verified batch cards get the same watcher, so "is this verdict
         // still about this card" has an answer for them too. It only tracks
         // freshness: every wipe surface still requires .safeToWipe itself.
@@ -2944,15 +3422,32 @@ final class AppModel: ObservableObject {
               job.verdict == .safeToWipe || job.verdict == .verifiedKeepCard,
               let session = batchSourceSessions[job.sourcePath],
               job.verdictIsFresh(for: session),
-              batchAuthorityMonitors[job.sourcePath] == nil else { return }
-        let path = job.sourcePath
-        guard let monitor = SourceMutationMonitor(
-            path: path, filter: .sourceJunk(root: path), handler: { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.retireBatchSourceAuthority(for: path)
+              batchAuthorityMonitors[job.sourcePath] == nil else {
+            prearmed?.stop()
+            return
+        }
+        // Could not arm before the handoff: the verdict never becomes current.
+        guard let monitor = prearmed else { return }
+        // Checked here, not left to the handler: its main-actor task cannot run
+        // until finalizeTerminal returns, after notify and the verdict gates.
+        // The flush counts a change made during the journal save that the
+        // stream had not delivered yet.
+        monitor.flush()
+        guard monitor.isReady else {
+            monitor.stop()
+            // The card changed while this result was being saved, before the
+            // operator saw it. That is a change during the job: the result
+            // cannot stand as verified, in the window or in the history.
+            job.noteSourceMutation()
+            job.enforceSourceMutationFailure()
+            job.warnIfReportPredatesSourceMutation()
+            if !persistJournal() {
+                job.enforceJournalPersistenceFailure(journalError ?? "Job history unavailable")
             }
-        }) else { return }
-        batchAuthorityMonitors[path] = monitor
+            retireBatchSourceAuthority(for: job.sourcePath)
+            return
+        }
+        batchAuthorityMonitors[job.sourcePath] = monitor
     }
 
     /// Toolbar entry point: never a silent no-op. SwiftUI toolbar items cache
@@ -3010,12 +3505,19 @@ final class AppModel: ObservableObject {
             }
             startBatchOrExplain()
             if let benchProblem, lastSetupError == nil {
-                lastSetupError = benchProblem
-                startGateExplanation = benchProblem
+                explainRefusal(benchProblem)
             }
             return
         }
         startStagedCardOrExplain()
+    }
+
+    /// A refused Start is shown in the strip and spoken too: new strip text
+    /// is not read out by VoiceOver on its own.
+    private func explainRefusal(_ reason: String) {
+        lastSetupError = reason
+        startGateExplanation = reason
+        announce(reason)
     }
 
     /// Start for the card on the bench alone.
@@ -3024,8 +3526,7 @@ final class AppModel: ObservableObject {
             // A card read in progress settles by itself in seconds; pressing
             // Start a moment early must not throw away a staged retry.
             if stagedRetryPlan != nil, reason != Self.readingCardReason { clearStagedRetry() }
-            lastSetupError = reason
-            startGateExplanation = reason
+            explainRefusal(reason)
             return
         }
         start()
@@ -3036,8 +3537,7 @@ final class AppModel: ObservableObject {
     /// edge) the batch window opens, where the cards are listed.
     func startBatchOrExplain() {
         if let reason = batchStartBlockedReason {
-            lastSetupError = reason
-            startGateExplanation = reason
+            explainRefusal(reason)
             if batchStagingModel.hasRefusedCard { openBatchWindow() }
             return
         }
@@ -3050,10 +3550,33 @@ final class AppModel: ObservableObject {
             startGateExplanation = held
         case .failure(let error):
             let reason = batchStagingModel.generalError ?? error.description
-            lastSetupError = reason
-            startGateExplanation = reason
+            explainRefusal(reason)
             openBatchWindow()
         }
+    }
+
+    /// A refusal Start raised after its gate, kept with the bench it was
+    /// raised for. The footer said Ready under a banner saying Start was
+    /// refused; it now shows the refusal until the bench changes.
+    private struct StartRefusal: Equatable {
+        let reason: String
+        let source: String?
+        let destinations: [String]
+        let folder: String
+        let label: String
+    }
+    @Published private var startRefusal: StartRefusal?
+
+    var postGateStartRefusal: String? {
+        guard let r = startRefusal, r.source == sourcePath, r.destinations == destinationPaths,
+              r.folder == destinationFolderRelativePath, r.label == label else { return nil }
+        return r.reason
+    }
+
+    private func refuseStartAfterGate(_ reason: String) {
+        lastSetupError = reason
+        startRefusal = StartRefusal(reason: reason, source: sourcePath, destinations: destinationPaths,
+                                    folder: destinationFolderRelativePath, label: label)
     }
 
     func start(fast: Bool = false) {
@@ -3068,6 +3591,7 @@ final class AppModel: ObservableObject {
         guard let src = sourcePath else { return }
         lastSetupError = nil
         lastEjectError = nil
+        startRefusal = nil
         let plan: LaunchPlan
         if let staged = stagedRetryPlan,
            staged.src == src,
@@ -3078,7 +3602,11 @@ final class AppModel: ObservableObject {
             // choice decides whether current or saved settings supply flags.
             guard validateRetryPlan(staged),
                   let current = currentEnginePlanForRetry(staged) else {
+                // Say why at the button and under the bench, not only in the
+                // banner beside a footer that still reads Ready.
+                let reason = lastSetupError ?? "The staged retry can no longer be started."
                 clearStagedRetry()
+                refuseStartAfterGate(reason)
                 return
             }
             plan = current
@@ -3093,10 +3621,13 @@ final class AppModel: ObservableObject {
             let frozenContinuationRender = continuationFreeze
             clearStagedRetry()
             continuationFreeze = frozenContinuationRender
+            // Trimmed once here: Start's check trims, so "A001 " passed it
+            // and made a second folder that looks like A001 in Finder.
             switch planUnderFreeName(src: src, rawRoots: destinationPaths,
-                                     base: label, fast: fast) {
+                                     base: label.trimmingCharacters(in: .whitespacesAndNewlines),
+                                     fast: fast) {
             case .failure(let e):
-                lastSetupError = e.message
+                refuseStartAfterGate(e.message)
                 return
             case .success(let named):
                 plan = named.plan
@@ -3108,6 +3639,7 @@ final class AppModel: ObservableObject {
         // One-shot consumed: the plan (fresh or retry) is frozen now. The
         // bench stops offering the retry, or a second Start would run it again.
         clearStagedRetry()
+        retryClearedNote = nil
         sourceChangedSinceVerification = false
         // Queue check happens BEFORE the job is inserted: the predicate must
         // never count the job being started (round-4: every first job queued
@@ -3129,8 +3661,8 @@ final class AppModel: ObservableObject {
         // until relaunch (Codex desktop QA 2026-09-15, DT-QA-02).
         guard JobJournal.recordShapeIsValid(
             JobJournalRecord(job: job, plan: job.launchPlanSnapshot)) else {
-            lastSetupError = "This transfer cannot be recorded as written: check the card name "
-                + "and destination folders, then try again."
+            refuseStartAfterGate("This transfer cannot be recorded as written: check the card name "
+                + "and destination folders, then try again.")
             clearStagedRetry()
             return
         }
@@ -3154,11 +3686,11 @@ final class AppModel: ObservableObject {
             _ = stopJobSourceMonitoring(job.id)
             jobs.removeAll { $0.id == job.id }
             queuedParams.removeValue(forKey: job.id)
-            let reason = journalError ?? "job journal unavailable"
+            let reason = journalError ?? "Job history unavailable"
             // As in queueBatch: a refused snapshot leaves the journal
             // writable, so saving the jobs without this one clears the block.
             if journal.failure == nil { _ = persistJournal() }
-            lastSetupError = reason
+            refuseStartAfterGate(reason)
             updateSleepAssertion()
             updateDockTile()
             return
@@ -3197,13 +3729,19 @@ final class AppModel: ObservableObject {
     private func launchQueued(_ job: Job) {
         guard let plan = queuedParams.removeValue(forKey: job.id)
                 ?? (job.launchPlanSnapshot.map(launchPlan)) else { return }
+        // Held, not failed, while diskutil ejects a drive it uses: the eject
+        // ending drains the queue again and the checks below decide.
+        if ejectInFlightReason(source: plan.src, destinations: plan.rawRoots) != nil {
+            queuedParams[job.id] = plan
+            return
+        }
         // The world may have changed while this job waited: never launch at a
         // vanished source/destination (the engine would refuse, but refuse
         // here with a clearer message and keep the queue draining).
         let fm = FileManager.default
         if !fm.fileExists(atPath: plan.src) {
             job.phase = .failed
-            job.error("source disappeared while queued: \(plan.src)")
+            job.error("Source disappeared while queued: \(plan.src). Run refused.")
             finalizeTerminal(job)
             return
         }
@@ -3216,7 +3754,7 @@ final class AppModel: ObservableObject {
         }
         if let gone = plan.rawRoots.first(where: { !fm.fileExists(atPath: $0) }) {
             job.phase = .failed
-            job.error("destination disappeared while queued: \(gone)")
+            job.error("Destination disappeared while queued: \(gone). Run refused.")
             finalizeTerminal(job)
             return
         }
@@ -3240,7 +3778,7 @@ final class AppModel: ObservableObject {
         for (i, root) in plan.rawRoots.enumerated() {
             if !identityHolds(root, uuid: plan.rootVolumeUUIDs[i], fid: plan.rootFileIDs[i]) {
                 job.phase = .failed
-                job.error("the destination volume at \(root) was replaced or remounted "
+                job.error("The destination volume at \(root) was replaced or remounted "
                           + "while this job was queued. Check destinations and start again.")
                 finalizeTerminal(job)
                 return
@@ -3252,8 +3790,8 @@ final class AppModel: ObservableObject {
         where DestinationPathCheck.firstUnsafeComponent(dest) != nil
             || DestinationPathCheck.unsafeComponent(from: root, to: dest) != nil {
             job.phase = .failed
-            job.error("the destination folder \(dest) changed to a symlink while this "
-                      + "job was queued. Refused.")
+            job.error("The destination folder \(dest) changed to a symlink while this "
+                      + "job was queued. Run refused.")
             finalizeTerminal(job)
             return
         }
@@ -3265,7 +3803,7 @@ final class AppModel: ObservableObject {
         job.phase = .starting
         guard persistJournal() else {
             job.phase = .failed
-            job.error("Job journal could not record the launch, so it was not started. "
+            job.error("The job history couldn't record the launch, so it was not started. "
                       + Job.Verdict.failed.displayLine)
             finalizeTerminal(job)
             return
@@ -3285,10 +3823,17 @@ final class AppModel: ObservableObject {
         guard finalizedJobIDs.insert(job.id).inserted else { return }
         // A settled job is not paused, however its engine ended.
         job.markResumed()
+        let batchHandoff = prearmBatchAuthorityMonitor(for: job)
+        pauseRefusals[job.id] = nil
         let monitorSawMutation = stopJobSourceMonitoring(job.id)
-        if monitorSawMutation || job.sourceMutatedAfterStart {
+        // A change the batch handoff watcher has already seen is judged here,
+        // before the result is first saved, so no SAFE record is written for it.
+        batchHandoff?.flush()
+        let handoffSawMutation = batchHandoff.map { !$0.isReady } ?? false
+        if monitorSawMutation || handoffSawMutation || job.sourceMutatedAfterStart {
             job.noteSourceMutation()
             job.enforceSourceMutationFailure()
+            job.warnIfReportPredatesSourceMutation()
             retireCurrentSourceAuthority(for: job.sourcePath)
         }
         job.finishedDate = Date()
@@ -3301,18 +3846,19 @@ final class AppModel: ObservableObject {
         Self.carryCustodyFailures(into: job, from: jobs.filter { $0.id != job.id })
         if job.hasCustodyFailure {
             job.safeToWipe = false
-            let reason = "a previous custody check found damage; run Verify Existing Custody before wiping"
+            // Keep "found damage" in the wording: ejectHold matches on it.
+            let reason = "a previous check found damage in a copy; run Verify Old Copies before clearing"
             if !job.wipeBlockers.contains(reason) { job.wipeBlockers.append(reason) }
         }
         if !persistJournal() {
-            let detail = journalError ?? "job journal unavailable"
+            let detail = journalError ?? "Job history unavailable"
             job.enforceJournalPersistenceFailure(detail)
             retireCurrentSourceAuthority(for: job.sourcePath)
         }
         // A SAFE batch verdict earns currency only under a live post-terminal
         // watcher on its card; starting it here, after the durable commit and
         // the mutation checks above, keeps every surface fail-closed.
-        startBatchAuthorityMonitoring(for: job)
+        startBatchAuthorityMonitoring(for: job, prearmed: batchHandoff)
         // Any earlier verdict for this card is superseded whatever this one
         // says; its watchers go with it.
         stopDestinationMonitoring(forSource: job.sourcePath, except: job.id)
@@ -3381,7 +3927,7 @@ final class AppModel: ObservableObject {
         let outstanding = settled.filter { !Self.badVerdictIsSuperseded($0, in: settled) }
         return outstanding.first(where: { $0.verdict == .failed })
             ?? outstanding.first(where: { $0.verdict == .unverified })
-            ?? outstanding.first(where: { $0.verifiedNeedsAttention })
+            ?? outstanding.first(where: { $0.verifiedNeedsAttention || $0.safeWithdrawnByCopyChange })
     }
 
     /// Whether a later settled run of the same source path ended without a
@@ -3395,7 +3941,7 @@ final class AppModel: ObservableObject {
                 && later.createdUptime > bad.createdUptime
                 && !later.isRunning
                 && later.verdict != .failed && later.verdict != .unverified
-                && !later.verifiedNeedsAttention
+                && !later.verifiedNeedsAttention && !later.safeWithdrawnByCopyChange
         }
     }
 
@@ -3403,7 +3949,10 @@ final class AppModel: ObservableObject {
         settledBadVerdictJob?.verdict
     }
 
-    var latestCurrentSafeVerdict: Job.Verdict? {
+    var latestCurrentSafeVerdict: Job.Verdict? { latestCurrentSafeJob?.verdict }
+
+    /// The job behind the current SAFE verdict, so the menu bar can name it.
+    var latestCurrentSafeJob: Job? {
         guard settledBadVerdict == nil else { return nil }
         // Only the staged card's history competes for the staged card's ✓ —
         // a newer SAFE on a different (batch) card must not hide it.
@@ -3414,7 +3963,7 @@ final class AppModel: ObservableObject {
               latest.verdict == .safeToWipe,
               latest.filesFailed == 0,
               isCurrentSourceVerdict(latest) else { return nil }
-        return latest.verdict
+        return latest
     }
 
     var settledPresenceVerdict: Job.Verdict? {
@@ -3496,6 +4045,9 @@ final class AppModel: ObservableObject {
 
     /// Uptime of the last job launch, sounded or not.
     private var lastJobStartUptime: TimeInterval?
+    /// Uptime of the last finish or failure sound, so the next card's start
+    /// sound does not play over it.
+    private var lastVerdictSoundUptime: TimeInterval?
 
     /// A batch launching eight cards at once played eight overlapping
     /// engine starts. One start sound per burst: skip it when another job
@@ -3503,17 +4055,22 @@ final class AppModel: ObservableObject {
     func playStartSound() {
         let now = ProcessInfo.processInfo.systemUptime
         defer { lastJobStartUptime = now }
+        if let v = lastVerdictSoundUptime, now - v < 2 { return }
         if let last = lastJobStartUptime, now - last < 1 { return }
         playSound(named: "offload_start")
     }
 
     private func playSound(for job: Job) {
         switch job.verdict {
-        case .safeToWipe, .verifiedKeepCard: playSound(named: "offload_done")
+        case .safeToWipe, .verifiedKeepCard:
+            lastVerdictSoundUptime = ProcessInfo.processInfo.systemUptime
+            playSound(named: "offload_done")
         // The operator pressed Stop; the backup beeper is for failures
         // nobody asked for. The card still reads FAILED (Joshua, 2026-09-28).
         case .failed where job.stopRequested: break
-        case .unverified, .failed: playSound(named: "offload_failed")
+        case .unverified, .failed:
+            lastVerdictSoundUptime = ProcessInfo.processInfo.systemUptime
+            playSound(named: "offload_failed")
         case .running: break
         }
     }
@@ -3587,17 +4144,37 @@ final class AppModel: ObservableObject {
         registry: [CardFolderClaims.Record] = CardFolderClaims.loadRegistry()
     ) -> Result<(plan: LaunchPlan, label: String), PlanError> {
         let datasetID = LooseSourceStaging.isStagedSet(src) ? nil : inspection?.datasetID
-        let busy = Set(jobs.filter { $0.isRunning && $0.sourcePath != src }
-            .flatMap(verdictLaneRoots).map(BatchCardNaming.labelKey))
+        let busyJobs = jobs.filter { $0.isRunning && $0.sourcePath != src }
+        let busy = Set(busyJobs.flatMap(verdictLaneRoots).map(BatchCardNaming.labelKey))
+        // Busy lanes as path keys too: a card folder inside another card's
+        // folder misfiles one card's footage under the other's custody.
+        let resolve: (String) -> String = { ($0 as NSString).resolvingSymlinksInPath }
+        let busyLanes = busyJobs.flatMap { job in
+            verdictLaneRoots(job).map { (job: job, keys: BatchCardNaming.pathKeys($0, resolve: resolve)) }
+        }
         for attempt in 1...BatchCardNaming.maxSuffix {
             let candidate = BatchCardNaming.numbered(base, attempt)
             switch buildPlan(src: src, rawRoots: rawRoots, cardLabel: candidate, fast: fast) {
             case .failure(let error):
                 return .failure(error)
             case .success(let plan):
+                // Another number cannot fix a lane under a busy card folder:
+                // the parent folder stays the same.
+                for dest in plan.dests {
+                    let lane = (dest as NSString).appendingPathComponent(candidate)
+                    let keys = BatchCardNaming.pathKeys(lane, resolve: resolve)
+                    if let outer = busyLanes.first(where: { BatchCardNaming.isInside(keys, $0.keys) }) {
+                        let name = outer.job.label
+                        return .failure(PlanError(message: "\(lane) would sit inside \(name)'s card folder, "
+                            + "which another transfer is still writing. Change the Organize template "
+                            + "or destination folder, or wait for \(name) to finish."))
+                    }
+                }
                 let taken = plan.dests.contains { dest in
                     let lane = (dest as NSString).appendingPathComponent(candidate)
+                    let keys = BatchCardNaming.pathKeys(lane, resolve: resolve)
                     return busy.contains(BatchCardNaming.labelKey(lane))
+                        || busyLanes.contains { BatchCardNaming.isInside($0.keys, keys) }
                         || CardFolderClaims.isTaken(lane: lane, label: candidate,
                                                     datasetID: datasetID, registry: registry)
                 }
@@ -3746,10 +4323,10 @@ final class AppModel: ObservableObject {
     func queueBatch(plans: [(candidate: BatchSourceCandidate, plan: LaunchPlan)]) -> Result<[Job], BatchQueueError> {
         guard !plans.isEmpty else { return .failure(.emptyBatch) }
         guard journalError == nil else {
-            return .failure(.journalPersistenceFailed(journalError ?? "Job journal unavailable"))
+            return .failure(.journalPersistenceFailed(journalError ?? "Job history unavailable"))
         }
         guard orphanRecoveryError == nil else {
-            return .failure(.recoveryBlocked(orphanRecoveryError ?? "Interrupted engine recovery is blocked"))
+            return .failure(.recoveryBlocked(orphanRecoveryBlockedReason ?? "Interrupted engine recovery is blocked"))
         }
 
         var newJobs: [Job] = []
@@ -3818,7 +4395,7 @@ final class AppModel: ObservableObject {
                 else { batchSourceSessions.removeValue(forKey: path) }
             }
             jobs = priorJobs
-            let reason = journalError ?? "job journal unavailable"
+            let reason = journalError ?? "Job history unavailable"
             // A refused snapshot leaves the journal writable: saving the
             // prior jobs again clears the block, so one bad batch card does
             // not stop every later Start. A failed write stays failed.
@@ -4097,9 +4674,9 @@ final class AppModel: ObservableObject {
 
     // MARK: - Pause and resume a running transfer
 
-    /// Pause covers the phases that move bytes. Before the first file and
-    /// while manifests are sealed there is nothing worth holding, and the
-    /// engine's short device queries there are better left to finish.
+    /// Pause covers the phases that move bytes, from the engine's job_started
+    /// on. A pause that lands in the engine's device queries is safe: diskutil
+    /// and smbutil ask once more after a timeout.
     func canPause(_ job: Job) -> Bool {
         guard !job.isPaused, !job.stopRequested,
               job.phase == .copying || job.phase == .sourceVerify,
@@ -4110,19 +4687,40 @@ final class AppModel: ObservableObject {
     /// Suspend the transfer's engine where it stands. Its open files stay
     /// open and nothing is lost; the card and drives stay locked because the
     /// job is still in flight.
-    func pause(job: Job) {
-        guard canPause(job), let process = runningProcesses[job.id] else { return }
+    @discardableResult
+    func pause(job: Job) -> Bool {
+        guard canPause(job), let process = runningProcesses[job.id] else { return false }
         let pid = process.processIdentifier
         guard pid > 0, Darwin.kill(pid, SIGSTOP) == 0 else {
             lastSetupError = "Could not pause \(job.label). The transfer is still running."
-            return
+            pauseRefusals[job.id] = "Could not pause: the copy did not respond. It is still running."
+            return false
         }
+        pauseRefusals[job.id] = nil
         job.markPaused()
         objectWillChange.send()
         updateDockTile()
+        return true
+    }
+
+    /// Why a Pause click failed, shown under that card's Pause button, not
+    /// only in the window banner (no silent buttons, 2026-11-19).
+    @Published private(set) var pauseRefusals: [UUID: String] = [:]
+
+    /// Why Pause is unavailable for a running card, for the disabled
+    /// button's tooltip. nil when Pause would work.
+    func pauseBlockedReason(_ job: Job) -> String? {
+        guard !canPause(job) else { return nil }
+        if job.isPaused { return "Already paused." }
+        if job.stopRequested { return "Stopping, so it can't be paused." }
+        if job.phase != .copying && job.phase != .sourceVerify {
+            return "Pause works only while files are copying or the card is read a second time."
+        }
+        return "The copy has no running engine to pause."
     }
 
     func resume(job: Job) {
+        pauseRefusals[job.id] = nil
         guard job.isPaused else { return }
         if let process = runningProcesses[job.id], process.isRunning {
             let pid = process.processIdentifier
@@ -4150,12 +4748,13 @@ final class AppModel: ObservableObject {
         if !paused.isEmpty {
             paused.forEach(resume)
         } else {
-            pausableJobs.forEach(pause)
+            pausableJobs.forEach { pause(job: $0) }
         }
     }
 
     private func launch(job: Job, plan: LaunchPlan) {
         allDoneJobIDs = []  // new work: the last summary is over
+        requestNotificationPermissionIfUndetermined()
         job.phase = .starting
 
         // Create the rendered template folders NOW — validated at plan time,
@@ -4170,7 +4769,7 @@ final class AppModel: ObservableObject {
                 ?? DestinationPathCheck.unsafeComponent(from: plan.rawRoots[i], to: dest) {
                 for c in createdRoots { self.cleanupCreatedRoot(c, for: job.id) }
                 job.phase = .failed
-                job.error("the destination folder \(unsafe) is a symlink or cannot be read. Refused.")
+                job.error("The destination folder \(unsafe) is a symlink or cannot be read. Run refused.")
                 finalizeTerminal(job)
                 return
             }
@@ -4193,7 +4792,7 @@ final class AppModel: ObservableObject {
                         self.cleanupCreatedRoot(c, for: job.id)
                     }
                     job.phase = .failed
-                    job.error("could not create \(dest): \(error.localizedDescription)")
+                    job.error("Could not create \(dest). \(error.localizedDescription)")
                     finalizeTerminal(job)
                     return
                 }
@@ -4261,61 +4860,15 @@ final class AppModel: ObservableObject {
                 var modelChanged = false
                 var journalDirty = false
                 @MainActor func apply(_ parsed: [String: Any]?) {
-                    // Strict stream framing (round-11 finding 5): a malformed
-                    // nonempty line, a second hello, or ANY event after the
-                    // terminal one is a protocol violation — fail closed, never
-                    // silently skip or re-apply.
-                    guard let obj = parsed else {
-                        job.engineProtocolOK = false
-                        if job.errorCount == 0 {
-                            job.error("Engine emitted a malformed protocol line. Result not trusted.")
-                        }
-                        AppModel.terminateEngine(p)
+                    let obj: [String: Any]
+                    switch Self.applyFraming(parsed, to: job) {
+                    case .stop(let terminate):
+                        if terminate { AppModel.terminateEngine(p) }
                         return
+                    case .proceed(let framed):
+                        obj = framed
                     }
                     let event = obj["event"] as? String
-                    if job.sawOffloadComplete {
-                        job.engineProtocolOK = false
-                        job.error("Engine sent events after its terminal event. Result not trusted.")
-                        AppModel.terminateEngine(p)
-                        return
-                    }
-                    if event == "engine_hello" {
-                        if job.sawEngineHello {
-                            job.engineProtocolOK = false
-                            job.error("Engine repeated its handshake. Result not trusted.")
-                            AppModel.terminateEngine(p)
-                            return
-                        }
-                        job.sawEngineHello = true
-                        job.engineProtocolOK = (obj["protocol"] as? Int)
-                            == EngineContract.protocolVersion
-                        if !job.engineProtocolOK {
-                            job.error("Engine protocol mismatch. This app needs protocol "
-                                      + "\(EngineContract.protocolVersion). "
-                                      + "Update the engine folder (Settings > Engine).")
-                            AppModel.terminateEngine(p)
-                        }
-                        return
-                    }
-                    // The hello is a handshake, not decoration: no engine event is
-                    // meaningful until the required protocol was established, and the hello
-                    // must be the first event in the stream.
-                    guard job.sawEngineHello, job.engineProtocolOK else {
-                        if job.errorCount == 0 {
-                            job.error("Engine sent data before the required protocol handshake. "
-                                      + "Result not trusted.")
-                        }
-                        AppModel.terminateEngine(p)
-                        return
-                    }
-                    if event == "offload_complete",
-                       (obj["protocol"] as? Int) != EngineContract.protocolVersion {
-                        job.engineProtocolOK = false
-                        job.error("Terminal event protocol mismatch. Result not trusted.")
-                        AppModel.terminateEngine(p)
-                        return
-                    }
                     guard Self.apply(event: obj, to: job) else {
                         // A safety-bearing event with missing/mistyped required
                         // fields is a protocol violation, not a default: a v3
@@ -4351,6 +4904,7 @@ final class AppModel: ObservableObject {
                 for parsed in batch { apply(parsed) }
                 if journalDirty { _ = self.persistJournal() }
                 if modelChanged { self.objectWillChange.send() }
+                self.tickHUD()
             }
             stream.eventTail = next
         }
@@ -4380,7 +4934,7 @@ final class AppModel: ObservableObject {
                 let data = EnginePipeReader.nextChunk(from: errPipe.fileHandleForReading)
                 guard !data.isEmpty else { break }
                 stream.queue.async {
-                    let chunk = String(data: data, encoding: .utf8) ?? ""
+                    let chunk = String(decoding: data, as: UTF8.self)
                     stream.stderrText = String((stream.stderrText + chunk).suffix(1_048_576))
                 }
             }
@@ -4403,69 +4957,21 @@ final class AppModel: ObservableObject {
                     guard let self,
                           let job = self.jobs.first(where: { $0.id == jobID }) else { return }
                     self.runningProcesses.removeValue(forKey: job.id)
-                    if job.stopRequested {
-                        // An operator Stop is authoritative even if the child
-                        // happened to finish cleanly before SIGTERM landed.
-                        // A racing terminal frame must never upgrade an
-                        // explicitly abandoned attempt back to DONE/SAFE.
-                        job.phase = .failed
-                        job.fullyVerified = false
-                        job.safeToWipe = false
-                        if job.errorCount == 0 {
-                            job.error(Job.stoppedMessage)
-                        }
-                    } else if proc.terminationStatus != 0 || stream.streamFailed {
-                        // Exit code is authority: a nonzero exit can never
-                        // leave a verified/ejectable state behind.
-                        if job.phase != .refused { job.phase = .failed }
-                        job.fullyVerified = false
-                        job.safeToWipe = false
-                        if job.errorCount == 0 {
-                            if stream.streamFailed {
-                                job.error("Engine emitted an oversized/non-delimited protocol line. "
-                                          + "Result not trusted.")
-                            } else if !stderrSnapshot.isEmpty {
-                                job.error(String(stderrSnapshot.suffix(600)))
-                            } else if proc.terminationReason == .uncaughtSignal {
-                                job.error("Engine was terminated by signal \(proc.terminationStatus) "
-                                          + "before a trusted terminal result. Copy is incomplete.")
-                            } else {
-                                job.error("Engine exited with status \(proc.terminationStatus) "
-                                          + "before a trusted terminal result. Copy is incomplete.")
-                            }
-                        }
-                    } else if !job.sawEngineHello || !job.sawOffloadComplete
-                                || !job.engineProtocolOK {
-                        // Exit 0 WITHOUT the terminal event is an engine that
-                        // never finished its protocol (version skew, wedged
-                        // run): whatever flags arrived, nothing is proven.
-                        job.phase = .failed
-                        job.fullyVerified = false
-                        job.safeToWipe = false
-                        if job.engineProtocolOK {
-                            job.error("Engine exited without its terminal event. "
-                                      + "Result not trusted (engine/app version skew?).")
-                        }
-                    } else if job.isRunning {
-                        // ONLY NOW — clean exit, protocol complete — apply the
-                        // pending terminal result and unlock eject/quit state.
-                        // (A job already terminal via refused/job_failed events
-                        // keeps that phase.)
-                        if let fv = job.pendingFullyVerified { job.fullyVerified = fv }
-                        if let sw = job.pendingSafeToWipe { job.safeToWipe = sw }
-                        job.phase = job.pendingTerminalOk ? .done : .failed
-                        if job.pendingTerminalOk,
-                           UserDefaults.standard.bool(forKey: Pref.openReportWhenDone),
-                           let r = job.reportPath {
-                            // Open behind the current app: in a batch every
-                            // finished card stole focus from whatever the
-                            // DIT was typing (Joshua, 2026-09-28).
-                            let configuration = NSWorkspace.OpenConfiguration()
-                            configuration.activates = false
-                            NSWorkspace.shared.open(URL(fileURLWithPath: r),
-                                                    configuration: configuration,
-                                                    completionHandler: nil)
-                        }
+                    let openReport = Self.settleTermination(
+                        job, exitStatus: proc.terminationStatus,
+                        uncaughtSignal: proc.terminationReason == .uncaughtSignal,
+                        streamFailed: stream.streamFailed, stderr: stderrSnapshot)
+                    if openReport,
+                       UserDefaults.standard.bool(forKey: Pref.openReportWhenDone),
+                       let r = job.reportPath {
+                        // Open behind the current app: in a batch every
+                        // finished card stole focus from whatever the
+                        // DIT was typing (Joshua, 2026-09-28).
+                        let configuration = NSWorkspace.OpenConfiguration()
+                        configuration.activates = false
+                        NSWorkspace.shared.open(URL(fileURLWithPath: r),
+                                                configuration: configuration,
+                                                completionHandler: nil)
                     }
                     if job.phase == .failed || job.phase == .refused {
                         for c in rootsCreatedForJob {
@@ -4498,7 +5004,7 @@ final class AppModel: ObservableObject {
                 cleanupCreatedRoot(c, for: job.id)
             }
             job.phase = .failed
-            job.error("could not launch engine: \(error.localizedDescription)")
+            job.error("Could not launch the engine. \(error.localizedDescription)")
             // A launch failure is a terminal transition like any other: it
             // must advance the queue, not strand every job behind it.
             finalizeTerminal(job)
@@ -4556,7 +5062,7 @@ final class AppModel: ObservableObject {
         let anyRunning = jobs.contains { $0.isRunning }
         if anyRunning, sleepAssertion == nil {
             sleepAssertion = ProcessInfo.processInfo.beginActivity(
-                options: [.idleSystemSleepDisabled, .suddenTerminationDisabled],
+                options: [.userInitiated, .suddenTerminationDisabled, .automaticTerminationDisabled],
                 reason: "Dumptruck transfer in progress")
         } else if !anyRunning, let token = sleepAssertion {
             ProcessInfo.processInfo.endActivity(token)
@@ -4564,25 +5070,224 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func noteSystemWillSleep() {
+        sleptAt = Date()
+        jobsRunningAtSleep = jobs.filter { $0.isRunning && $0.phase != .queued }.map(\.id)
+    }
+
+    /// A warning only: the engine's own checks decide whether a copy that
+    /// paused for sleep still verified, so the verdict is left alone.
+    func noteSystemDidWake() {
+        defer { sleptAt = nil; jobsRunningAtSleep = [] }
+        guard let from = sleptAt, !jobsRunningAtSleep.isEmpty else { return }
+        let fromText = from.formatted(date: .omitted, time: .shortened)
+        let toText = Date().formatted(date: .omitted, time: .shortened)
+        for job in jobs where jobsRunningAtSleep.contains(job.id) {
+            job.warn("The Mac slept from \(fromText) to \(toText) during this copy. The copy paused while it slept.")
+        }
+        _ = persistJournal()
+    }
+
+    /// Warning text for a report the engine could not write, without its
+    /// Python wording. The receipts are the evidence pointer, so say so when
+    /// the engine names them.
+    static func reportFailureLine(_ raw: String?) -> String {
+        let text = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let subject = text.lowercased().contains("receipt")
+            ? "The report and receipts couldn't be saved" : "The report couldn't be saved"
+        var reason = "no reason was given"
+        if text.contains("no report target was writable") || text.contains("no receipt target was writable") {
+            reason = "no destination had room or permission for it"
+        } else if !text.isEmpty {
+            reason = String(text
+                .replacingOccurrences(of: #"^\[Errno \d+\] "#, with: "", options: .regularExpression)
+                .suffix(200))
+        }
+        return "\(subject) (\(reason)). The copies and their checksums are not affected."
+    }
+
     /// One sentence for a file the engine could not copy or verify, in the
     /// operator's words. The engine's event names ("name_collision: …") used
     /// to be shown as they came (Joshua, 2026-11-09).
     static func fileProblemLine(event: String, path: String,
-                                destination: String?, detail: String?) -> String {
+                                destination: String?, detail: String?,
+                                reason: String? = nil) -> String {
         let place = destination.map { " on \($0)" } ?? ""
-        let why = detail.map { " (\($0))" } ?? ""
+        // Drop the system's "[Errno 13] " lead and trailing quoted file name.
+        let plain = detail?
+            .replacingOccurrences(of: #"^\[Errno \d+\] "#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #": '[^']*'$"#, with: "", options: .regularExpression)
+        let why = plain.map { " (\($0))" } ?? ""
         switch event {
         case "verification_failed":
-            return "The copy of \(path)\(place) did not match the card\(why). "
+            // The engine sets an error only when the copy could not be read
+            // back; a drive fault must not read as a checksum mismatch.
+            if detail != nil {
+                return "Dumptruck couldn't read back the copy of \(path)\(place)\(why). "
+                    + "That copy was discarded; the card still has the file. Check that drive."
+            }
+            return "The copy of \(path)\(place) did not match the card. "
                 + "That copy was discarded; the card still has the file."
         case "source_inconsistent":
             return "\(path) read differently twice from the card. The card or reader may be failing."
+        case "trusted_divergence":
+            return "\(path)\(place) no longer matches the copy recorded earlier. "
+                + "It was not skipped; compare the two before clearing the card."
         case "name_collision":
-            return "\(path) was not copied\(place): a file with that name is already there "
-                + "and a second copy could not be saved beside it. The file there was left as it is."
+            switch reason {
+            case "race":
+                return "\(path) was not copied\(place): a file with that name appeared there "
+                    + "while it was being saved. The file there was left as it is."
+            case "unreadable":
+                return "\(path) was not copied\(place): a file with that name is already there "
+                    + "and could not be read to compare. The file there was left as it is."
+            default:
+                return "\(path) was not copied\(place): a file with that name is already there "
+                    + "and a second copy could not be saved beside it. The file there was left as it is."
+            }
         default:
+            // A file still changing on the card is explained in full by the
+            // engine, file name and next step included.
+            if event == "file_failed", let detail, detail.contains("changed on the card") {
+                return detail
+            }
             return "\(path) could not be copied\(place)\(why)."
         }
+    }
+
+    /// What the stream reader does with one parsed line after the framing
+    /// rules ran: apply the event, or stop and maybe end the engine.
+    enum FramingOutcome {
+        case proceed([String: Any])
+        case stop(terminate: Bool)
+    }
+
+    /// Stream framing rules, kept out of the reader closure so a check can
+    /// drive them. Records any error on the job itself.
+    static func applyFraming(_ parsed: [String: Any]?, to job: Job) -> FramingOutcome {
+        // Strict stream framing (round-11 finding 5): a malformed
+        // nonempty line, a second hello, or ANY event after the
+        // terminal one is a protocol violation. Fail closed, never
+        // silently skip or re-apply.
+        guard let obj = parsed else {
+            job.engineProtocolOK = false
+            if job.errorCount == 0 {
+                job.error("Engine emitted a malformed protocol line. Result not trusted.")
+            }
+            return .stop(terminate: true)
+        }
+        let event = obj["event"] as? String
+        if job.sawOffloadComplete {
+            job.engineProtocolOK = false
+            job.error("Engine sent events after its terminal event. Result not trusted.")
+            return .stop(terminate: true)
+        }
+        if event == "engine_hello" {
+            if job.sawEngineHello {
+                job.engineProtocolOK = false
+                job.error("Engine repeated its handshake. Result not trusted.")
+                return .stop(terminate: true)
+            }
+            job.sawEngineHello = true
+            job.engineProtocolOK = (obj["protocol"] as? Int)
+                == EngineContract.protocolVersion
+            if !job.engineProtocolOK {
+                job.error("Engine protocol mismatch. This app needs protocol "
+                          + "\(EngineContract.protocolVersion). "
+                          + "Update the engine folder (Settings > Engine).")
+                return .stop(terminate: true)
+            }
+            return .stop(terminate: false)
+        }
+        // The hello is a handshake, not decoration: no engine event is
+        // meaningful until the required protocol was established, and the hello
+        // must be the first event in the stream.
+        guard job.sawEngineHello, job.engineProtocolOK else {
+            if job.errorCount == 0 {
+                job.error("Engine sent data before the required protocol handshake. "
+                          + "Result not trusted.")
+            }
+            return .stop(terminate: true)
+        }
+        if event == "offload_complete",
+           (obj["protocol"] as? Int) != EngineContract.protocolVersion {
+            job.engineProtocolOK = false
+            job.error("Terminal event protocol mismatch. Result not trusted.")
+            return .stop(terminate: true)
+        }
+        return .proceed(obj)
+    }
+
+    /// Settles a job once its engine exited, kept out of the termination
+    /// handler so a check can drive it. Returns true only when a clean,
+    /// complete run published its pending result and the report may open.
+    @discardableResult
+    static func settleTermination(_ job: Job, exitStatus: Int32, uncaughtSignal: Bool,
+                                  streamFailed: Bool, stderr stderrSnapshot: String) -> Bool {
+        if job.stopRequested {
+            // An operator Stop is authoritative even if the child
+            // happened to finish cleanly before SIGTERM landed.
+            // A racing terminal frame must never upgrade an
+            // explicitly abandoned attempt back to DONE/SAFE.
+            job.phase = .failed
+            job.fullyVerified = false
+            job.safeToWipe = false
+            if job.errorCount == 0 {
+                job.error(Job.stoppedMessage)
+            }
+        } else if exitStatus != 0 || streamFailed {
+            // Exit code is authority: a nonzero exit can never
+            // leave a verified/ejectable state behind.
+            if job.phase != .refused { job.phase = .failed }
+            job.fullyVerified = false
+            job.safeToWipe = false
+            if job.errorCount == 0 {
+                if streamFailed {
+                    job.error("Engine emitted an oversized/non-delimited protocol line. "
+                              + "Result not trusted.")
+                } else if !job.sawEngineHello && !uncaughtSignal {
+                    // No hello means the engine never started its
+                    // protocol, usually a different version. The
+                    // raw tail (argparse usage, a traceback) goes
+                    // in as a quieter detail line.
+                    job.error("The engine did not start. It may be a different version "
+                              + "from this app: check Settings > Engine.")
+                    if !stderrSnapshot.isEmpty {
+                        job.warn(String(stderrSnapshot.suffix(600)))
+                    }
+                } else if uncaughtSignal {
+                    job.error("Engine was terminated by signal \(exitStatus) "
+                              + "before a trusted terminal result. Copy is incomplete.")
+                } else if !stderrSnapshot.isEmpty {
+                    job.error(String(stderrSnapshot.suffix(600)))
+                } else {
+                    job.error("Engine exited with status \(exitStatus) "
+                              + "before a trusted terminal result. Copy is incomplete.")
+                }
+            }
+        } else if !job.sawEngineHello || !job.sawOffloadComplete
+                    || !job.engineProtocolOK {
+            // Exit 0 WITHOUT the terminal event is an engine that
+            // never finished its protocol (version skew, wedged
+            // run): whatever flags arrived, nothing is proven.
+            job.phase = .failed
+            job.fullyVerified = false
+            job.safeToWipe = false
+            if job.engineProtocolOK {
+                job.error("Engine exited without its terminal event. "
+                          + "Result not trusted (engine/app version skew?).")
+            }
+        } else if job.isRunning {
+            // ONLY NOW (clean exit, protocol complete) apply the
+            // pending terminal result and unlock eject/quit state.
+            // (A job already terminal via refused/job_failed events
+            // keeps that phase.)
+            if let fv = job.pendingFullyVerified { job.fullyVerified = fv }
+            if let sw = job.pendingSafeToWipe { job.safeToWipe = sw }
+            job.phase = job.pendingTerminalOk ? .done : .failed
+            return job.pendingTerminalOk
+        }
+        return false
     }
 
     /// Returns false when a safety-bearing event is missing required fields —
@@ -4600,7 +5305,9 @@ final class AppModel: ObservableObject {
             job.warn("Card matches multiple known cards ambiguously. Treated as new; check the label.")
         case "refused_label_collision", "job_failed":
             job.phase = obj["event"] as? String == "job_failed" ? .failed : .refused
-            job.error((obj["message"] ?? obj["error"]) as? String ?? "engine refused/failed")
+            let raw = (obj["message"] ?? obj["error"]) as? String
+                ?? "The copy engine stopped without saying why. Keep the card and try again."
+            job.error(Self.permissionMessage(raw) ?? raw)
         case "job_started":
             job.phase = .copying
             job.bytesTotal = (obj["bytes"] as? NSNumber)?.int64Value ?? 0
@@ -4627,6 +5334,9 @@ final class AppModel: ObservableObject {
             }
             if path == job.currentFile { job.currentFileDone = done }
             job.recordCopyProgress(path: path, done: done)
+            // A second read of a file saved beside another adds no bytes
+            // (they were counted once), but it is still the card moving.
+            job.notePipelineActivity(verifyingCopy: false)
             job.recordThroughput(job.copyBytesRead, phase: "copy")
         case "file_done":
             if let path = obj["path"] as? String,
@@ -4693,12 +5403,32 @@ final class AppModel: ObservableObject {
             // other. Nothing failed and nothing was replaced: the file's
             // done event counts it, and the report says where it went.
             break
-        case "verification_failed", "source_inconsistent", "name_collision", "file_failed":
+        case "verification_failed", "source_inconsistent", "name_collision", "file_failed",
+             "trusted_divergence":
+            // Remember how the engine words this same failure so job_done
+            // does not add it again. Path plus destination, because one file
+            // can fail on two destinations and both must stay listed.
+            let problemPath = obj["path"] as? String ?? ""
+            if problemPath != "(manifest)" {
+                if let d = obj["destination"] as? String {
+                    job.reportedProblemPrefixes.insert("\(problemPath) -> \(d): ")
+                } else if obj["event"] as? String == "source_inconsistent" {
+                    job.reportedProblemPrefixes.insert("\(problemPath): SOURCE INCONSISTENT ")
+                } else if obj["event"] as? String == "file_failed" {
+                    // A source read failure is worded "path: source read
+                    // failed" or "path -> card: source read failed". The
+                    // " -> " entry matches only that wording, so another
+                    // card's write or commit failure for this file stays.
+                    job.reportedProblemPrefixes.insert("\(problemPath): source read failed: ")
+                    job.reportedProblemPrefixes.insert("\(problemPath) -> ")
+                }
+            }
             job.error(fileProblemLine(
                 event: obj["event"] as? String ?? "",
                 path: obj["path"] as? String ?? "a file",
                 destination: obj["destination"] as? String,
-                detail: obj["error"] as? String))
+                detail: obj["error"] as? String,
+                reason: obj["reason"] as? String))
         case "source_reread_started":
             job.phase = .sourceVerify
             job.currentFile = ""
@@ -4712,17 +5442,38 @@ final class AppModel: ObservableObject {
             }
             job.recordThroughput(job.rereadDone, phase: "reread")
             job.noteFileActivity()
+        case "media_analyzed":
+            // Report progress only; it never touches safety state.
+            guard job.phase == .reports else { break }
+            job.reportDone = obj["n"] as? Int ?? job.reportDone
+            job.reportTotal = obj["of"] as? Int ?? job.reportTotal
+            job.currentFile = obj["path"] as? String ?? ""
         case "job_done":
             job.phase = .reports
             job.stopThroughput()
             job.fullyVerified = obj["fully_verified"] as? Bool ?? false
             if let errs = obj["errors"] as? [String] {
                 let seen = Set(job.messages.map(\.text))
-                job.appendMessages(errs.filter { !seen.contains($0) }.map { JobMessage(severity: .error, text: $0) })
+                job.appendMessages(errs.filter { e in
+                    !seen.contains(e)
+                        && !job.reportedProblemPrefixes.contains(where: { pre in
+                            e.hasPrefix(pre)
+                                && (!pre.hasSuffix(" -> ") || e.contains(": source read failed: "))
+                        })
+                }.map { JobMessage(severity: .error, text: $0) })
+                // The engine sends at most a few hundred; the receipt has all.
+                if let total = (obj["errors_total"] as? NSNumber)?.intValue, total > errs.count {
+                    job.appendMessages([JobMessage(severity: .error,
+                        text: "\(total - errs.count) more errors are listed in the receipt.")])
+                }
             }
             if let warns = obj["warnings"] as? [String] {
                 let seen = Set(job.messages.map(\.text))
                 job.appendMessages(warns.filter { !seen.contains($0) }.map { JobMessage(severity: .warning, text: $0) })
+                if let total = (obj["warnings_total"] as? NSNumber)?.intValue, total > warns.count {
+                    job.appendMessages([JobMessage(severity: .warning,
+                        text: "\(total - warns.count) more warnings are listed in the receipt.")])
+                }
             }
         case "attestation":
             // Strict v3 decode: the verdict and its reasons must BOTH be
@@ -4737,6 +5488,7 @@ final class AppModel: ObservableObject {
             }
             job.physicalDevices = obj["distinct_physical_devices"] as? Int ?? 0
             job.mediaFlushConfirmed = obj["full_flush_before_close"] as? Bool
+            job.sourceReadCount = obj["source_read_count"] as? Int
             job.trustedPrior = obj["files_trusted_from_prior_generations"] as? Int ?? 0
         case "manifests_written":
             guard let paths = obj["paths"] as? [String],
@@ -4779,7 +5531,7 @@ final class AppModel: ObservableObject {
             }
         case "report_failed":
             job.reportFailed = true
-            job.warn("report failed: \(obj["error"] as? String ?? "?") (copy state unaffected)")
+            job.warn(reportFailureLine(obj["error"] as? String))
         case "offload_complete":
             // THE terminal event — but only a PENDING result until the process
             // exits cleanly. Unlocking .done/safeToWipe here would open eject
@@ -4805,7 +5557,10 @@ final class AppModel: ObservableObject {
     /// Spoken by VoiceOver; finishing a job had no spoken result at all.
     private func announce(_ text: String) {
         guard Bundle.main.bundleIdentifier != nil else { return }
-        AccessibilityNotification.Announcement(text).post()
+        // High priority so a game announcement cannot cut off a safety notice.
+        var spoken = AttributedString(text)
+        spoken.accessibilitySpeechAnnouncementPriority = .high
+        AccessibilityNotification.Announcement(spoken).post()
     }
 
     /// Macs where the banner can never appear: the column says so once
@@ -4816,6 +5571,22 @@ final class AppModel: ObservableObject {
             let denied = settings.authorizationStatus == .denied
             Task { @MainActor [weak self] in
                 if self?.notificationsOff != denied { self?.notificationsOff = denied }
+            }
+        }
+    }
+
+    /// Ask at the first Start, while the operator is at the Mac, not when the
+    /// first job finishes and nobody is there to click Allow. Notify still
+    /// asks if this prompt was dismissed.
+    private func requestNotificationPermissionIfUndetermined() {
+        guard Bundle.main.bundleIdentifier != nil,
+              UserDefaults.standard.object(forKey: Pref.notifyOnCompletion) == nil
+                || UserDefaults.standard.bool(forKey: Pref.notifyOnCompletion) else { return }
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            guard settings.authorizationStatus == .notDetermined else { return }
+            center.requestAuthorization(options: [.alert, .sound]) { _, _ in
+                Task { @MainActor [weak self] in self?.refreshNotificationStatus() }
             }
         }
     }
@@ -4888,6 +5659,7 @@ final class AppModel: ObservableObject {
         // VoiceOver is the same claim out loud, so it waits here too.
         if job.verdict == .safeToWipe, !isCurrentSourceVerdict(job) {
             announce("\(job.label): verified. Keep the card for now.")
+            dispatchWebhookNotification(for: job, withheldSafe: true)
             return
         }
         announce(job.spokenResult)
@@ -4982,7 +5754,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func dispatchWebhookNotification(for job: Job) {
+    private func dispatchWebhookNotification(for job: Job, withheldSafe: Bool = false) {
         guard UserDefaults.standard.bool(forKey: Pref.webhookEnabled) else { return }
         let endpoint = UserDefaults.standard.string(forKey: Pref.webhookURL) ?? ""
         let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4990,8 +5762,19 @@ final class AppModel: ObservableObject {
             recordWebhookWarning("Remote webhook enabled but endpoint URL is empty", for: job)
             return
         }
-        let payload = WebhookPayload.from(job: job)
-        let secret = KeychainWebhookSecretStore.shared.loadSecret()
+        let payload = WebhookPayload.from(job: job, withheldSafe: withheldSafe)
+        var secret = KeychainWebhookSecretStore.shared.loadSecret()
+        // The secret goes only to the server it was saved for, so editing
+        // the URL never hands an old token to a new host.
+        let savedOrigin = UserDefaults.standard.string(forKey: Pref.webhookSecretOrigin) ?? ""
+        if secret != nil {
+            if !WebhookEndpointValidator.secretAllowed(savedOrigin: savedOrigin, endpoint: trimmedEndpoint) {
+                secret = nil
+                recordWebhookWarning("Webhook sent without the bearer secret: the URL now points at a different server than the secret was saved for. Re-enter the secret in Settings > General.", for: job)
+            } else if savedOrigin.isEmpty, let origin = WebhookEndpointValidator.origin(of: trimmedEndpoint) {
+                UserDefaults.standard.set(origin, forKey: Pref.webhookSecretOrigin)
+            }
+        }
         let jobID = job.id
         Task { @MainActor [weak self, weak job] in
             let result = await WebhookNotificationService.shared.deliver(
@@ -5026,8 +5809,9 @@ final class AppModel: ObservableObject {
         Task { @MainActor [weak self] in
             guard let self,
                   let job = self.jobs.first(where: { $0.id == jobID }) else { return }
+            // A SAFE banner still waiting here must not post after a demotion.
             if requiresCurrentSourceAuthority,
-               !self.isCurrentSourceVerdict(job) { return }
+               job.verdict != .safeToWipe || !self.isCurrentSourceVerdict(job) { return }
             try? await UNUserNotificationCenter.current().add(request)
         }
     }
@@ -5035,7 +5819,7 @@ final class AppModel: ObservableObject {
     /// A SAFE notification is another eject-authority surface, not merely a
     /// historical log line. Remove it when this mount path is re-assigned or
     /// changes in place; its action is independently guarded as defense in depth.
-    private func retireSafeNotifications(for sourcePath: String) {
+    private func retireSafeNotifications(for sourcePath: String, revoking revoked: UUID? = nil) {
         // The batch line reads its jobs; let the strip redraw, and take back
         // an all-clear banner that may no longer be true.
         if !allDoneJobIDs.isEmpty { objectWillChange.send() }
@@ -5044,9 +5828,14 @@ final class AppModel: ObservableObject {
             allDoneNotificationID = nil
         }
         guard Bundle.main.bundleIdentifier != nil else { return }
-        let identifiers = jobs
+        var identifiers = jobs
             .filter { $0.sourcePath == sourcePath && $0.verdict == .safeToWipe }
             .map { $0.id.uuidString }
+        // A job demoted just before this call no longer reads SAFE, but its
+        // banner still does.
+        if let revoked, !identifiers.contains(revoked.uuidString) {
+            identifiers.append(revoked.uuidString)
+        }
         guard !identifiers.isEmpty else { return }
         let center = UNUserNotificationCenter.current()
         center.removeDeliveredNotifications(withIdentifiers: identifiers)
@@ -5174,10 +5963,35 @@ final class AppModel: ObservableObject {
     /// One click for the whole pile. Each eject re-checks its own gate, so a
     /// card whose verdict moved between render and click is skipped, not
     /// forced.
-    func ejectDumpedCards() {
+    func ejectDumpedCards(from control: UUID? = nil) {
         for volume in dumpedCardVolumes where canEject(volume) {
-            eject(volume)
+            eject(volume, from: control)
         }
+    }
+
+    /// Every mounted card whose last eject refusal belongs to `control`, so
+    /// one button that ejects several cards can list each reason.
+    func ejectRefusals(initiatedBy control: UUID) -> [(volume: Volume, reason: String)] {
+        volumes.compactMap { volume in
+            guard showsEjectRefusal(volume, control: control),
+                  let reason = ejectRefusal(for: volume) else { return nil }
+            return (volume, reason)
+        }
+    }
+
+    /// A green card's Eject Source button. Re-checked at the click, since a
+    /// continuation may have started since the row rendered; a refusal shows
+    /// under that button, not only in the window banner.
+    func ejectSource(of job: Job, from control: UUID) {
+        guard let vol = volumes.first(where: { $0.path == job.sourcePath }) else { return }
+        guard job.verdict == .safeToWipe, isCurrentSourceVerdict(job), canEject(vol) else {
+            let key = Self.ejectRefusalKey(vol)
+            ejectInitiators[key] = control
+            ejectRefusals[key] = ejectHold(vol)?.summary
+                ?? "This card's result no longer covers it. Use its eject button on the rail."
+            return
+        }
+        eject(vol, from: control)
     }
 
     /// Earlier custody damage on a card folder this job writes again stays
@@ -5288,7 +6102,7 @@ final class AppModel: ObservableObject {
         case transferRunning(Job, asSource: Bool)
         /// The newest run touching this volume ended FAILED or UNVERIFIED.
         case copiesUnverified(Job, asSource: Bool)
-        /// A later Verify Existing Custody run found damage in a copy.
+        /// A later Verify Old Copies run found damage in a copy.
         case custodyDamaged(Job)
         /// Verified, but the engine withheld SAFE TO WIPE. `singleDrive`
         /// only when the sole blocker is "one known physical device".
@@ -5324,10 +6138,18 @@ final class AppModel: ObservableObject {
                 return singleDrive ? "Verified to one drive only. Keep the card."
                                    : "Verified, but not yet safe to clear. Keep the card."
             case .verdictNotCurrent: return "The earlier verdict no longer covers this card. Eject asks first."
-            case .destinationCheckPending: return "Still re-checking the copies. Don't wipe yet."
+            case .destinationCheckPending: return "Still re-checking the copies. Don't clear the card yet."
             case .notOffloaded: return "Not offloaded yet. Eject asks first."
-            case .journalUnavailable: return "Job journal unavailable. Eject asks first."
+            case .journalUnavailable: return "Job history unavailable. Eject asks first."
             }
+        }
+
+        /// The keep-the-card line for a one-click eject. Only a verified
+        /// card ejects on one click and still needs keeping; the other
+        /// summaries say "Eject asks first", which a one-click button can't.
+        var keepReminder: String? {
+            if case .verifiedNotSafe = self { return summary }
+            return nil
         }
     }
 
@@ -5408,7 +6230,13 @@ final class AppModel: ObservableObject {
     /// damaged, stale or still-checking cases keep the sheet. canEject and
     /// every wipe gate are unchanged.
     func ejectIsHarmless(_ volume: Volume) -> Bool {
-        switch ejectHold(volume) {
+        ejectIsHarmless(given: ejectHold(volume))
+    }
+
+    /// The same answer for a hold already read, so a view pays for one
+    /// ejectHold walk instead of several.
+    func ejectIsHarmless(given hold: EjectHold?) -> Bool {
+        switch hold {
         case .verifiedNotSafe(let job, _):
             // Only while that verdict still describes the mounted card. A
             // card changed or re-staged since keeps its "keep the card" sheet,
@@ -5419,8 +6247,17 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// What an eject control shows, from one ejectHold read. `hold == nil`
+    /// is canEject, because ejectHold returns nil only when canEject is true.
+    /// Every rail row renders this, and each walk resolves symlinks per job.
+    func ejectState(_ volume: Volume) -> (hold: EjectHold?, oneClick: Bool) {
+        let hold = ejectHold(volume)
+        return (hold, hold == nil || ejectIsHarmless(given: hold))
+    }
+
     /// `control` is the eject button that asked, if any; a refusal shows on
-    /// that button. Callers without one (the CLI, card rows) pass nil.
+    /// that button. Callers without one (the CLI, auto-eject, notification
+    /// actions) pass nil.
     func eject(_ volume: Volume, from control: UUID? = nil) {
         guard !ejectingVolumePaths.contains(volume.path) else { return }
         lastEjectError = nil
@@ -5432,7 +6269,7 @@ final class AppModel: ObservableObject {
         // staged destination would vanish too. When another mounted volume
         // shares the disk, unmount only this one; the disk ejects with the
         // last of its volumes. Ejects run one at a time, so two siblings
-        // ejected together ("Eject dumped cards") never both just unmount.
+        // ejected together ("Eject Verified Cards") never both just unmount.
         // A transfer already holding the volume now means the caller forced
         // this eject past it; any other transfer that starts while the
         // request waits did not get that approval.
@@ -5471,6 +6308,7 @@ final class AppModel: ObservableObject {
                 self.ejectingVolumePaths.remove(volume.path)
                 return
             }
+            self.diskutilInFlightPaths.insert(volume.path)
             await self.runDiskutil(verb, on: volume)
         }
     }
@@ -5580,8 +6418,44 @@ final class AppModel: ObservableObject {
         return (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any]
     }
 
+    /// Plain reason for a failed eject, written to read after both
+    /// "<name> was not ejected: " and "Eject failed for <name>: ". Only the
+    /// first "dissented by PID" line counts: the line after it names the
+    /// holder's parent, which is usually launchd.
+    nonisolated static func ejectFailureReason(_ output: String) -> String {
+        let text = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let re = try? NSRegularExpression(pattern: #"dissented by PID \d+ \(([^)]+)\)"#,
+                                             options: [.caseInsensitive]),
+           let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+           let r = Range(m.range(at: 1), in: text) {
+            let name = (String(text[r]) as NSString).lastPathComponent
+            if ["mds", "mds_stores", "mdworker", "mdworker_shared"].contains(name) {
+                return "Spotlight is still reading it. Wait a moment and eject again."
+            }
+            return "it is still open in \(name). Close it there and eject again."
+        }
+        let lines = text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        return lines.last.map { String($0.suffix(200)) } ?? "The Mac gave no reason. Try again."
+    }
+
     /// Runs diskutil and returns once it has finished and the volume list
     /// reflects it, so the next queued eject sees the result.
+    /// diskutil's refusal is raw. When a live transfer still holds the
+    /// volume, that transfer is the reason, so say it in plain words. A
+    /// queued job has opened nothing yet, so diskutil's own reason stands,
+    /// put plainly by ejectFailureReason.
+    static func ejectFailureText(diskutilOutput: String, hold: EjectHold?, volumeName: String) -> String {
+        if case .transferRunning(let job, let asSource) = hold, job.isRunning, job.phase != .queued {
+            return asSource
+                ? "A transfer of \(job.label) still has files open on \(volumeName). Stop the transfer first."
+                : "A transfer of \(job.label) is still writing to \(volumeName). Stop the transfer first."
+        }
+        // The whole text: the app's name sits at the front of a long line.
+        return ejectFailureReason(diskutilOutput)
+    }
+
     private func runDiskutil(_ verb: String, on volume: Volume) async {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
@@ -5594,13 +6468,17 @@ final class AppModel: ObservableObject {
                 let text = String(data: out.fileHandleForReading.readDataToEndOfFile(),
                                   encoding: .utf8) ?? ""
                 Task { @MainActor in
-                    if proc.terminationStatus != 0 {
-                        self?.lastEjectError = "Eject failed for \(volume.name): \(text.suffix(200))"
-                        self?.ejectRefusals[Self.ejectRefusalKey(volume)] = String(text.suffix(200))
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if proc.terminationStatus != 0, let self {
+                        let refusal = Self.ejectFailureText(diskutilOutput: text,
+                                                            hold: self.ejectHold(volume),
+                                                            volumeName: volume.name)
+                        self.lastEjectError = "Eject failed for \(volume.name): \(refusal)"
+                        self.ejectRefusals[Self.ejectRefusalKey(volume)] = refusal
                     }
                     self?.refreshVolumes()
                     self?.ejectingVolumePaths.remove(volume.path)
+                    self?.diskutilInFlightPaths.remove(volume.path)
+                    self?.startNextQueued()
                     done.resume()
                 }
             }
@@ -5618,6 +6496,8 @@ final class AppModel: ObservableObject {
                 lastEjectError = "Eject failed: \(error.localizedDescription)"
                 ejectRefusals[Self.ejectRefusalKey(volume)] = error.localizedDescription
                 ejectingVolumePaths.remove(volume.path)
+                diskutilInFlightPaths.remove(volume.path)
+                startNextQueued()
                 done.resume()
             }
         }

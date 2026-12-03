@@ -25,19 +25,46 @@ extension AppModel {
     /// the job's label keeps the warning honest (round-24 finding).
     var hudPresenceLine: String? {
         if let bad = settledBadVerdictJob {
-            return "\(bad.verdictLine) · \(bad.label)"
+            return "\(bad.displayVerdictLine) · \(bad.label)"
         }
-        if let safe = latestCurrentSafeVerdict { return safe.displayLine }
+        if let safe = latestCurrentSafeJob { return "\(safe.verdictLine) · \(safe.label)" }
         return nil
+    }
+
+    /// Same amber-versus-red split as the rail's echo line: a stopped copy,
+    /// an unverified run and a keep-the-card result are amber, not red.
+    var hudPresenceTint: Color {
+        if let bad = settledBadVerdictJob {
+            if bad.hasCustodyFailure { return Semantics.dangerText }
+            if bad.verifiedNeedsAttention || bad.safeWithdrawnByCopyChange { return Semantics.warningText }
+            switch bad.verdict {
+            case .unverified: return Semantics.warningText
+            case .failed where bad.stoppedByOperator: return Semantics.warningText
+            default: return Semantics.dangerText
+            }
+        }
+        return Semantics.successText
+    }
+}
+
+/// The menu bar's moving numbers. Assigns only on change, so the label
+/// redraws at most once a second and only when its text differs.
+@MainActor final class HUDTicker: ObservableObject {
+    @Published private(set) var title = ""
+    @Published private(set) var speed: Double = 0
+    func update(title: String, speed: Double) {
+        if title != self.title { self.title = title }
+        if speed != self.speed { self.speed = speed }
     }
 }
 
 struct MenuBarHUDLabel: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var ticker: HUDTicker
 
     var body: some View {
         Label {
-            if !model.hudTitle.isEmpty { Text(model.hudTitle) }
+            if !ticker.title.isEmpty { Text(ticker.title) }
         } icon: {
             Image(systemName: model.settledBadVerdict != nil
                   ? "externaldrive.badge.exclamationmark"
@@ -48,9 +75,9 @@ struct MenuBarHUDLabel: View {
 
     private var hudAccessibilityLabel: String {
         var parts = ["Dumptruck"]
-        if !model.hudTitle.isEmpty {
+        if !ticker.title.isEmpty {
             parts.append("\(model.hudActiveJobs.count) active, "
-                         + speedString(model.hudAggregateSpeed))
+                         + speedString(ticker.speed))
         }
         if let line = model.hudPresenceLine { parts.append(line) }
         return parts.joined(separator: ", ")
@@ -59,14 +86,21 @@ struct MenuBarHUDLabel: View {
 
 struct MenuBarHUDView: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var ticker: HUDTicker
     @Environment(\.openWindow) private var openWindow
+    // The menu bar panel is its own scene, so it reads Text Size itself.
+    @AppStorage(Pref.textScale) private var textScaleRaw = TextScale.standard.rawValue
 
     var body: some View {
         MenuBarHUDPanel(activeJobCount: model.hudActiveJobs.count,
-                        aggregateSpeed: model.hudAggregateSpeed,
+                        aggregateSpeed: ticker.speed,
                         verdict: model.settledPresenceVerdict,
                         verdictLine: model.hudPresenceLine,
+                        verdictTint: model.hudPresenceTint,
+                        allPaused: !model.hudActiveJobs.isEmpty && model.hudActiveJobs.allSatisfy(\.isPaused),
+                        waitingCount: model.jobs.filter { $0.isRunning && $0.phase == .queued }.count,
                         openAction: openMainWindow)
+            .environment(\.dynamicTypeSize, TextScale.current(textScaleRaw).dynamicTypeSize)
     }
 
     private func openMainWindow() {
@@ -82,6 +116,9 @@ struct MenuBarHUDPanel: View {
     let aggregateSpeed: Double
     let verdict: Job.Verdict?
     var verdictLine: String?
+    var verdictTint: Color = Semantics.dangerText
+    var allPaused = false
+    var waitingCount = 0
     let openAction: () -> Void
 
     var body: some View {
@@ -95,13 +132,20 @@ struct MenuBarHUDPanel: View {
             Divider()
 
             LabeledContent("Active jobs", value: "\(activeJobCount)")
-            LabeledContent("Aggregate speed", value: speedString(aggregateSpeed))
+            // An idle panel read "Zero KB/s"; show a speed only while working.
+            if activeJobCount > 0 {
+                LabeledContent("Aggregate speed", value: allPaused ? "Paused" : speedString(aggregateSpeed))
+            }
+            if waitingCount > 0 { LabeledContent("Waiting", value: "\(waitingCount)") }
             if let verdict {
                 Text(verdictLine ?? verdict.displayLine)
                     .font(Typo.safety)
-                    .foregroundStyle(verdict == .safeToWipe
-                                     ? Semantics.successText : Semantics.dangerText)
+                    // The tint follows the words: a SAFE whose copy changed
+                    // reads KEEP CARD, in amber.
+                    .foregroundStyle(verdictTint)
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(verdictLine ?? verdict.displayLine)
             }
         }
         .padding(12)

@@ -16,15 +16,22 @@ struct ExistingVerificationSummary: Codable, Equatable, Sendable {
     let fNocache: Bool
     let reportPaths: [String]
     let custodyPaths: [String]
+    /// Full totals. The engine sends only a prefix of a very long list so
+    /// the result fits one line; these keep the true numbers.
+    let failedCount: Int
+    let missingCount: Int
+    let newCount: Int
+    let unverifiableCount: Int
+    let chainProblemsCount: Int
 
     var isClean: Bool {
-        failed.isEmpty && missing.isEmpty && new.isEmpty
-            && unverifiable.isEmpty && chainProblems.isEmpty
+        failedCount == 0 && missingCount == 0 && newCount == 0
+            && unverifiableCount == 0 && chainProblemsCount == 0
     }
 
     var issueCount: Int {
-        failed.count + missing.count + new.count
-            + unverifiable.count + chainProblems.count
+        failedCount + missingCount + newCount
+            + unverifiableCount + chainProblemsCount
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -35,13 +42,20 @@ struct ExistingVerificationSummary: Codable, Equatable, Sendable {
         case fNocache = "f_nocache"
         case reportPaths = "report_paths"
         case custodyPaths = "custody_paths"
+        case failedCount = "failed_count"
+        case missingCount = "missing_count"
+        case newCount = "new_count"
+        case unverifiableCount = "unverifiable_count"
+        case chainProblemsCount = "chain_problems_count"
     }
 
     init(passed: Int, failed: [String], missing: [String], new: [String],
          unverifiable: [String], chainProblems: [String], seconds: Double,
          protocolVersion: Int = ExistingVerificationProtocolParser.supportedProtocolVersion,
          fNocache: Bool = false, reportPaths: [String] = [],
-         custodyPaths: [String] = []) {
+         custodyPaths: [String] = [],
+         failedCount: Int? = nil, missingCount: Int? = nil, newCount: Int? = nil,
+         unverifiableCount: Int? = nil, chainProblemsCount: Int? = nil) {
         self.passed = passed
         self.failed = failed
         self.missing = missing
@@ -53,6 +67,11 @@ struct ExistingVerificationSummary: Codable, Equatable, Sendable {
         self.fNocache = fNocache
         self.reportPaths = reportPaths
         self.custodyPaths = custodyPaths
+        self.failedCount = max(failedCount ?? 0, failed.count)
+        self.missingCount = max(missingCount ?? 0, missing.count)
+        self.newCount = max(newCount ?? 0, new.count)
+        self.unverifiableCount = max(unverifiableCount ?? 0, unverifiable.count)
+        self.chainProblemsCount = max(chainProblemsCount ?? 0, chainProblems.count)
     }
 
     /// Codable is used only after the strict key-set check in the parser.
@@ -71,6 +90,13 @@ struct ExistingVerificationSummary: Codable, Equatable, Sendable {
         fNocache = try c.decode(Bool.self, forKey: .fNocache)
         reportPaths = try c.decodeIfPresent([String].self, forKey: .reportPaths) ?? []
         custodyPaths = try c.decodeIfPresent([String].self, forKey: .custodyPaths) ?? []
+        failedCount = try max(c.decodeIfPresent(Int.self, forKey: .failedCount) ?? 0, failed.count)
+        missingCount = try max(c.decodeIfPresent(Int.self, forKey: .missingCount) ?? 0, missing.count)
+        newCount = try max(c.decodeIfPresent(Int.self, forKey: .newCount) ?? 0, new.count)
+        unverifiableCount = try max(c.decodeIfPresent(Int.self, forKey: .unverifiableCount) ?? 0,
+                                unverifiable.count)
+        chainProblemsCount = try max(c.decodeIfPresent(Int.self, forKey: .chainProblemsCount) ?? 0,
+                                 chainProblems.count)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -87,6 +113,15 @@ struct ExistingVerificationSummary: Codable, Equatable, Sendable {
         try c.encode(fNocache, forKey: .fNocache)
         if !reportPaths.isEmpty { try c.encode(reportPaths, forKey: .reportPaths) }
         if !custodyPaths.isEmpty { try c.encode(custodyPaths, forKey: .custodyPaths) }
+        if failedCount > failed.count { try c.encode(failedCount, forKey: .failedCount) }
+        if missingCount > missing.count { try c.encode(missingCount, forKey: .missingCount) }
+        if newCount > new.count { try c.encode(newCount, forKey: .newCount) }
+        if unverifiableCount > unverifiable.count {
+            try c.encode(unverifiableCount, forKey: .unverifiableCount)
+        }
+        if chainProblemsCount > chainProblems.count {
+            try c.encode(chainProblemsCount, forKey: .chainProblemsCount)
+        }
     }
 }
 
@@ -148,7 +183,9 @@ enum ExistingVerificationProtocolParser {
         "chain_problems", "seconds", "protocol", "f_nocache"
     ]
     private static let optionalKeys: Set<String> = [
-        "report_paths", "custody_paths"
+        "report_paths", "custody_paths",
+        "failed_count", "missing_count", "new_count", "unverifiable_count",
+        "chain_problems_count"
     ]
 
     private struct Wire: Decodable {
@@ -164,6 +201,11 @@ enum ExistingVerificationProtocolParser {
         let fNocache: Bool
         let reportPaths: [String]?
         let custodyPaths: [String]?
+        let failedCount: Int?
+        let missingCount: Int?
+        let newCount: Int?
+        let unverifiableCount: Int?
+        let chainProblemsCount: Int?
 
         private enum CodingKeys: String, CodingKey {
             case event, passed, failed, missing, new, unverifiable
@@ -173,6 +215,11 @@ enum ExistingVerificationProtocolParser {
             case fNocache = "f_nocache"
             case reportPaths = "report_paths"
             case custodyPaths = "custody_paths"
+            case failedCount = "failed_count"
+            case missingCount = "missing_count"
+            case newCount = "new_count"
+            case unverifiableCount = "unverifiable_count"
+            case chainProblemsCount = "chain_problems_count"
         }
     }
 
@@ -227,6 +274,20 @@ enum ExistingVerificationProtocolParser {
         try validateList(wire.new, name: "new", absolutePaths: false)
         try validateList(wire.unverifiable, name: "unverifiable", absolutePaths: false)
         try validateList(wire.chainProblems, name: "chain_problems", absolutePaths: false)
+        // A total may exceed its list (the engine sends a prefix of a long
+        // list) but never fall below it.
+        for (count, list, name) in [(wire.failedCount, wire.failed.count, "failed_count"),
+                                    (wire.missingCount, wire.missing.count, "missing_count"),
+                                    (wire.newCount, wire.new.count, "new_count"),
+                                    (wire.unverifiableCount, wire.unverifiable.count,
+                                     "unverifiable_count"),
+                                    (wire.chainProblemsCount, wire.chainProblems.count,
+                                     "chain_problems_count")] {
+            if let count, count < list {
+                throw ExistingVerificationProtocolError.invalidValue(
+                    "\(name) is smaller than its list")
+            }
+        }
         let reportPaths = try validatedEmittedPaths(wire.reportPaths ?? [], name: "report_paths")
         let custodyPaths = try validatedEmittedPaths(wire.custodyPaths ?? [], name: "custody_paths")
 
@@ -241,7 +302,12 @@ enum ExistingVerificationProtocolParser {
             protocolVersion: wire.protocolVersion,
             fNocache: wire.fNocache,
             reportPaths: reportPaths,
-            custodyPaths: custodyPaths)
+            custodyPaths: custodyPaths,
+            failedCount: wire.failedCount,
+            missingCount: wire.missingCount,
+            newCount: wire.newCount,
+            unverifiableCount: wire.unverifiableCount,
+            chainProblemsCount: wire.chainProblemsCount)
     }
 
     private static func validateList(_ values: [String], name: String,
@@ -337,6 +403,16 @@ enum ExistingVerificationOutcome: Equatable, Sendable {
         if case .verified = self { return true }
         return false
     }
+
+    /// The summary that may go on the job card. A verified run files its
+    /// clean result; a failed run files only damage. A clean summary from an
+    /// untrusted run (cancelled, nonzero exit) never retires recorded damage.
+    var cardSummary: ExistingVerificationSummary? {
+        switch self {
+        case let .verified(summary): return summary
+        case let .failed(_, summary): return summary.flatMap { $0.isClean ? nil : $0 }
+        }
+    }
 }
 
 enum ExistingVerificationEvaluator {
@@ -345,18 +421,39 @@ enum ExistingVerificationEvaluator {
                        summary: ExistingVerificationSummary?,
                        stderr: String) -> ExistingVerificationOutcome {
         if cancelled {
-            return .failed(reason: "Verification cancelled. No custody authority was granted.",
+            return .failed(reason: "Verification cancelled. Nothing was marked verified.",
                            summary: summary)
         }
         if let protocolError {
-            return .failed(reason: "Verification protocol error: \(protocolError). "
-                           + "The result is not trusted.", summary: summary)
+            return .failed(reason: "Could not read the result of this check (\(protocolError)). "
+                           + "The result is not trusted. Treat this folder as not checked "
+                           + "and run the check again.", summary: summary)
         }
         guard let summary else {
             let detail = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             let suffix = detail.isEmpty ? "" : " \(detail)"
-            return .failed(reason: "Verification produced no complete custody summary. "
+            return .failed(reason: "Verification ended without a complete result. "
                            + "The result is not trusted.\(suffix)", summary: nil)
+        }
+        // A drive or parent folder has no checksum history of its own. Say
+        // to pick a card folder instead of calling it a custody problem.
+        let noHistory = "no ascmhl/ generations found"
+        if summary.passed == 0, summary.chainProblems.first == noHistory {
+            let cardsPrefix = "this folder holds card folders"
+            if let hint = summary.chainProblems.first(where: { $0.hasPrefix(cardsPrefix) }) {
+                return .failed(reason: "This is not a card folder, so nothing was checked. It "
+                               + hint.dropFirst("this folder ".count) + ".", summary: summary)
+            }
+            if summary.chainProblems == [noHistory] {
+                return .failed(reason: "This folder has no Dumptruck checksum history (no ascmhl "
+                               + "folder), so there is nothing to check it against. Choose a card "
+                               + "folder, for example A001 on a destination drive.", summary: summary)
+            }
+        }
+        // A readable summary that lists problems is real evidence whatever
+        // the exit status; the engine exits 1 whenever it finds any.
+        if !summary.isClean {
+            return .failed(reason: damageReason(summary), summary: summary)
         }
         guard exitStatus == 0 else {
             let detail = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -364,10 +461,26 @@ enum ExistingVerificationEvaluator {
             return .failed(reason: "Verification exited with status \(exitStatus). "
                            + "The result is not trusted.\(suffix)", summary: summary)
         }
-        guard summary.isClean else {
-            return .failed(reason: "Verification reported custody problems. "
-                           + "The result is not trusted.", summary: summary)
-        }
         return .verified(summary)
+    }
+
+    static func damageReason(_ s: ExistingVerificationSummary) -> String {
+        func plural(_ n: Int, _ one: String, _ many: String) -> String {
+            "\(n) \(n == 1 ? one : many)"
+        }
+        var parts: [String] = []
+        if s.failedCount > 0 { parts.append(plural(s.failedCount, "failed checksum", "failed checksums")) }
+        if s.missingCount > 0 { parts.append("\(s.missingCount) missing") }
+        if s.unverifiableCount > 0 { parts.append("\(s.unverifiableCount) unverifiable") }
+        if s.chainProblemsCount > 0 {
+            parts.append(plural(s.chainProblemsCount, "checksum-list problem", "checksum-list problems"))
+        }
+        if s.newCount > 0 {
+            parts.append(plural(s.newCount, "file not in the checksum list", "files not in the checksum list"))
+        }
+        let advice = s.failedCount > 0 || s.missingCount > 0
+            ? "This copy does not match the saved checksums. Keep the card."
+            : "The copy is incomplete or could not be fully checked. Keep the card."
+        return "Problems found: \(parts.joined(separator: ", ")). \(advice)"
     }
 }

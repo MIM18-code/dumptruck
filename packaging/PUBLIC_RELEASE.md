@@ -14,7 +14,7 @@ later for the packaging scripts:
 
 ```sh
 python3 packaging/prepare_runtime.py
-DUMPTRUCK_CAMERA_HELPERS=1 packaging/make_public_dmg.sh
+DUMPTRUCK_CAMERA_HELPERS=1 DUMPTRUCK_ARRI_APPROVED=1 packaging/make_public_dmg.sh
 ```
 
 The first command downloads only pinned upstream inputs and checks SHA-256
@@ -23,10 +23,14 @@ FFprobe without GPL/nonfree/external codec libraries, and includes FFmpeg's
 source and build script. Build logs and prepared runtimes stay under the
 ignored `packaging/vendor/` directory. Failed builds retain their logs.
 
-The second command includes the private RED and Blackmagic helpers and requires
-the RED R3D SDK (private checkout only) plus the Blackmagic RAW SDK installed
-under Applications. Omit `DUMPTRUCK_CAMERA_HELPERS=1` to build the open core
-without proprietary helpers. Download recipients never compile those helpers.
+The second command includes the private RED, Blackmagic and ARRI helpers and
+requires the RED R3D SDK (private checkout only), the Blackmagic RAW SDK
+installed under Applications, and the ARRI runtime in `tools/vendor/arri`
+(private checkout only). `DUMPTRUCK_ARRI_APPROVED=1` bundles the ARRI runtime
+under ARRI's Partner Program permission recorded on 2026-10-12. Without it the build leaves ARRI out. `DUMPTRUCK_ARRI_TEST=1` builds a labelled
+arri-test bundle for ARRI's review only, never for a public channel. Omit
+`DUMPTRUCK_CAMERA_HELPERS=1` to build the open core without proprietary
+helpers. Download recipients never compile those helpers.
 
 The output is a new, timestamped DMG in `packaging/dist/`. Previous candidates
 are not overwritten. The builder validates the runtime inventory, signs our
@@ -38,9 +42,10 @@ Signing uses `packaging/release_signing.sh`. With a "Developer ID
 Application" identity in the keychain, every executable gets the hardened
 runtime and a secure timestamp. The app is notarized and stapled first, then
 the DMG that holds it, so a copy that Homebrew or a drag takes out of the DMG
-still opens without asking Apple's servers. Both go through the notarytool
-keychain profile `dumptruck-notary` (override with
-`DUMPTRUCK_NOTARY_PROFILE`). Create that profile once:
+still opens without asking Apple's servers. Both go through
+the first notarytool keychain profile that answers: `DUMPTRUCK_NOTARY_PROFILE`
+if set, else `dumptruck-notary`, else `backlot-notary` (the shared MindInMotion
+profile). Create a profile once:
 
 ```sh
 xcrun notarytool store-credentials dumptruck-notary \
@@ -49,10 +54,13 @@ xcrun notarytool store-credentials dumptruck-notary \
 
 Without a Developer ID identity the builder falls back to local signing and
 skips notarization. Check a notarized candidate with
-`python3 tests/bundle_smoke.py --release <dmg>`.
+`DUMPTRUCK_ARRI_APPROVED=1 python3 tests/bundle_smoke.py --release <dmg>`. The
+smoke test checks the ARRI parts only when that flag matches the build, so set
+it for a build made with it.
 
-ARRI decoder bundling still requires vendor approval, and camera-component
-terms need final review. Existing installations of ARRI
+Public releases since v0.5.7-beta bundle ARRI's runtime, built with
+`DUMPTRUCK_ARRI_APPROVED=1` under the permission recorded on 2026-10-12.
+Camera-component terms still need review before each release. Existing installations of ARRI
 Reference Tool and REDline remain usable. The original full FFmpeg ZIP inputs
 are no longer used by this recipe.
 
@@ -83,6 +91,4 @@ HOMEBREW_DEVELOPER=1 \
 ```
 
 The app installs at `$(brew --prefix)/opt/dumptruck/Dumptruck.app`. The formula
-records the engine path so the app can move to Applications. Its current HEAD
-URL points to the private development repository. Update it to the reviewed
-public repository before publishing a tap.
+records the engine path so the app can move to Applications.

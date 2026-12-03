@@ -218,7 +218,17 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
         let crashedQueued = makeJob(label: "CRASHED_QUEUED")
         let crashedPlan = makePlan(label: "CRASHED_QUEUED")
         crashedQueued.launchPlanSnapshot = crashedPlan
-        _ = crashJournal.save(records: [JobJournalRecord(job: crashedQueued, plan: crashedPlan)])
+        // A crash after the copy verified but before the terminal event is
+        // the realistic case on set (sleep, force quit). Live job_done has
+        // already set fullyVerified, so recovery must clear it.
+        let crashedReports = makeJob(label: "CRASHED_REPORTS", phase: .reports)
+        let reportsPlan = makePlan(label: "CRASHED_REPORTS")
+        crashedReports.launchPlanSnapshot = reportsPlan
+        crashedReports.fullyVerified = true
+        crashedReports.filesCopied = 1
+        require(crashJournal.save(records: [JobJournalRecord(job: crashedQueued, plan: crashedPlan),
+                                            JobJournalRecord(job: crashedReports, plan: reportsPlan)]).isSuccess,
+                "crash fixture journal did not save")
 
         let crashModel = AppModel(journal: crashJournal)
         let restoredCrashed = crashModel.jobs.first(where: { $0.label == "CRASHED_QUEUED" })
@@ -238,8 +248,28 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
                 "crashed queued job lacked its never-started message")
         require(restoredCrashed?.messages.contains(where: { $0.text.contains("relaunched before this transfer settled") }) == false,
                 "a never-started queued job was described as an interrupted transfer")
+        // It never had an engine, so no process scan can leave it unresolved.
+        require(crashModel.orphanRecoveryError == nil,
+                "a never-started queued job raised a recovery error")
+        require(restoredCrashed?.unresolvedRecoveryPhase == nil
+                    && restoredCrashed.map(AppModel.mayStillBeWriting) == false,
+                "a never-started queued job was treated as possibly still writing")
         require(restoredCrashed?.launchPlanSnapshot != nil,
                 "crashed job lost its launchPlanSnapshot needed for manual stageRetry")
+        let restoredReports = crashModel.jobs.first(where: { $0.label == "CRASHED_REPORTS" })
+        require(restoredReports != nil, "job crashed during reports was not restored")
+        require(restoredReports?.phase == .failed && restoredReports?.verdict == .failed,
+                "job crashed during reports was not restored as failed")
+        require(restoredReports?.fullyVerified == false && restoredReports?.safeToWipe == false,
+                "job crashed during reports kept a verified or safe flag")
+        require(restoredReports?.wipeBlockers.contains("transfer interrupted before terminal verification") == true,
+                "job crashed during reports did not get the interruption blocker")
+        require(restoredReports?.messages.contains(where: { $0.text.contains("relaunched before this transfer settled") }) == true,
+                "job crashed during reports lacked its interrupted-transfer message")
+        require(restoredReports?.messages.contains(where: { $0.text.contains("Never started") }) == false,
+                "a job that copied files was described as never started")
+        require(restoredReports?.finishedDate == nil && restoredReports?.recoveredAt != nil,
+                "job crashed during reports has the wrong finish or recovery time")
         require(crashModel.queuedJobs.isEmpty,
                 "relaunched model treated crashed jobs as automatically resuming queue")
 
@@ -256,7 +286,7 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
         let legacyModel = AppModel(journal: legacyJournal)
         let restoredLegacy = legacyModel.jobs.first
         require(restoredLegacy?.wipeBlockers
-                    .contains("terminal verification did not authorize wiping") == true,
+                    .contains("terminal verification did not authorize clearing") == true,
                 "settled legacy unsafe job was restored without a wipe blocker")
         require((restoredLegacy?.safeToWipe ?? true)
                     == (restoredLegacy?.wipeBlockers.isEmpty ?? false),
@@ -343,15 +373,20 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
         drainModel.resumeDispatch()
         require(pausable.phase == .starting, "the stand-in engine launched: \(pausable.phase)")
         require(!drainModel.canPause(pausable), "nothing to pause before bytes move")
-        drainModel.pause(job: pausable)
+        require(!drainModel.pause(job: pausable), "Pause before the copy phase reported success")
         require(!pausable.isPaused, "Pause before the copy phase does nothing")
+        require(drainModel.pauseBlockedReason(pausable)?.contains("only while files are copying") == true,
+                "a disabled Pause gave no reason: \(String(describing: drainModel.pauseBlockedReason(pausable)))")
         pausable.phase = .copying   // what the engine's first copy event does
         require(drainModel.canPause(pausable), "a copying transfer can be paused")
         guard let pid = drainModel.enginePID(for: pausable) else {
             fatalError("the stand-in engine process was not found")
         }
+        require(drainModel.pauseBlockedReason(pausable) == nil, "a pausable job had a Pause refusal")
         drainModel.pause(job: pausable)
         require(pausable.isPaused && pausable.isRunning, "the job is paused and still in flight")
+        require(drainModel.pauseRefusals[pausable.id] == nil, "a working Pause left a refusal")
+        require(drainModel.pauseBlockedReason(pausable) == "Already paused.", "a paused job's Pause reason")
         require(processState(pid).hasPrefix("T"), "the engine process is stopped: \(processState(pid))")
         require(!drainModel.canPause(pausable) && drainModel.pausedJobs.map(\.id) == [pausable.id],
                 "a paused job is listed as paused, not pausable")

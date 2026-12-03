@@ -62,6 +62,26 @@ requireThrows({ _ = try ExistingVerificationProtocolParser.parseLine(
     Data("{\"event\":\"verify_done\",\"passed\":0,\"failed\":[],\"missing\":[],\"new\":[],\"unverifiable\":[],\"chain_problems\":[],\"seconds\":0,\"protocol\":3,\"f_nocache\":false,\"report_paths\":[\"/tmp/../etc/passwd\"]}".utf8)) },
               "non-canonical emitted path was accepted")
 
+// A badly damaged card sends only the first part of each long list plus the
+// true totals. The totals must carry through, and can never undercount a list.
+let shortened = try ExistingVerificationProtocolParser.parseLine(Data("""
+{"event":"verify_done","passed":5,"failed":[],"missing":["A.dng","B.dng"],"new":[],"unverifiable":[],"chain_problems":[],"seconds":1,"protocol":3,"f_nocache":true,"failed_count":0,"missing_count":30000,"new_count":0,"unverifiable_count":0,"chain_problems_count":0}
+""".utf8))
+require(shortened.missing.count == 2 && shortened.missingCount == 30000,
+        "missing total was not kept")
+require(!shortened.isClean && shortened.issueCount == 30000,
+        "a shortened list with a large total read as clean or undercounted")
+let countOnly = ExistingVerificationSummary(
+    passed: 0, failed: [], missing: [], new: [], unverifiable: [],
+    chainProblems: [], seconds: 0, failedCount: 7)
+require(!countOnly.isClean, "a failure total with an empty list read as clean")
+let roundTrip = try JSONDecoder().decode(ExistingVerificationSummary.self,
+                                         from: JSONEncoder().encode(shortened))
+require(roundTrip == shortened, "totals were lost on a save and reload")
+requireThrows({ _ = try ExistingVerificationProtocolParser.parseLine(Data("""
+{"event":"verify_done","passed":0,"failed":["A.mov","B.mov"],"missing":[],"new":[],"unverifiable":[],"chain_problems":[],"seconds":0,"protocol":3,"f_nocache":false,"failed_count":1}
+""".utf8)) }, "a total smaller than its list was accepted")
+
 var truncated = ExistingVerificationJSONStream()
 try truncated.append(Data(cleanJSON.prefix(30)))
 requireThrows({ _ = try truncated.finish() }, "truncated JSON line was accepted")
@@ -96,7 +116,35 @@ switch ExistingVerificationEvaluator.settle(exitStatus: 0, cancelled: false,
                                              protocolError: nil,
                                              summary: dirty, stderr: "") {
 case .verified: fatalError("dirty summary was upgraded to verified")
-case let .failed(reason, _): require(reason.contains("custody problems"), "dirty reason lost")
+case let .failed(reason, _): require(reason.contains("1 failed checksum"), "dirty reason lost: \(reason)")
+}
+// The engine exits 1 whenever it finds damage; the headline must report the
+// damage, not call the check itself untrusted.
+switch ExistingVerificationEvaluator.settle(exitStatus: 1, cancelled: false,
+                                             protocolError: nil,
+                                             summary: dirty, stderr: "") {
+case .verified: fatalError("dirty nonzero summary was upgraded to verified")
+case let .failed(reason, _):
+    require(reason.contains("1 failed checksum") && reason.contains("1 file not in the checksum list")
+            && !reason.contains("not trusted") && !reason.contains("status 1"),
+            "damage found on exit 1 read as an untrusted check: \(reason)")
+}
+let newOnly = ExistingVerificationSummary(
+    passed: 2, failed: [], missing: [], new: ["new.txt", "b.txt"],
+    unverifiable: [], chainProblems: [], seconds: 2)
+switch ExistingVerificationEvaluator.settle(exitStatus: 1, cancelled: false,
+                                             protocolError: nil,
+                                             summary: newOnly, stderr: "") {
+case .verified: fatalError("new-file-only summary was upgraded to verified")
+case let .failed(reason, _):
+    require(reason.contains("2 files not in the checksum list") && !reason.contains("failed")
+            && reason.contains("incomplete"), "new-file-only reason: \(reason)")
+}
+switch ExistingVerificationEvaluator.settle(exitStatus: 0, cancelled: false,
+                                             protocolError: "bad frame",
+                                             summary: nil, stderr: "") {
+case .verified: fatalError("protocol error was upgraded to verified")
+case let .failed(reason, _): require(reason.contains("not trusted"), "protocol error lost its warning")
 }
 switch ExistingVerificationEvaluator.settle(exitStatus: 0, cancelled: true,
                                              protocolError: nil,
@@ -110,6 +158,49 @@ switch ExistingVerificationEvaluator.settle(exitStatus: 1, cancelled: false,
 case .verified: fatalError("nonzero verification was upgraded to verified")
 case let .failed(reason, _): require(reason.contains("status 1"), "exit status was lost")
 }
+// A drive or parent folder asks for a card folder instead of reading as
+// broken custody; it still never verifies.
+let parentFolder = ExistingVerificationSummary(
+    passed: 0, failed: [], missing: [], new: [], unverifiable: [],
+    chainProblems: ["no ascmhl/ generations found",
+                    "this folder holds card folders (A001); choose one card folder to verify"],
+    seconds: 0)
+switch ExistingVerificationEvaluator.settle(exitStatus: 1, cancelled: false,
+                                             protocolError: nil,
+                                             summary: parentFolder, stderr: "") {
+case .verified: fatalError("a parent folder was upgraded to verified")
+case let .failed(reason, _):
+    require(reason.contains("choose one card folder") && reason.contains("(A001)"),
+            "parent folder reason did not name the card folders: \(reason)")
+}
+let noHistoryFolder = ExistingVerificationSummary(
+    passed: 0, failed: [], missing: [], new: [], unverifiable: [],
+    chainProblems: ["no ascmhl/ generations found"], seconds: 0)
+switch ExistingVerificationEvaluator.settle(exitStatus: 1, cancelled: false,
+                                             protocolError: nil,
+                                             summary: noHistoryFolder, stderr: "") {
+case .verified: fatalError("a folder with no history was upgraded to verified")
+case let .failed(reason, _):
+    require(reason.contains("Choose a card folder"), "no-history reason lost: \(reason)")
+}
+
+// Only a trusted clean result, or damage, may go on the job card.
+func cardSummary(exit: Int32, cancelled: Bool,
+                 _ summary: ExistingVerificationSummary) -> ExistingVerificationSummary? {
+    ExistingVerificationEvaluator.settle(exitStatus: exit, cancelled: cancelled,
+                                         protocolError: nil, summary: summary,
+                                         stderr: "").cardSummary
+}
+require(cardSummary(exit: 1, cancelled: false, clean) == nil,
+        "a clean summary with a nonzero exit reached the card")
+require(cardSummary(exit: 0, cancelled: true, clean) == nil,
+        "a clean summary from a cancelled run reached the card")
+require(cardSummary(exit: 1, cancelled: false, dirty) == dirty,
+        "damage from a nonzero exit did not reach the card")
+require(cardSummary(exit: 0, cancelled: true, dirty) == dirty,
+        "damage from a cancelled run did not reach the card")
+require(cardSummary(exit: 0, cancelled: false, clean) == clean,
+        "a trusted clean result did not reach the card")
 
 // This secondary engine surface must follow the same standalone-repo bundle
 // walk as the main transfer model. A hardcoded former workspace path makes

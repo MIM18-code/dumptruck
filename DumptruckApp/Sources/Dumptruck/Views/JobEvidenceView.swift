@@ -19,6 +19,9 @@ struct JobEvidenceView: View {
     @State private var filterOutcome = "all"
     @State private var quickLookURL: URL?
     @State private var copiedChecksumPath: String?
+    @State private var copiedArtifactPath: String?
+    /// Short confirmation beside the footer copy buttons.
+    @State private var copyNote: String?
     @State private var sortOrder: [KeyPathComparator<FileChecksumRecord>] = [
         KeyPathComparator(\FileChecksumRecord.path)
     ]
@@ -33,6 +36,9 @@ struct JobEvidenceView: View {
         VStack(alignment: .leading, spacing: 14) {
             header
             safetyDisclaimer
+            if !job.wipeBlockers.isEmpty {
+                blockersSection
+            }
             artifactsSection
 
             switch loadResult {
@@ -65,9 +71,17 @@ struct JobEvidenceView: View {
         .onAppear {
             loadEvidence()
         }
-        .onChange(of: searchQuery) { _, _ in recomputeShown() }
+        // Typing waits for a pause so a 60k-row receipt is not re-filtered and
+        // re-sorted on every key; clearing the box updates at once.
+        .task(id: searchQuery) {
+            if !searchQuery.isEmpty { try? await Task.sleep(for: .milliseconds(250)) }
+            guard !Task.isCancelled else { return }
+            recomputeShown()
+        }
         .onChange(of: filterOutcome) { _, _ in recomputeShown() }
         .onChange(of: sortOrder) { _, _ in recomputeShown() }
+        // Evidence opened mid-copy loads before the receipt exists.
+        .onChange(of: job.isRunning) { _, running in if !running { loadEvidence() } }
     }
 
     /// Tallest the sheet may be and still clear the title bar and a
@@ -94,8 +108,9 @@ struct JobEvidenceView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            VerdictBadge(verdict: job.verdict, phaseText: job.phase.rawValue,
+            VerdictBadge(verdict: job.verdict, phaseText: job.phase.displayName,
                          authorityWithdrawn: job.destinationAuthorityWithdrawn != nil,
+                         copyChanged: job.safeWithdrawnByCopyChange,
                              needsAttention: job.verifiedNeedsAttention,
                          stopped: job.stoppedByOperator)
         }
@@ -107,10 +122,10 @@ struct JobEvidenceView: View {
                 .foregroundStyle(Semantics.destinationText)
                 .font(.body)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Recorded evidence (receipt is not cryptographically sealed)")
+                Text("A record of what was copied, not permission to clear the card")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Semantics.destinationText)
-                Text("Recorded checksums are useful copy evidence, but this unsigned receipt is not a source-wipe or eject authority. Only the current Job verdict and engine protocol can establish that safety.")
+                Text("These checksums show what this run copied and checked. The receipt is a plain file that anyone could edit, so it does not decide whether the card can be cleared or ejected. The verdict on the job card does.")
                     .font(Typo.safety)
                     .foregroundStyle(.secondary)
             }
@@ -121,10 +136,28 @@ struct JobEvidenceView: View {
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Semantics.destination.opacity(0.25)))
     }
 
+    /// The reasons behind the History row's note, in plain words. Serious
+    /// ones in amber, routine ones quiet, as on the workbench.
+    private var blockersSection: some View {
+        GroupBox("Why this card can't be cleared") {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(job.wipeBlockers, id: \.self) { b in
+                    Text(Job.plainWipeBlocker(b))
+                        .font(Typo.safety)
+                        .foregroundStyle(Job.isRoutineWipeBlocker(b) ? AnyShapeStyle(.secondary)
+                                                                   : AnyShapeStyle(Semantics.warningText))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(4)
+        }
+    }
+
     // MARK: - Artifacts & Finder Actions
 
     private var artifactsSection: some View {
-        GroupBox("Emitted artifacts & locations") {
+        GroupBox("Reports and checksum lists") {
           ScrollView {
             VStack(alignment: .leading, spacing: 8) {
                 // Emitted Reports
@@ -242,12 +275,18 @@ struct JobEvidenceView: View {
 
             Button {
                 FinderEvidenceActions.copyToPasteboard(path)
+                copiedArtifactPath = path
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    if copiedArtifactPath == path { copiedArtifactPath = nil }
+                }
             } label: {
-                Image(systemName: "doc.on.doc")
+                Image(systemName: copiedArtifactPath == path ? "checkmark" : "doc.on.doc")
                     .imageScale(.small)
+                    .foregroundStyle(copiedArtifactPath == path ? Semantics.successText : .secondary)
             }
             .buttonStyle(HoverHighlightButtonStyle())
             .help("Copy path to clipboard")
+            .accessibilityLabel(copiedArtifactPath == path ? "Path copied" : "Copy path")
         }
     }
 
@@ -272,15 +311,16 @@ struct JobEvidenceView: View {
                     Text("All (\(evidence.files.count))").tag("all")
                     Text("Verified").tag("verified")
                     Text("Skipped").tag("skipped")
+                    Text("Size-only").tag("size-only")
                     Text("Failed").tag("failed")
                 }
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 260)
+                .frame(maxWidth: 340)
 
                 Spacer()
 
                 if evidence.isTruncated {
-                    Text("Showing first \(evidence.files.count) of \(evidence.totalFilesInReceipt) files")
+                    Text("Showing first \(evidence.files.count.formatted()) of \(evidence.totalFilesInReceipt.formatted()) files")
                         .font(Typo.safety)
                         .foregroundStyle(Semantics.warningText)
                 } else {
@@ -306,7 +346,8 @@ struct JobEvidenceView: View {
     }
 
     private func filteredFiles(_ files: [FileChecksumRecord]) -> [FileChecksumRecord] {
-        files.filter { item in
+        let query = searchQuery.lowercased()
+        return files.filter { item in
             if filterOutcome != "all" && item.outcome != filterOutcome {
                 // "Failed" matches the DISPLAY group, driven by the same rank
                 // the Status badge and sort use — so an "unknown" outcome that
@@ -318,8 +359,7 @@ struct JobEvidenceView: View {
                     return false
                 }
             }
-            if searchQuery.isEmpty { return true }
-            let query = searchQuery.lowercased()
+            if query.isEmpty { return true }
             if item.path.lowercased().contains(query) { return true }
             if item.hashes.values.contains(where: { $0.lowercased().contains(query) }) { return true }
             return false
@@ -438,23 +478,48 @@ struct JobEvidenceView: View {
 
     // MARK: - Failure State
 
+    @ViewBuilder
     private func failureView(_ error: ReceiptParseError) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("Receipt evidence unavailable or malformed", systemImage: "exclamationmark.octagon.fill")
-                .font(.headline.weight(.semibold))
-                .foregroundStyle(Semantics.dangerText)
-            Text(error.localizedDescription)
-                .font(Typo.safetyBody)
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-            Text("No checksums are displayed because the engine receipt cannot be verified safely.")
-                .font(Typo.safety)
-                .foregroundStyle(Semantics.warningText)
+        if case .fileNotFound = error {
+            missingReceiptView
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Receipt evidence unavailable or malformed", systemImage: "exclamationmark.octagon.fill")
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(Semantics.dangerText)
+                Text(error.localizedDescription)
+                    .font(Typo.safetyBody)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                Text("Checksums are hidden because this receipt didn't pass Dumptruck's checks.")
+                    .font(Typo.safety)
+                    .foregroundStyle(Semantics.warningText)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Semantics.danger.opacity(Semantics.wash), in: .rect(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Semantics.danger.opacity(0.35)))
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Semantics.danger.opacity(Semantics.wash), in: .rect(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Semantics.danger.opacity(0.35)))
+    }
+
+    /// A missing receipt is usually a running copy or an ejected backup
+    /// drive, not damage, so it gets a neutral note instead of the red state.
+    private var missingReceiptView: some View {
+        let dests = job.destinations.isEmpty ? job.laneRoots : job.destinations
+        let message: String
+        if job.isRunning {
+            message = "Checksums appear here when this copy finishes."
+        } else if dests.contains(where: { !FinderEvidenceActions.isSafeExistingPath($0) }) {
+            message = "The receipt is saved on the backup drives and at least one isn't connected. Connect a drive listed above and open Evidence again."
+        } else {
+            message = "No receipt file was found for this job. A copy that failed or was refused before finishing may not have one."
+        }
+        return Label(message, systemImage: "externaldrive.badge.questionmark")
+            .font(Typo.safetyBody)
+            .foregroundStyle(.secondary)
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary, in: .rect(cornerRadius: 8))
     }
 
     // MARK: - Footer
@@ -463,7 +528,13 @@ struct JobEvidenceView: View {
         HStack {
             if case let .success(evidence) = loadResult {
                 Button("Copy All Checksums") {
-                    copyAllChecksums(evidence)
+                    let counts = copyAllChecksums(evidence)
+                    let noun = counts.copied == 1 ? "checksum" : "checksums"
+                    var note = "Copied \(counts.copied) \(noun)"
+                    if counts.missing > 0 {
+                        note += counts.missing == 1 ? "; 1 file has none" : "; \(counts.missing) files have none"
+                    }
+                    showCopyNote(note)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -471,9 +542,16 @@ struct JobEvidenceView: View {
 
                 Button("Copy Receipt Path") {
                     FinderEvidenceActions.copyToPasteboard(evidence.receiptFilePath)
+                    showCopyNote("Receipt path copied")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+
+                if let copyNote {
+                    Label(copyNote, systemImage: "checkmark")
+                        .font(Typo.safety)
+                        .foregroundStyle(Semantics.successText)
+                }
             }
 
             Spacer()
@@ -487,7 +565,9 @@ struct JobEvidenceView: View {
         .padding(.top, 4)
     }
 
-    private func copyAllChecksums(_ evidence: JobReceiptEvidence) {
+    /// Returns how many checksums were copied and how many files had none,
+    /// so the footer can say when skipped or size-only files were left out.
+    private func copyAllChecksums(_ evidence: JobReceiptEvidence) -> (copied: Int, missing: Int) {
         // Copy in the order the table displays (still ALL files, unfiltered).
         let lines = evidence.files.sorted(using: displayComparators).compactMap { file -> String? in
             guard let checksum = file.primaryChecksum else { return nil }
@@ -495,6 +575,15 @@ struct JobEvidenceView: View {
         }
         let text = lines.joined(separator: "\n")
         FinderEvidenceActions.copyToPasteboard(text)
+        return (lines.count, evidence.files.count - lines.count)
+    }
+
+    private func showCopyNote(_ note: String) {
+        copyNote = note
+        AccessibilityNotification.Announcement(note).post()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+            if copyNote == note { copyNote = nil }
+        }
     }
 
     private func loadEvidence() {

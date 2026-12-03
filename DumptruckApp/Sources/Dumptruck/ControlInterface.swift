@@ -259,8 +259,8 @@ final class AppControl {
                 return relative != nil && relative == model.destinationFolderRelativePath
             }
         guard landed else {
-            return refused("\(model.endpointDisplayName(path)) overlaps a destination already "
-                + "staged, so the destinations did not change.", ["bench": bench(model)])
+            return refused(AppModel.destinationOverlapReason(model.endpointDisplayName(path)),
+                           ["bench": bench(model)])
         }
         return ok("Added \(model.endpointDisplayName(path)) as a destination.",
                   ["bench": bench(model, landing: true)])
@@ -372,13 +372,21 @@ final class AppControl {
 
     private func start(_ model: AppModel, _ request: [String: Any]) -> [String: Any] {
         // `start --wait` presses again while the card is read; if someone
-        // staged another card meanwhile, that press is not for this one.
-        // The session id, not the path: a different card mounted at the same
-        // path is a new session.
+        // staged another card or other destinations meanwhile, that press is
+        // not for this bench. The session id, not the path: a different card
+        // mounted at the same path is a new session. The label is not pinned,
+        // because the card read fills it in.
         if let expected = request["expectSession"] as? String,
            model.sourceAssignmentID?.uuidString != expected {
             return refused("The staged card changed since Start was first pressed.",
                            ["bench": bench(model)])
+        }
+        if let dests = request["expectDestinations"] as? [String],
+           dests != model.destinationPaths
+            || (request["expectMirrorFolder"] as? String ?? "") != model.destinationFolderRelativePath
+            || (request["expectExtraFolders"] as? [String] ?? []) != model.exactDestinationRoots {
+            return refused("The destinations changed since Start was first pressed. "
+                + "Check them and press Start again.", ["bench": bench(model)])
         }
         // `start --verify fast|full`: this press only. The saved Verification
         // setting is not touched.
@@ -460,13 +468,16 @@ final class AppControl {
         if job.stopRequested {
             return ok("\(job.label) is already stopping.", ["job": self.job(model, job)])
         }
-        // The window asks "Stop copying …?" first. This is that question.
+        // The window asks "Stop …?" first. This is that question.
         guard flag(request, "confirm") else {
             let consequence = job.phase == .queued
                 ? "It has not started; stopping takes it off the queue."
+                : (job.phase == .reports && job.sawAttestation)
+                ? "The copy is finished and checked. Stopping now skips the report and "
+                    + "ends \(VerdictBadge.stoppedLine)."
                 : "It ends \(VerdictBadge.stoppedLine). Everything already verified stays on "
                     + "the drives; the rest of the card needs another run."
-            return refused("Stop copying \(job.label)? \(consequence) Pass confirm "
+            return refused("Stop \(job.label)? \(consequence) Pass confirm "
                 + "(dumptruck-ctl stop … --confirm) to stop it.",
                 ["needs": "confirm", "job": self.job(model, job)])
         }
@@ -493,7 +504,7 @@ final class AppControl {
                            ["job": self.job(model, job)])
         }
         if job.launchPlanSnapshot == nil {
-            return refused("This older job has no frozen plan to retry safely",
+            return refused("This job is too old to retry automatically. Pick the card and destinations again and press Start.",
                            ["job": self.job(model, job)])
         }
         guard model.stageRetry(job) else {
@@ -532,7 +543,11 @@ final class AppControl {
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
         if model.ejectingVolumePaths.contains(volume.path) {
-            return ok("Eject of \(volume.name) is still running after 60 seconds.")
+            // Not ok: a script reading exit 0 as done would tell someone to
+            // pull a drive that is still mounted.
+            return refused("Eject of \(volume.name) is still running after 60 seconds and has not "
+                + "finished. Leave it connected until status no longer lists it.",
+                ["pending": true, "eject": ejectDetails(model, volume)])
         }
         // lastEjectError is shared by every eject; the mount list, which
         // the eject's own completion refreshed, is the answer.
@@ -662,6 +677,7 @@ final class AppControl {
         ]
         if let error = model.journalError { app["journalError"] = error }
         if let error = model.lastSetupError { app["lastSetupError"] = error }
+        if let notice = model.destinationsRemovedNotice { app["destinationsRemovedNotice"] = notice }
         if let error = model.lastEjectError { app["lastEjectError"] = error }
         if let error = model.engineConfigurationError { app["engineError"] = error }
         return [
@@ -737,7 +753,7 @@ final class AppControl {
             "filesSkipped": job.filesSkipped,
             "filesFailed": job.filesFailed,
             "verdict": Self.verdictKey(job),
-            "needsAttention": job.verifiedNeedsAttention,
+            "needsAttention": job.verifiedNeedsAttention || job.safeWithdrawnByCopyChange,
             "verdictLine": Self.badgeLine(job),
             "stopped": job.stoppedByOperator,
             "fullyVerified": job.fullyVerified,
@@ -851,7 +867,7 @@ final class AppControl {
 
     /// The words on the job's verdict badge, STOPPED included.
     static func badgeLine(_ job: Job) -> String {
-        job.stoppedByOperator ? VerdictBadge.stoppedLine : job.verdictLine
+        job.displayVerdictLine
     }
 
     nonisolated static func phaseKey(_ phase: JobPhase) -> String {

@@ -118,6 +118,46 @@ require(protocolJob.acceptAttestation(safe: false, blockers: ["one device"]),
         "valid unsafe attestation was rejected")
 require(!protocolJob.acceptTerminal(ok: true, fullyVerified: true, safeToWipe: true),
         "contradictory terminal event upgraded an unsafe attestation")
+// The control: a verified run that is not safe to clear is a normal outcome.
+require(protocolJob.acceptTerminal(ok: true, fullyVerified: true, safeToWipe: false),
+        "a verified unsafe terminal matching its attestation was rejected")
+
+// Every other contradictory or incomplete frame must also be refused, so a
+// skewed engine can never paint SAFE TO CLEAR. Fresh jobs keep cases apart.
+func protoJob() -> Job { Job(label: "CARD", sourcePath: "/source", destinations: ["/dest"]) }
+require(!protoJob().acceptAttestation(safe: true, blockers: ["x"]),
+        "safe attestation with blockers was accepted")
+require(!protoJob().acceptAttestation(safe: false, blockers: []),
+        "unsafe attestation without blockers was accepted")
+require(!protoJob().acceptTerminal(ok: false, fullyVerified: true, safeToWipe: true),
+        "safe terminal with ok=false was accepted")
+require(!protoJob().acceptTerminal(ok: true, fullyVerified: false, safeToWipe: true),
+        "safe terminal with fully_verified=false was accepted")
+// Protocol order only: an ok terminal must follow an attestation.
+require(!protoJob().acceptTerminal(ok: true, fullyVerified: true, safeToWipe: false),
+        "an ok terminal without attestation was accepted")
+require(!protoJob().acceptTerminal(ok: true, fullyVerified: true, safeToWipe: true),
+        "a safe terminal without attestation was accepted")
+let attestedSafe = protoJob()
+require(attestedSafe.acceptAttestation(safe: true, blockers: []),
+        "setup: safe attestation was rejected")
+require(!attestedSafe.acceptTerminal(ok: true, fullyVerified: true, safeToWipe: false),
+        "terminal safe=false contradicting a safe attestation was accepted")
+require(!attestedSafe.sawOffloadComplete && attestedSafe.pendingSafeToWipe == nil,
+        "a rejected terminal still marked the job complete")
+let decodeJob = protoJob()
+require(!AppModel.apply(event: ["event": "attestation", "safe_to_wipe_source": true], to: decodeJob),
+        "attestation without safe_to_wipe_blockers was accepted")
+require(!AppModel.apply(event: ["event": "attestation", "safe_to_wipe_source": false,
+                                "safe_to_wipe_blockers": "one device"], to: decodeJob),
+        "attestation with string blockers was accepted")
+require(!decodeJob.sawAttestation && decodeJob.wipeBlockers.isEmpty,
+        "a rejected attestation partly applied")
+require(!AppModel.apply(event: ["event": "offload_complete", "ok": false,
+                                "safe_to_wipe_source": false], to: decodeJob),
+        "offload_complete without fully_verified was accepted")
+require(!decodeJob.sawOffloadComplete && decodeJob.pendingSafeToWipe == nil,
+        "a rejected offload_complete partly applied")
 
 // A verdict belongs to one staging session, not to a reusable mount path.
 // Remounting the same card after recording more footage must not resurrect the
@@ -172,6 +212,19 @@ require(sourceMutationJob.verdict == .failed,
         "terminal success upgraded a source that changed after Start")
 require(!sourceMutationJob.safeToWipe && !sourceMutationJob.fullyVerified,
         "source mutation left an eject-authorizing Boolean set")
+// A report already on the drives keeps its earlier verdict, so the job says so
+// once; a job with no report written gets no such warning.
+sourceMutationJob.warnIfReportPredatesSourceMutation()
+require(!sourceMutationJob.messages.contains { $0.text == Job.staleReportWarning },
+        "a job with no report on the drives warned about a stale report")
+sourceMutationJob.reportPaths = ["/dest/CARD/report.html"]
+sourceMutationJob.warnIfReportPredatesSourceMutation()
+sourceMutationJob.warnIfReportPredatesSourceMutation()
+require(sourceMutationJob.messages.filter { $0.text == Job.staleReportWarning
+            && $0.severity == .warning }.count == 1,
+        "a report written before the card changed must be named stale exactly once")
+require(sourceMutationJob.verdict == .failed && !sourceMutationJob.safeToWipe,
+        "the stale-report warning changed the verdict")
 
 // A terminal verdict that cannot cross the durable journal boundary is not
 // wipe authority. Every published and pending safety bit must be revoked
@@ -193,6 +246,118 @@ require(journalFailureJob.pendingTerminalOk == false
             && journalFailureJob.pendingFullyVerified == false
             && journalFailureJob.pendingSafeToWipe == false,
         "journal failure left a pending terminal upgrade available")
+
+// The exit status is the last gate before a pending SAFE is published. Drive
+// the real settle code, one fresh job per case, so a reordered branch fails here.
+@MainActor
+func settleReadyJob() -> Job {
+    let job = Job(label: "CARD", sourcePath: "/source", destinations: ["/dest"])
+    job.sawEngineHello = true
+    job.engineProtocolOK = true
+    require(job.acceptAttestation(safe: true, blockers: []), "setup: settle attestation was rejected")
+    require(job.acceptTerminal(ok: true, fullyVerified: true, safeToWipe: true),
+            "setup: settle terminal event was rejected")
+    return job
+}
+@MainActor
+func messageText(_ job: Job) -> String { job.messages.map(\.text).joined(separator: "\n") }
+let cleanExit = settleReadyJob()
+require(AppModel.settleTermination(cleanExit, exitStatus: 0, uncaughtSignal: false,
+                                   streamFailed: false, stderr: ""),
+        "a clean complete exit did not ask to open the report")
+require(cleanExit.verdict == .safeToWipe && cleanExit.phase == .done,
+        "a clean complete exit did not publish the pending SAFE")
+let nonzeroExit = settleReadyJob()
+require(!AppModel.settleTermination(nonzeroExit, exitStatus: 1, uncaughtSignal: false,
+                                    streamFailed: false, stderr: ""),
+        "a nonzero exit asked to open the report")
+require(nonzeroExit.phase == .failed && nonzeroExit.verdict != .safeToWipe
+            && !nonzeroExit.safeToWipe && !nonzeroExit.fullyVerified,
+        "a nonzero exit after a SAFE terminal left SAFE standing")
+let brokenStream = settleReadyJob()
+AppModel.settleTermination(brokenStream, exitStatus: 0, uncaughtSignal: false,
+                           streamFailed: true, stderr: "")
+require(brokenStream.phase == .failed && !brokenStream.safeToWipe,
+        "an oversized protocol line with exit 0 left SAFE standing")
+let stoppedRace = settleReadyJob()
+stoppedRace.stopRequested = true
+AppModel.settleTermination(stoppedRace, exitStatus: 0, uncaughtSignal: false,
+                           streamFailed: false, stderr: "")
+require(stoppedRace.phase == .failed && !stoppedRace.safeToWipe
+            && messageText(stoppedRace).contains(Job.stoppedMessage),
+        "a Stop racing a clean finish was upgraded to SAFE")
+let noHello = settleReadyJob()
+noHello.sawEngineHello = false
+AppModel.settleTermination(noHello, exitStatus: 0, uncaughtSignal: false,
+                           streamFailed: false, stderr: "")
+require(noHello.phase == .failed && !noHello.safeToWipe,
+        "exit 0 without the handshake published SAFE")
+let noTerminal = Job(label: "CARD", sourcePath: "/source", destinations: ["/dest"])
+noTerminal.sawEngineHello = true
+noTerminal.engineProtocolOK = true
+require(noTerminal.acceptAttestation(safe: true, blockers: []),
+        "setup: no-terminal attestation was rejected")
+AppModel.settleTermination(noTerminal, exitStatus: 0, uncaughtSignal: false,
+                           streamFailed: false, stderr: "")
+require(noTerminal.phase == .failed && !noTerminal.safeToWipe
+            && messageText(noTerminal).contains("without its terminal event"),
+        "exit 0 without the terminal event did not fail with its reason")
+let refusedJob = Job(label: "CARD", sourcePath: "/source", destinations: ["/dest"])
+refusedJob.phase = .refused
+AppModel.settleTermination(refusedJob, exitStatus: 1, uncaughtSignal: false,
+                           streamFailed: false, stderr: "")
+require(refusedJob.phase == .refused, "a nonzero exit turned a refused job into failed")
+
+// Stream framing: what is wrong with a line decides whether the engine is ended.
+@MainActor
+func framing(_ parsed: [String: Any]?, _ job: Job) -> (applied: Bool, terminate: Bool) {
+    switch AppModel.applyFraming(parsed, to: job) {
+    case .proceed: return (true, false)
+    case .stop(let terminate): return (false, terminate)
+    }
+}
+let hello: [String: Any] = ["event": "engine_hello", "protocol": EngineContract.protocolVersion]
+let malformed = Job(label: "CARD", sourcePath: "/source", destinations: ["/dest"])
+let malformedResult = framing(nil, malformed)
+require(!malformedResult.applied && malformedResult.terminate
+            && !malformed.engineProtocolOK && malformed.errorCount == 1,
+        "a malformed line was not a protocol violation")
+let goodHello = Job(label: "CARD", sourcePath: "/source", destinations: ["/dest"])
+let goodHelloResult = framing(hello, goodHello)
+require(!goodHelloResult.applied && !goodHelloResult.terminate
+            && goodHello.sawEngineHello && goodHello.engineProtocolOK && goodHello.errorCount == 0,
+        "a good handshake was not accepted")
+let progressAfterHello = framing(["event": "file_progress", "path": "a.mov", "done": 1], goodHello)
+require(progressAfterHello.applied && !progressAfterHello.terminate,
+        "an event after a good handshake was not passed on")
+let repeatResult = framing(hello, goodHello)
+require(!repeatResult.applied && repeatResult.terminate && !goodHello.engineProtocolOK,
+        "a repeated handshake was accepted")
+let oldHello = Job(label: "CARD", sourcePath: "/source", destinations: ["/dest"])
+let oldHelloResult = framing(["event": "engine_hello",
+                              "protocol": EngineContract.protocolVersion - 1], oldHello)
+require(!oldHelloResult.applied && oldHelloResult.terminate
+            && oldHello.sawEngineHello && !oldHello.engineProtocolOK,
+        "a handshake with the wrong protocol was accepted")
+let earlyData = Job(label: "CARD", sourcePath: "/source", destinations: ["/dest"])
+let earlyResult = framing(["event": "file_progress", "path": "a.mov", "done": 1], earlyData)
+require(!earlyResult.applied && earlyResult.terminate && earlyData.errorCount == 1,
+        "data before the handshake was accepted")
+let oldTerminal = Job(label: "CARD", sourcePath: "/source", destinations: ["/dest"])
+_ = framing(hello, oldTerminal)
+let oldTerminalResult = framing(["event": "offload_complete", "ok": true,
+                                 "protocol": EngineContract.protocolVersion - 1,
+                                 "fully_verified": true, "safe_to_wipe_source": true], oldTerminal)
+require(!oldTerminalResult.applied && oldTerminalResult.terminate && !oldTerminal.engineProtocolOK,
+        "a terminal event with the wrong protocol was accepted")
+let afterTerminal = Job(label: "CARD", sourcePath: "/source", destinations: ["/dest"])
+_ = framing(hello, afterTerminal)
+afterTerminal.sawOffloadComplete = true
+let afterTerminalResult = framing(["event": "file_progress", "path": "a.mov", "done": 1],
+                                  afterTerminal)
+require(!afterTerminalResult.applied && afterTerminalResult.terminate
+            && !afterTerminal.engineProtocolOK,
+        "an event after the terminal event was accepted")
 
 // One nested destination choice is a relative folder projected under every
 // destination anchor, before the standing organization template. It must not
@@ -370,6 +535,25 @@ require(heartbeatEvent.bytesFinished == 0 && heartbeatEvent.copyBytesRead == 0
 require(AppModel.isFileActivityEvent("verify_progress"),
         "verify heartbeats must not refresh global controls per event")
 
+// A clip saved beside a same-named file is read from the card a second time.
+// Those bytes were already counted, but the read is not a stall.
+let besideRead = Job(label: "CARD", sourcePath: "/source", destinations: ["/dest"])
+besideRead.phase = .copying
+besideRead.recordThroughput(0, phase: "copy")
+besideRead.noteFileActivity()
+require(AppModel.apply(event: ["event": "file_progress", "path": "A.mov", "done": 8],
+                       to: besideRead),
+        "first-read file_progress was rejected")
+besideRead.sampleThroughput(at: Date().addingTimeInterval(1))
+require(AppModel.apply(event: ["event": "file_progress", "path": "A.mov", "done": 4],
+                       to: besideRead),
+        "second-read file_progress was rejected")
+besideRead.sampleThroughput(at: Date().addingTimeInterval(2))
+require(besideRead.stallSeconds == 0 && besideRead.stallObservation == nil,
+        "a second read of a clip saved beside another was reported as a stall")
+require(besideRead.copyBytesRead == 8,
+        "a second read of a clip was counted twice: \(besideRead.copyBytesRead)")
+
 // Throttle advisory: only a SUSTAINED drop below a quarter of the phase's own
 // cumulative average raises it, and a recovered rate clears it.
 let throttled = Job(label: "CARD", sourcePath: "/source", destinations: ["/dest"])
@@ -492,6 +676,24 @@ require(hudModel.dockBadge(activeJobCount: 1) == "!"
         "active-job count erased the outstanding Dock/HUD warning")
 require(hudModel.hudPresenceLine == "\(Job.Verdict.failed.displayLine) · BAD",
         "HUD warning line lost its referent label")
+require(hudModel.hudPresenceTint == Semantics.dangerText, "a real failure must stay red in the HUD")
+
+// A stop the operator chose reads as a stop in the HUD and to VoiceOver,
+// amber like its card; a stop on top of a failed file is still a failure.
+let stoppedHUD = Job(label: "STOP", sourcePath: "/Volumes/STOP", destinations: ["/dest"])
+stoppedHUD.phase = .failed
+stoppedHUD.stopRequested = true
+stoppedHUD.finishedDate = etaT0
+hudModel.jobs = [stoppedHUD]
+require(hudModel.hudPresenceLine == "\(VerdictBadge.stoppedLine) · STOP"
+        && hudModel.hudPresenceTint == Semantics.warningText,
+        "an operator stop read as a failure in the HUD: \(hudModel.hudPresenceLine ?? "nil")")
+require(stoppedHUD.spokenResult == "STOP: stopped, keep card",
+        "an operator stop was announced as \(stoppedHUD.spokenResult)")
+stoppedHUD.filesFailed = 1
+require(hudModel.hudPresenceLine == "\(Job.Verdict.failed.displayLine) · STOP"
+        && hudModel.hudPresenceTint == Semantics.dangerText,
+        "a stop with a failed file must still read as a failure")
 
 // Journal-restored history already fails closed on every action surface;
 // it must not pin a present-tense warning forever either (round-24: a
@@ -560,6 +762,55 @@ require(unverifiedFirst.verdict == .unverified && keepCardRetry.verdict == .veri
         "fixture: unverified then verified-keep-card")
 require(hudModel.settledBadVerdict == nil,
         "a verified retry did not supersede an UNVERIFIED run")
+
+// The HUD tints a bad verdict like the rail does: amber for a stop, an
+// unverified run or a keep-the-card result, red for a plain failure or
+// damage found later.
+let tintStopped = Job(label: "T1", sourcePath: "/Volumes/T1", destinations: ["/dest"])
+tintStopped.phase = .failed
+tintStopped.stopRequested = true
+let tintUnverified = Job(label: "T2", sourcePath: "/Volumes/T2", destinations: ["/dest"])
+tintUnverified.phase = .done
+let tintAttention = Job(label: "T3", sourcePath: "/Volumes/T3", destinations: ["/dest"])
+tintAttention.phase = .done
+tintAttention.fullyVerified = true
+tintAttention.wipeBlockers = ["source tree changed after the initial scan"]
+let tintPlainFail = Job(label: "T4", sourcePath: "/Volumes/T4", destinations: ["/dest"])
+tintPlainFail.phase = .failed
+let tintCustody = Job(label: "T5", sourcePath: "/Volumes/T5", destinations: ["/dest"])
+tintCustody.phase = .done
+tintCustody.fullyVerified = true
+tintCustody.custodyFailures["/dest"] = LaterVerification(
+    date: etaT0, folder: "/dest", passed: 0, failed: 1, missing: 0, new: 0,
+    unverifiable: 0, chainProblems: 0)
+for (job, amber) in [(tintStopped, true), (tintUnverified, true), (tintAttention, true),
+                     (tintPlainFail, false), (tintCustody, false)] {
+    hudModel.jobs = [job]
+    require(hudModel.settledBadVerdictJob === job,
+            "fixture: \(job.label) is the outstanding bad verdict")
+    require(hudModel.hudPresenceTint == (amber ? Semantics.warningText : Semantics.dangerText),
+            "the HUD tint for \(job.label) should be \(amber ? "amber" : "red")")
+}
+
+// The menu bar's ticker follows the model's title and speed without the model
+// publishing: the timer calls tickHUD() once a second.
+let tickJob = Job(label: "TICK", sourcePath: "/Volumes/TICK", destinations: ["/dest"])
+tickJob.phase = .copying
+tickJob.recordThroughput(0, phase: "copy")
+tickJob.noteFileActivity()
+tickJob.recordCopyProgress(path: "A.mov", done: 5_000_000)
+tickJob.recordThroughput(tickJob.copyBytesRead, phase: "copy")
+tickJob.sampleThroughput(at: Date().addingTimeInterval(1.1))
+hudModel.jobs = [tickJob]
+require(tickJob.currentSpeed > 0, "fixture: the ticker job has a speed")
+hudModel.tickHUD()
+require(hudModel.hudTicker.title == hudModel.hudTitle && !hudModel.hudTicker.title.isEmpty
+            && hudModel.hudTicker.speed == hudModel.hudAggregateSpeed,
+        "the menu bar ticker copies the model's title and speed")
+tickJob.phase = .done
+hudModel.tickHUD()
+require(hudModel.hudTicker.title.isEmpty && hudModel.hudTicker.speed == 0,
+        "the menu bar ticker clears when the job ends")
 
 // Engine resolution has four strict tiers: explicit override, a valid embedded
 // Cellar root, bundle walking, and finally the legacy development path. A stale
@@ -879,7 +1130,11 @@ pausing.recordCopyProgress(path: "A.mov", done: 1024 * 1024 * 1024)
 pausing.recordThroughput(pausing.copyBytesRead, phase: "copy", at: t0.addingTimeInterval(10))
 pausing.filesCopied = 1
 require(pausing.copyETASeconds(at: t0.addingTimeInterval(10)) == 20, "20 s left before the pause")
-require(!pausing.isPaused && pausing.activityText == JobPhase.copying.rawValue, "a job starts unpaused")
+require(!pausing.isPaused && pausing.activityText == JobPhase.copying.displayName, "a job starts unpaused")
+// The card shows plain phase words; the stored key stays as it was.
+require(JobPhase.reports.displayName == "Writing checksums and report"
+            && JobPhase(rawValue: "Sealing manifests + report") == .reports,
+        "the reports phase must read plainly and still decode its stored key")
 pausing.markPaused(at: t0.addingTimeInterval(10))
 require(pausing.isPaused && pausing.activityText == "Paused", "the card says Paused")
 require(pausing.isRunning && pausing.phase == .copying, "a paused job is still in flight, in its phase")

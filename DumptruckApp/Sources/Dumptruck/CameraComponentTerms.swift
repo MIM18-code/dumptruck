@@ -148,6 +148,11 @@ struct CameraComponentTermsSheet: View {
                 Spacer()
                 if let text {
                     let digest = CameraComponentTerms.digest(text)
+                    // Reading the terms again must not force a choice.
+                    if status == .accepted || status == .declined {
+                        Button("Close") { dismiss() }
+                            .keyboardShortcut(.cancelAction)
+                    }
                     Button("Don't Use Camera Helpers") {
                         CameraComponentTerms.record(accepted: false, digest: digest)
                         dismiss()

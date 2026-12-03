@@ -26,6 +26,7 @@ static func requireThrows(_ body: () throws -> Void, _ message: String) {
         Self.testRFC4180HeadersAndColumns()
         Self.testSpreadsheetFormulaInjectionNeutralization()
         Self.testStrictPrivacyInvariants()
+        Self.testVerdictColumnMatchesBadge()
         Self.testBoundedTextLimits()
         Self.testDeterministicSortingAndUUIDTieBreak()
         Self.testSafeMetadataSearchAndFilters()
@@ -107,6 +108,21 @@ static func requireThrows(_ body: () throws -> Void, _ message: String) {
 
         // Escaped quotes inside fields should become double quotes ""
         require(csv.contains("\"\"quotes\"\""), "Quotes must be escaped per RFC 4180")
+
+        // The file bytes start with a UTF-8 BOM, then the same CSV text.
+        let data = HistoryExport.generateCSVData(records: [record])
+        require(data.prefix(3) == HistoryExport.utf8BOM, "CSV file must start with a UTF-8 BOM")
+        require(String(decoding: data.dropFirst(3), as: UTF8.self) == csv, "CSV bytes after the BOM must match the text")
+
+        // Timestamps carry the local offset, so their day matches the filename.
+        let stamp = HistoryExport.formatISO8601(finished)
+        let dayFormatter = DateFormatter()
+        dayFormatter.locale = Locale(identifier: "en_US_POSIX")
+        dayFormatter.dateFormat = "yyyy-MM-dd"
+        dayFormatter.timeZone = .current
+        require(stamp.hasPrefix(dayFormatter.string(from: finished)), "Timestamps must use the local day")
+        require(TimeZone.current.secondsFromGMT(for: finished) == 0 || !stamp.hasSuffix("Z"),
+                "Timestamps must carry the local offset, not UTC")
     }
 
     // MARK: - 2. Spreadsheet Formula Injection Neutralization
@@ -201,6 +217,47 @@ static func requireThrows(_ body: () throws -> Void, _ message: String) {
         require(fields[21] == "1", "Wipe blocker count must be exported as 1")
     }
 
+    // The CSV exports live jobs, so its Phase and Verdict match the History row.
+    static func testVerdictColumnMatchesBadge() {
+        print("  Testing CSV verdict column matches the History badge...")
+
+        let stopped = Job(label: "STOPPED_CARD", sourcePath: "/Volumes/S", destinations: ["/Volumes/D"])
+        stopped.phase = .failed
+        stopped.stopRequested = true
+        require(HistoryExport.fields(for: stopped)[8] == VerdictBadge.stoppedLine,
+                "A stopped job must export the STOPPED badge words")
+
+        let recovered = Job(label: "RECOVERED_CARD", sourcePath: "/Volumes/S", destinations: ["/Volumes/D"])
+        recovered.phase = .failed
+        recovered.unresolvedRecoveryPhase = JobPhase.copying.rawValue
+        let recoveredFields = HistoryExport.fields(for: recovered)
+        require(recoveredFields[7] == JobPhase.failed.rawValue,
+                "A restored job must export its shown phase, not the interrupted one")
+        require(recoveredFields[8] == Job.Verdict.failed.displayLine,
+                "A restored job must not export the running verdict")
+
+        let attention = Job(label: "ATTENTION_CARD", sourcePath: "/Volumes/S", destinations: ["/Volumes/D"])
+        attention.phase = .done
+        attention.fullyVerified = true
+        attention.wipeBlockers = ["source changed during copy"]
+        require(HistoryExport.fields(for: attention)[8] == VerdictBadge.attentionLine,
+                "An amber KEEP CARD job must export the attention words")
+
+        // A SAFE card whose copy then changed: the flag agrees with the words.
+        let changed = Job(label: "CHANGED_CARD", sourcePath: "/Volumes/S", destinations: ["/Volumes/D"])
+        changed.phase = .done
+        changed.fullyVerified = true
+        changed.safeToWipe = true
+        require(HistoryExport.fields(for: changed)[9] == "true", "A SAFE job must export safe true")
+        changed.withdrawDestinationAuthority("destination D changed after verification")
+        let changedFields = HistoryExport.fields(for: changed)
+        require(changedFields[8] == VerdictBadge.attentionLine && changedFields[9] == "false",
+                "A withdrawn SAFE must not export safe true: \(changedFields[8]) \(changedFields[9])")
+        require(JobHistoryStatusFilter.failedOrUnverified.matches(job: changed)
+                    && !JobHistoryStatusFilter.safeToWipe.matches(job: changed),
+                "A withdrawn SAFE must sit under Needs Attention, not SAFE TO CLEAR")
+    }
+
     // MARK: - 4. Bounded Text Limits
 
     static func testBoundedTextLimits() {
@@ -286,6 +343,44 @@ static func requireThrows(_ body: () throws -> Void, _ message: String) {
         jobFailed.safeToWipe = false
         jobFailed.finishedDate = now.addingTimeInterval(-3600)
 
+        // A verified card with a non-routine blocker shows the amber KEEP CARD
+        // badge, so Needs Attention must list it and VERIFIED must not.
+        let jobAttention = Job(label: "C003_CARD", sourcePath: "/Volumes/S", destinations: ["/Volumes/D1"], createdDate: now.addingTimeInterval(-1800))
+        jobAttention.phase = .done
+        jobAttention.fullyVerified = true
+        jobAttention.safeToWipe = false
+        jobAttention.wipeBlockers = ["source changed during copy"]
+        jobAttention.finishedDate = now.addingTimeInterval(-1800)
+        require(jobAttention.verifiedNeedsAttention, "C003_CARD must need attention")
+
+        // A verified card whose only blocker is routine stays green under VERIFIED.
+        let jobRoutine = Job(label: "D004_CARD", sourcePath: "/Volumes/S", destinations: ["/Volumes/D1"], createdDate: now.addingTimeInterval(-900))
+        jobRoutine.phase = .done
+        jobRoutine.fullyVerified = true
+        jobRoutine.safeToWipe = false
+        jobRoutine.wipeBlockers = ["picked files: 3 of 10"]
+        jobRoutine.finishedDate = now.addingTimeInterval(-900)
+        require(!jobRoutine.verifiedNeedsAttention, "D004_CARD must stay green")
+
+        let attentionJobs = [jobFailed, jobAttention, jobRoutine]
+        let attentionFiltered = Set(JobHistoryFilterEngine.filterAndSort(jobs: attentionJobs, statusFilter: .failedOrUnverified).map(\.label))
+        require(attentionFiltered == ["B002_CARD", "C003_CARD"], "Needs Attention must include amber KEEP CARD jobs")
+        let verifiedFiltered = Set(JobHistoryFilterEngine.filterAndSort(jobs: attentionJobs, statusFilter: .verifiedOnly).map(\.label))
+        require(verifiedFiltered == ["D004_CARD"], "VERIFIED must exclude amber KEEP CARD jobs")
+        let keepCardSearch = Set(JobHistoryFilterEngine.filterAndSort(jobs: attentionJobs, query: "keep card").map(\.label))
+        require(keepCardSearch.contains("C003_CARD"), "Search for keep card must find amber KEEP CARD jobs")
+        let attentionRecord = JobJournalRecord(job: jobAttention, plan: nil)
+        let routineRecord = JobJournalRecord(job: jobRoutine, plan: nil)
+        require(HistoryExport.needsAttention(attentionRecord), "Record attention must match the job")
+        require(JobHistoryStatusFilter.failedOrUnverified.matches(record: attentionRecord)
+                    && !JobHistoryStatusFilter.verifiedOnly.matches(record: attentionRecord),
+                "Record filter must put amber KEEP CARD under Needs Attention")
+        require(JobHistoryStatusFilter.verifiedOnly.matches(record: routineRecord)
+                    && !JobHistoryStatusFilter.failedOrUnverified.matches(record: routineRecord),
+                "Record filter must keep routine blockers under VERIFIED")
+        require(JobHistoryFilterEngine.matchesSearch(record: attentionRecord, query: "verified · keep card"),
+                "Record search must index the amber verdict line")
+
         let jobs = [jobSafe, jobFailed]
 
         // 1. Search by label
@@ -316,6 +411,22 @@ static func requireThrows(_ body: () throws -> Void, _ message: String) {
         // 6. Filter by date: past 24 hours
         let filteredDate = JobHistoryFilterEngine.filterAndSort(jobs: jobs, dateFilter: .last24Hours, now: now)
         require(filteredDate.count == 2, "Date filter last24Hours failed")
+
+        // 7. Custom range covers both boundary days whole, whatever time the
+        // pickers carry.
+        let cal = Calendar.current
+        let day1 = cal.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 14))!
+        let day2 = cal.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 14))!
+        let early = cal.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 0, minute: 30))!
+        let late = cal.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 23, minute: 30))!
+        let outside = cal.date(from: DateComponents(year: 2026, month: 12, day: 3, hour: 0, minute: 0))!
+        let range = JobHistoryDateFilter.customRange(from: day2, to: day1, calendar: cal)
+        require(JobHistoryDateFilter.custom.matches(date: early, customRange: range, calendar: cal),
+                "Custom range must include the start of the first day")
+        require(JobHistoryDateFilter.custom.matches(date: late, customRange: range, calendar: cal),
+                "Custom range must include the end of the last day")
+        require(!JobHistoryDateFilter.custom.matches(date: outside, customRange: range, calendar: cal),
+                "Custom range must stop at the end of the last day")
     }
 
     // MARK: - 7. Atomic Fresh-File Write & Overwrite Confirmation

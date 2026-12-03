@@ -111,6 +111,22 @@ static func run() throws {
     model.label = "B001"
     require(!model.addExtraDestinationFolder(second, onDrive: anchor),
             "an extra folder needs its drive staged as a destination first")
+    // The rail reads the same-drive set the model stores, so it never
+    // touches the disk while drawing. Two plain folders on one volume are
+    // one copy; removing one clears the set.
+    let sameA = root.appendingPathComponent("SameA").path
+    let sameB = root.appendingPathComponent("SameB").path
+    try fm.createDirectory(atPath: sameA, withIntermediateDirectories: true)
+    try fm.createDirectory(atPath: sameB, withIntermediateDirectories: true)
+    if AppModel.volumeUUID(sameA) != nil {
+        model.destinationPaths = [sameA, sameB]
+        require(model.sameDriveDestinationPaths == [sameA, sameB],
+                "two folders on one volume are flagged as the same drive")
+        model.destinationPaths = [sameA]
+        require(model.sameDriveDestinationPaths.isEmpty,
+                "one destination is never the same drive as another")
+        model.destinationPaths = []
+    }
     model.destinationPaths = [anchor]
     model.destinationFolderRelativePath = "Shoot"
     // The drive's card folder under whatever Organize template is set; a
@@ -123,6 +139,11 @@ static func run() throws {
             "a side-by-side folder on the same drive is accepted: \(model.lastSetupError ?? "")")
     require(model.destinationPaths == [anchor, second] && model.isExtraDestinationFolder(second),
             "the extra folder is staged and marked")
+    // An extra folder on the drive's own volume is deliberate: it raises no
+    // same-drive flag, and it does not make a second anchor for the badge.
+    require(model.sameDriveDestinationPaths.isEmpty
+                && model.destinationAnchorsWithoutExtraFolders == [anchor],
+            "an anchor and its extra folder are not an accidental same-drive pair")
     let rendered = model.effectiveDestinations(model.destinationPaths, forSource: nil)
     require(rendered[0].hasPrefix(mirrored) && rendered[1].hasPrefix(second)
                 && !rendered[1].contains("/Shoot"),
@@ -303,6 +324,9 @@ static func run() throws {
             "a fresh copy's file line")
     require(Job.copyFilesLine(copied: 0, alreadyOffloaded: 0, total: 1) == "0 of 1 file done",
             "singular file line")
+    require(Job.copyFilesLine(copied: 60001, alreadyOffloaded: 0, total: 60001)
+                == "\(60001.formatted()) of \(60001.formatted()) files done",
+            "a large card's file line groups digits")
 
 }
 }

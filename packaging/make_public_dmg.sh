@@ -1,6 +1,8 @@
 #!/bin/bash
 # Build a self-contained local candidate with retained dependency source and notices.
 # DUMPTRUCK_CAMERA_HELPERS=1 includes the private RED and Blackmagic helpers.
+# Adding DUMPTRUCK_ARRI_APPROVED=1 bundles ARRI's runtime; DUMPTRUCK_ARRI_TEST=1
+# builds the review-only arri-test bundle. Without either, ARRI is excluded.
 # ARRI's downloaded command-line tool is not redistributable under its current EULA.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -13,6 +15,8 @@ if [ -z "$RUNTIME" ] && [ -f packaging/vendor/runtime-path.txt ]; then
 fi
 [ -n "$RUNTIME" ] || { echo "Run python3 packaging/prepare_runtime.py first." >&2; exit 1; }
 python3 packaging/verify_runtime.py "$RUNTIME"
+# Set explicitly so an inherited shell variable cannot mark this private.
+export DUMPTRUCK_BUILD_CHANNEL=public
 DumptruckApp/make_app.sh
 BUILT_VERSION="$(defaults read "$REPO/DumptruckApp/build/Dumptruck.app/Contents/Info.plist" CFBundleShortVersionString)"
 [ "$BUILT_VERSION" = "$VERSION" ] \
@@ -27,8 +31,6 @@ cp -R "$RUNTIME" "$ENGINE"
 mv "$ENGINE/MANIFEST.json" "$ENGINE/legal/BUILD_INPUT_MANIFEST.json"
 mkdir "$ENGINE/dumptruck"
 cp dumptruck/*.py "$ENGINE/dumptruck/"
-# Reports can resolve artwork relative to their bundled engine root.
-cp -R assets "$ENGINE/assets"
 # The ARRI runtime joins the public candidate only after ARRI approves the
 # Licensed Product (Partner Program agreement, section 3.3). Before that,
 # DUMPTRUCK_ARRI_TEST=1 builds the prototype ARRI tests (section 3.2): the
@@ -44,13 +46,42 @@ if [ "${DUMPTRUCK_CAMERA_HELPERS:-0}" = "1" ]; then
     fi
     DUMPTRUCK_ARRI="$([ "$ARRI_MODE" = excluded ] && echo 0 || echo 1)" \
         python3 packaging/stage_camera_helpers.py "$ENGINE" "$APP/Contents/Resources/legal/cameras"
+    if [ "$ARRI_MODE" != excluded ]; then
+        [ -x "$ENGINE/tools/arri-probe" ] && [ -d "$ENGINE/tools/vendor/arri" ] \
+            || { echo "ARRI mode $ARRI_MODE but the ARRI helper or runtime is not staged" >&2; exit 1; }
+    fi
     cp legal/CAMERA_COMPONENT_TERMS.txt "$STAGE/Camera component terms.txt"
 fi
 cp LICENSE "$STAGE/Apache License.txt"
 source packaging/release_signing.sh
 pick_signing_identity
-if [ "$DEVELOPER_ID" = "1" ]; then
+( cd "$ENGINE" && ./.venv/bin/python -m dumptruck.cli --version )
+# Sign only our executables and the open runtime. Preserve vendor library
+# bytes and signatures; RED requires its runtime in original form. ARRI's
+# JPEG XS plugin arrives ad-hoc signed, so it alone gets our signature.
+sign_code "$ENGINE/python/bin/python3.13"
+find "$ENGINE/python/lib" \( -name '*.so' -o -name '*.dylib' \) -print0 | while IFS= read -r -d '' lib; do
+    sign_code "$lib"
+done
+if [ -d "$ENGINE/tools/vendor/arri" ]; then
+    find "$ENGINE/tools/vendor/arri" -type f \( -name '*.dylib' -o -name '*.so' \) -print0 | while IFS= read -r -d '' lib; do
+        sign_if_no_vendor_signature "$lib"
+    done
+fi
+for executable in "$ENGINE/.venv/bin/ffmpeg" "$ENGINE/.venv/bin/ffprobe"; do
+    if [ -f "$executable" ]; then sign_code "$executable"; fi
+done
+for helper in r3d-probe braw-probe arri-probe; do
+    if [ -f "$ENGINE/tools/$helper" ]; then sign_camera_helper "$ENGINE/tools/$helper"; fi
+done
+sign_code "$APP"
+codesign --verify --deep --strict "$APP"
+notarize_app "$APP"
+# Written after notarize_app so the note reflects what actually happened.
+if [ "$NOTARIZED" = "1" ]; then
     SIGNING_NOTE="The app is signed with MindInMotion's Developer ID and notarized by Apple."
+elif [ "$DEVELOPER_ID" = "1" ]; then
+    SIGNING_NOTE="The app is signed with MindInMotion's Developer ID but not notarized. This is a review candidate."
 else
     SIGNING_NOTE="The app is locally signed, not notarized. This is a review candidate."
 fi
@@ -77,28 +108,6 @@ Dumptruck.app/Contents/Resources/engine/legal/ffmpeg.
 
 $ARRI_NOTE
 TEXT
-( cd "$ENGINE" && ./.venv/bin/python -m dumptruck.cli --version )
-# Sign only our executables and the open runtime. Preserve vendor library
-# bytes and signatures; RED requires its runtime in original form. ARRI's
-# JPEG XS plugin arrives ad-hoc signed, so it alone gets our signature.
-sign_code "$ENGINE/python/bin/python3.13"
-find "$ENGINE/python/lib" \( -name '*.so' -o -name '*.dylib' \) -print0 | while IFS= read -r -d '' lib; do
-    sign_code "$lib"
-done
-if [ -d "$ENGINE/tools/vendor/arri" ]; then
-    find "$ENGINE/tools/vendor/arri" -type f \( -name '*.dylib' -o -name '*.so' \) -print0 | while IFS= read -r -d '' lib; do
-        sign_if_no_vendor_signature "$lib"
-    done
-fi
-for executable in "$ENGINE/.venv/bin/ffmpeg" "$ENGINE/.venv/bin/ffprobe"; do
-    if [ -f "$executable" ]; then sign_code "$executable"; fi
-done
-for helper in r3d-probe braw-probe arri-probe; do
-    if [ -f "$ENGINE/tools/$helper" ]; then sign_camera_helper "$ENGINE/tools/$helper"; fi
-done
-sign_code "$APP"
-codesign --verify --deep --strict "$APP"
-notarize_app "$APP"
 mkdir -p packaging/dist
 ln -s /Applications "$STAGE/Applications"
 DMG="$REPO/packaging/dist/Dumptruck-$VERSION-arm64-$LABEL-$(date +%Y%m%d-%H%M%S).dmg"

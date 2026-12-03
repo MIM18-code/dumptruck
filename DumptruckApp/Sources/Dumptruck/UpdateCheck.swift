@@ -22,6 +22,24 @@ enum UpdateCheck {
     static let interval: TimeInterval = 24 * 60 * 60
     private static let releasePathPrefix = "/MIM18-code/dumptruck/"
 
+    /// The update request. The User-Agent is set by hand: URLSession's
+    /// default adds the CFNetwork and Darwin versions, which would tell
+    /// GitHub the macOS build. GitHub requires some User-Agent; this one
+    /// names only the app.
+    static func request(version: String) -> URLRequest {
+        var request = URLRequest(url: releasesURL, timeoutInterval: 15)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("Dumptruck/\(version)", forHTTPHeaderField: "User-Agent")
+        return request
+    }
+
+    static let noVersionNotice = "This build has no version number to compare."
+    static let unreachableNotice = "Couldn't reach GitHub to check for a newer version."
+    /// The notice strip draws a warning icon, not a check, for these.
+    static func isFailure(_ notice: String) -> Bool {
+        notice == noVersionNotice || notice == unreachableNotice
+    }
+
     /// "v0.6.1-beta" and "0.6.1 beta" are both [0, 6, 1]. Nil for anything
     /// that does not start with dotted numbers.
     static func numbers(_ version: String) -> [Int]? {
@@ -70,6 +88,14 @@ enum UpdateCheck {
         return best
     }
 
+    /// What the notice's button opens. A private build gets the release
+    /// page, never the public disk image: that has the reduced FFmpeg and
+    /// no RED or BRAW helpers, and dragging it over the private app would
+    /// replace them without a word.
+    static func downloadTarget(_ update: AvailableUpdate, isPrivate: Bool) -> URL {
+        isPrivate ? update.pageURL : (update.downloadURL ?? update.pageURL)
+    }
+
     private static func ownLink(_ value: Any?) -> URL? {
         guard let text = value as? String, let url = URL(string: text),
               url.scheme == "https", url.host == "github.com",
@@ -86,6 +112,19 @@ extension AppModel {
     /// suite), where nothing is ever compared or fetched.
     static var runningVersion: String? {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    }
+
+    /// True only in an app built by the private recipes, which write
+    /// DumptruckChannel = private into Info.plist. False outside a bundle.
+    static var isPrivateBuild: Bool {
+        (Bundle.main.object(forInfoDictionaryKey: "DumptruckChannel") as? String) == "private"
+    }
+
+    /// Hover help for the notice's button, per build.
+    var updateDownloadHelp: String {
+        Self.isPrivateBuild
+            ? "This is the private build. The public download has the reduced FFmpeg and no RED or BRAW helpers, so this opens the release page. Update from the private disk image or tap."
+            : "Open the new version's disk image in your browser. With Homebrew: brew upgrade --cask dumptruck"
     }
 
     /// The automatic check: once a day at most, and only when the operator
@@ -111,11 +150,10 @@ extension AppModel {
     /// GitHub"; the automatic one stays silent unless there is news.
     func checkForUpdates(userAsked: Bool) {
         guard let current = Self.runningVersion else {
-            if userAsked { updateNotice = "This build has no version number to compare." }
+            if userAsked { updateNotice = UpdateCheck.noVersionNotice }
             return
         }
-        var request = URLRequest(url: UpdateCheck.releasesURL, timeoutInterval: 15)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        let request = UpdateCheck.request(version: current)
         Task { @MainActor [weak self] in
             // Ephemeral: no cookies, no cache on disk.
             let session = URLSession(configuration: .ephemeral)
@@ -127,7 +165,7 @@ extension AppModel {
             }
             guard let self else { return }
             guard let body else {
-                if userAsked { self.updateNotice = "Couldn't reach GitHub to check for a newer version." }
+                if userAsked { self.updateNotice = UpdateCheck.unreachableNotice }
                 return
             }
             self.applyUpdateCheck(UpdateCheck.newest(in: body, newerThan: current),
@@ -158,9 +196,9 @@ extension AppModel {
     }
 
     /// Open the disk image download in the browser, or the release page
-    /// when the release carries no disk image.
+    /// when the release carries no disk image or this is the private build.
     func openUpdateDownload() {
         guard let update = availableUpdate else { return }
-        NSWorkspace.shared.open(update.downloadURL ?? update.pageURL)
+        NSWorkspace.shared.open(UpdateCheck.downloadTarget(update, isPrivate: Self.isPrivateBuild))
     }
 }

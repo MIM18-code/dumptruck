@@ -35,6 +35,7 @@ import argparse
 import json
 import os
 import socket
+import struct
 import sys
 import time
 
@@ -54,6 +55,18 @@ class Unreachable(Exception):
     pass
 
 
+def _peer_uid(sock):
+    """The uid of whoever listens on a connected Unix socket (macOS
+    LOCAL_PEERCRED), or None where that cannot be read."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        raw = sock.getsockopt(0, 1, 76)  # SOL_LOCAL, LOCAL_PEERCRED -> struct xucred
+        return struct.unpack_from("II", raw)[1]
+    except OSError:
+        return None
+
+
 def request(path, payload, timeout=90.0):
     """Send one request, return the reply as a dict."""
     data = (json.dumps(payload) + "\n").encode("utf-8")
@@ -62,10 +75,27 @@ def request(path, payload, timeout=90.0):
     try:
         try:
             sock.connect(path)
+        except socket.timeout:
+            raise  # TimeoutError is an OSError; leave it to the timeout message below
         except (FileNotFoundError, ConnectionRefusedError) as exc:
             raise Unreachable(
                 f"Dumptruck is not answering on {path} ({exc.strerror}). "
-                "Is the app running? A QA copy listens under its DUMPTRUCK_HOME.") from exc
+                "Is the app running? If it is, its control socket did not start; "
+                "Settings > Engine says why. A QA copy listens under its DUMPTRUCK_HOME.") from exc
+        except OSError as exc:
+            why = exc.strerror or str(exc)
+            if len(os.fsencode(path)) > 103:
+                why = ("the socket path is longer than macOS allows (103 bytes); "
+                       "set DUMPTRUCK_CONTROL_SOCKET to a shorter path")
+            raise Unreachable(f"Cannot reach Dumptruck on {path} ({why}).") from exc
+        # The app checks who connects to it; check who answers too, so another
+        # user's listener at a shared path cannot report a false verdict.
+        owner = _peer_uid(sock)
+        if owner is not None and owner != os.getuid():
+            raise Unreachable(
+                f"Something run by another user (uid {owner}) answers on {path}, not your Dumptruck. "
+                "Move the socket to a folder only you can write to (unset DUMPTRUCK_CONTROL_SOCKET "
+                "to use the default).")
         sock.sendall(data)
         chunks = []
         while True:
@@ -84,7 +114,11 @@ def request(path, payload, timeout=90.0):
     raw = b"".join(chunks).strip()
     if not raw:
         raise Unreachable("Dumptruck closed the connection without answering.")
-    return json.loads(raw.decode("utf-8"))
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise Unreachable(f"Something on {path} answered, but not with Dumptruck's JSON. "
+                          "Is another program using this socket?") from exc
 
 
 def path_arg(value):
@@ -160,7 +194,8 @@ def job_line(job):
 
 def print_status(state, show_all):
     app = state["app"]
-    print(f"Dumptruck {app.get('version', '?')} (pid {app.get('pid')}, {app.get('bundleID')})")
+    print(f"Dumptruck {app.get('version', '?')} (pid {app.get('pid')}, {app.get('bundleID')}, "
+          f"protocol {app.get('protocol', '?')})")
     for key, label in (("journalError", "journal"), ("engineError", "engine"),
                        ("lastSetupError", "last refusal"), ("lastEjectError", "eject")):
         if app.get(key):
@@ -393,6 +428,10 @@ def run_wait(args, path):
 def main(argv=None):
     args = build_parser().parse_args(argv)
     path = args.socket or default_socket_path()
+    if path == "off":
+        # The app reads "off" as no socket at all; it is not a path to try.
+        print("The control socket is turned off (DUMPTRUCK_CONTROL_SOCKET=off).", file=sys.stderr)
+        return EXIT_UNREACHABLE
     try:
         if args.cmd == "wait":
             return run_wait(args, path)
@@ -404,9 +443,15 @@ def main(argv=None):
         reply = request(path, payload, args.timeout)
         if args.cmd == "start" and args.wait > 0:
             deadline = time.monotonic() + args.wait
-            session = (reply.get("bench") or {}).get("session")
+            bench = reply.get("bench") or {}
+            session = bench.get("session")
             if session:
-                payload = dict(payload, expectSession=session)
+                # Pin the card and its destinations from the same first reply,
+                # so a retry cannot copy to drives picked after the command ran.
+                payload = dict(payload, expectSession=session,
+                               expectDestinations=bench.get("destinations", []),
+                               expectMirrorFolder=bench.get("mirrorFolder") or "",
+                               expectExtraFolders=bench.get("extraFolders", []))
             while not reply.get("ok") and reply.get("retryable") and time.monotonic() < deadline:
                 time.sleep(1.0)
                 reply = request(path, payload, args.timeout)

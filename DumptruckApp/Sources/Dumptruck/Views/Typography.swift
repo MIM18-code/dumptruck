@@ -36,3 +36,16 @@ enum TextScale: String, CaseIterable, Identifiable {
     }
     static func current(_ raw: String) -> TextScale { TextScale(rawValue: raw) ?? .standard }
 }
+
+/// Each Window and MenuBarExtra is its own root, so the Text Size setting
+/// does not flow into them from the main window; each root applies it.
+struct TextScaled: ViewModifier {
+    @AppStorage(Pref.textScale) private var raw = TextScale.standard.rawValue
+    func body(content: Content) -> some View {
+        content.environment(\.dynamicTypeSize, TextScale.current(raw).dynamicTypeSize)
+    }
+}
+
+extension View {
+    func textScaled() -> some View { modifier(TextScaled()) }
+}

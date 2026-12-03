@@ -11,6 +11,7 @@ struct DestinationsRail: View {
     @ObservedObject private var presetStore = IngestPresetStore.shared
     @State private var dropTargeted = false
     @State private var savePresetShown = false
+    @State private var pendingDeletePreset: IngestPreset?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -22,7 +23,9 @@ struct DestinationsRail: View {
                 Divider()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
+                        SetupRefusalLine(place: .destinationsRail)
                         stagedSection
+                        runningSection
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -47,7 +50,7 @@ struct DestinationsRail: View {
             let landed = RailMotion.run(reduceMotion: reduceMotion) {
                 model.assignDroppedDestinations(paths)
             }
-            if landed { Haptics.alignment() } else { Haptics.level() }
+            if landed { Haptics.alignment() } else { Haptics.level(); model.setupRefusalPlace = .destinationsRail }
             return landed
         } isTargeted: { targeted in
             withAnimation(.easeOut(duration: 0.14)) { dropTargeted = targeted }
@@ -56,17 +59,39 @@ struct DestinationsRail: View {
             SaveIngestPresetSheet()
                 .environmentObject(model)
         }
+        // Same question Settings asks: a slip in the menu must not remove a
+        // saved setup outright.
+        .confirmationDialog(
+            "Delete preset \"\(pendingDeletePreset?.name ?? "")\"?",
+            isPresented: Binding(
+                get: { pendingDeletePreset != nil },
+                set: { if !$0 { pendingDeletePreset = nil } }),
+            presenting: pendingDeletePreset
+        ) { preset in
+            Button("Delete Preset", role: .destructive) {
+                if let error = presetStore.delete(id: preset.id) {
+                    model.lastSetupError = error
+                    model.setupRefusalPlace = .presets
+                }
+                pendingDeletePreset = nil
+            }
+            Button("Cancel", role: .cancel) { pendingDeletePreset = nil }
+        } message: { _ in
+            Text("Its saved destinations and settings are removed. Drives and folders are not touched.")
+        }
     }
 
     // One quiet header; the two-separate-drives badge lives on it so the
     // count survives the removal of the section scaffolding (2026-08-26
     // facelift — the badge is a safety affordance and must never vanish).
     private var railHeader: some View {
-        // Green only when the count is 2+ AND no staged endpoints share a
-        // volume — two folders on one drive are ONE copy, and this badge must
-        // never pre-grant the two-copy condition the engine hasn't attested
-        // (Kimi K3 workbench audit finding 1).
-        let twoSeparate = model.destinationPaths.count >= 2 && sameDriveGroups.isEmpty
+        // Green only when 2+ drives or folders (extra folders do not count)
+        // are staged AND none share a volume. Two folders on one drive are
+        // ONE copy, and this badge must never pre-grant the two-copy
+        // condition the engine hasn't attested (Kimi K3 workbench audit
+        // finding 1).
+        let twoSeparate = model.destinationAnchorsWithoutExtraFolders.count >= 2
+            && model.sameDriveDestinationPaths.isEmpty
         return VStack(alignment: .trailing, spacing: 1) {
             HStack(spacing: 8) {
                 Spacer()
@@ -84,11 +109,14 @@ struct DestinationsRail: View {
                     .foregroundStyle(twoSeparate
                                      ? AnyShapeStyle(Semantics.successText)
                                      : AnyShapeStyle(.secondary))
-                    .help("Two destinations on separate physical devices are required before a card can be called safe to wipe. The engine resolves physical devices at Start; its attestation is what decides \(Job.Verdict.safeToWipe.displayLine).")
+                    .accessibilityLabel(badgeSpokenLabel(twoSeparate: twoSeparate))
+                    .accessibilityHint("The engine confirms separate physical drives when the job starts.")
+                    .help("Two destinations on separate physical devices are required before a card can be called safe to clear. The engine resolves physical devices at Start; its attestation is what decides \(Job.Verdict.safeToWipe.displayLine).")
                 }
                 Text(model.destinationPaths.count == 1 ? "Destination" : "Destinations")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Semantics.destinationText)
+                    .accessibilityAddTraits(.isHeader)
             }
             if !model.destinationFolderRelativePath.isEmpty {
                 Text("into …/\(model.destinationFolderRelativePath)")
@@ -102,8 +130,30 @@ struct DestinationsRail: View {
         .padding(.horizontal, 12).padding(.vertical, 8)
     }
 
+    /// What the badge's glyph and colour say, in words for VoiceOver. It
+    /// never claims physical separation: that is the engine's call at Start.
+    private func badgeSpokenLabel(twoSeparate: Bool) -> String {
+        let n = model.destinationPaths.count
+        if twoSeparate {
+            // Extra folders share their drive, so only the anchors are
+            // separate.
+            let anchors = model.destinationAnchorsWithoutExtraFolders.count
+            return anchors == n ? "\(n) destinations on separate drives"
+                                : "\(n) destinations, \(anchors) on separate drives"
+        }
+        if n == 1 {
+            return "1 destination. A second separate drive is needed before a card can be called safe to clear"
+        }
+        return "\(n) destinations, not on separate drives"
+    }
+
     @ViewBuilder
     private var stagedSection: some View {
+        if let notice = model.destinationsRemovedNotice {
+            Label(notice, systemImage: "exclamationmark.triangle.fill")
+                .font(Typo.safety)
+                .foregroundStyle(Semantics.warningText)
+        }
         if model.destinationPaths.isEmpty {
             // Empty means invitation — and the safety sentence stays: it is
             // the one line a first-time operator must read.
@@ -111,7 +161,7 @@ struct DestinationsRail: View {
                          subtitle: "Two separate drives let Dumptruck tell you a card is safe to clear.",
                          tint: Semantics.destination)
         } else {
-            let sameDrive = sameDriveGroups
+            let sameDrive = model.sameDriveDestinationPaths
             ForEach(model.destinationPaths, id: \.self) { path in
                 DestinationCard(path: path,
                                 sharesDriveWithAnother: sameDrive.contains(path),
@@ -124,27 +174,44 @@ struct DestinationsRail: View {
                     .font(Typo.safety)
                     .foregroundStyle(Semantics.warningText)
             }
+            let readOnly = model.readOnlyDestinationPaths
+            if !readOnly.isEmpty {
+                Label("\(readOnly.map(model.endpointDisplayName).joined(separator: ", ")) "
+                      + (readOnly.count == 1 ? "is" : "are")
+                      + " read-only, so the copy will fail there. macOS can't write to NTFS or locked drives.",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(Typo.safety)
+                    .foregroundStyle(Semantics.warningText)
+            }
         }
     }
 
-    /// Two destination endpoints resolving to the same volume are one copy —
-    /// cheap and honest (volume UUID only; physical-disk resolution stays the
-    /// engine's job at Start).
-    private var sameDriveGroups: Set<String> {
-        var byUUID: [String: [String]] = [:]
-        for p in model.destinationPaths {
-            if let uuid = try? URL(fileURLWithPath: p)
-                .resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString {
-                byUUID[uuid, default: []].append(p)
+    /// Drives a running job is still writing to, once the operator has taken
+    /// them off the staged list to set up the next card. Without this row the
+    /// drive looks free on this rail while bytes are still landing on it.
+    @ViewBuilder
+    private var runningSection: some View {
+        let roots = model.jobs.filter(\.isRunning).flatMap(\.destinations)
+        let drives = roots.map { root in
+            model.volumes.first { pathIsAtOrInsideLexically(root, root: $0.path) }?.path ?? root
+        }
+        let unique = (Array(NSOrderedSet(array: drives)) as? [String] ?? []).filter { drive in
+            !model.destinationPaths.contains {
+                pathIsAtOrInsideLexically($0, root: drive) || pathIsAtOrInsideLexically(drive, root: $0)
             }
         }
-        return Set(byUUID.values.filter { $0.count > 1 }.flatMap { $0 })
+        if !unique.isEmpty {
+            RailSectionHeader(title: "Running")
+            ForEach(unique, id: \.self) { drive in
+                RunningRailRow(path: drive, role: .destination, forceEjectTarget: $forceEjectTarget)
+            }
+        }
     }
 
     private var railFooter: some View {
         HStack {
             if !model.destinationFolderRelativePath.isEmpty {
-                Button("Clear Folder") {
+                Button("Stop Using Folder") {
                     model.clearMirroredDestinationFolder()
                 }
                 .font(.caption)
@@ -154,18 +221,18 @@ struct DestinationsRail: View {
             Spacer()
             presetMenu
             Button {
-                model.chooseFolder(as: "dest")
+                model.anchoringSetupRefusal(at: .destinationsRail) { model.chooseFolder(as: "dest") }
             } label: {
                 ViewThatFits(in: .horizontal) {
-                    Label("Select Destination Folder…", systemImage: "folder.badge.plus")
+                    Label("Choose Destination Folder…", systemImage: "folder.badge.plus")
                         .fixedSize()
-                    Label("Select Folder…", systemImage: "folder.badge.plus")
+                    Label("Choose Folder…", systemImage: "folder.badge.plus")
                         .fixedSize()
                     Image(systemName: "folder.badge.plus")
                 }
                 .font(.caption)
             }
-            .accessibilityLabel("Select Destination Folder")
+            .accessibilityLabel("Choose Destination Folder")
             .buttonStyle(HoverHighlightButtonStyle())
             .help("Copy into an existing folder instead of a drive root. The card folder is created inside it.")
         }
@@ -186,7 +253,7 @@ struct DestinationsRail: View {
                 } else {
                     ForEach(presetStore.presets) { preset in
                         Button {
-                            _ = model.applyIngestPreset(preset)
+                            if model.applyIngestPreset(preset) != nil { model.setupRefusalPlace = .presets }
                         } label: {
                             Text(preset.name)
                         }
@@ -197,19 +264,19 @@ struct DestinationsRail: View {
             }
 
             Button {
-                _ = model.applyLastIngestDestinations()
+                if model.applyLastIngestDestinations() != nil { model.setupRefusalPlace = .presets }
             } label: {
                 Label("Use Last Destinations", systemImage: "clock.arrow.circlepath")
             }
+            // Dimmed, the macOS way, when nothing is remembered yet.
+            .disabled(presetStore.lastDestinations == nil)
 
             if !presetStore.presets.isEmpty {
                 Divider()
                 Menu {
                     ForEach(presetStore.presets) { preset in
                         Button(role: .destructive) {
-                            if let error = presetStore.delete(id: preset.id) {
-                                model.lastSetupError = error
-                            }
+                            pendingDeletePreset = preset
                         } label: {
                             Text(preset.name)
                         }
@@ -238,6 +305,19 @@ struct DestinationsRail: View {
         .fixedSize()
         .help("Save, apply, delete, or restore destination presets")
         .accessibilityLabel("Destination presets")
+        // A refused preset action says why on this menu, not only in the
+        // window banner (no silent buttons, 2026-11-19).
+        .popover(isPresented: Binding(
+            get: { model.setupRefusal(at: .presets) != nil },
+            set: { if !$0, model.setupRefusalPlace == .presets { model.setupRefusalPlace = nil } }),
+                 arrowEdge: .top) {
+            Label(model.setupRefusal(at: .presets) ?? "", systemImage: "exclamationmark.triangle.fill")
+                .font(.callout)
+                .foregroundStyle(Semantics.warningText)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 300, alignment: .leading)
+                .padding(12)
+        }
     }
 }
 
@@ -252,7 +332,7 @@ struct DestinationCard: View {
     @Binding var forceEjectTarget: Volume?
 
     private var volume: Volume? {
-        model.volumes.first { pathIsAtOrInside(path, root: $0.path) }
+        model.volumes.first { pathIsAtOrInsideLexically(path, root: $0.path) }
     }
 
     private var isExtraFolder: Bool { model.isExtraDestinationFolder(path) }
@@ -336,6 +416,24 @@ struct DestinationCard: View {
         }
     }
 
+    /// The folder choices for a drive card, shared by its folder button and
+    /// its right-click menu so the wording lives in one place.
+    @ViewBuilder
+    private func folderItems(_ vol: Volume) -> some View {
+        Button("Choose Destination Folder Inside \(vol.name)…") {
+            model.anchoringSetupRefusal(at: .destinationsRail) {
+                model.chooseDestinationFolder(on: vol.path)
+            }
+        }
+        if path == vol.path {
+            Button("Also Copy to Another Folder on This Drive…") {
+                model.anchoringSetupRefusal(at: .destinationsRail) {
+                    model.chooseExtraDestinationFolder(onDrive: vol.path)
+                }
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
@@ -345,23 +443,46 @@ struct DestinationCard: View {
                 Text(model.endpointDisplayName(path))
                     .font(.callout.weight(.medium))
                     .lineLimit(1).truncationMode(.middle)
+                    .help(model.endpointDisplayName(path) + "\n" + path)
                 Spacer()
-                if let vol = volume, !model.canEject(vol) && !model.ejectIsHarmless(vol) {
+                if let vol = volume, case let state = model.ejectState(vol), !state.oneClick {
                     Image(systemName: "lock.fill")
                         .foregroundStyle(Semantics.warningText)
-                        .help(model.ejectHold(vol)?.summary ?? "Transfer in progress. Do not remove this drive.")
+                        .help(state.hold?.summary ?? "Transfer in progress. Do not remove this drive.")
+                        .accessibilityLabel(state.hold?.summary ?? "Transfer in progress. Do not remove this drive.")
                 }
                 if let vol = volume, !isExtraFolder {
-                    Button {
-                        model.chooseDestinationFolder(on: vol.path)
-                    } label: {
-                        Image(systemName: "folder.badge.plus")
+                    if path == vol.path {
+                        // A context menu alone hid the extra-folder item, so
+                        // the button opens a menu with both choices.
+                        Menu {
+                            folderItems(vol)
+                        } label: {
+                            Image(systemName: "folder.badge.plus")
+                        }
+                        .menuStyle(.button)
+                        .buttonStyle(HoverHighlightButtonStyle())
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .foregroundStyle(Semantics.destinationText)
+                        .help("Select a destination folder on \(vol.name), or also copy to "
+                              + "another folder on this drive. The same folder path "
+                              + "is used on every destination. Shortcut: ⇧⌘O")
+                        .accessibilityLabel("Select destination folder on \(vol.name)")
+                    } else {
+                        Button {
+                            model.anchoringSetupRefusal(at: .destinationsRail) {
+                                model.chooseDestinationFolder(on: vol.path)
+                            }
+                        } label: {
+                            Image(systemName: "folder.badge.plus")
+                        }
+                        .buttonStyle(HoverHighlightButtonStyle())
+                        .foregroundStyle(Semantics.destinationText)
+                        .help("Select a destination folder on \(vol.name). The same folder path "
+                              + "is used on every destination. Shortcut: ⇧⌘O")
+                        .accessibilityLabel("Select destination folder on \(vol.name)")
                     }
-                    .buttonStyle(HoverHighlightButtonStyle())
-                    .foregroundStyle(Semantics.destinationText)
-                    .help("Select a destination folder on \(vol.name). The same folder path "
-                          + "is used on every destination. Shortcut: ⇧⌘O")
-                    .accessibilityLabel("Select destination folder on \(vol.name)")
                     EjectControl(volume: vol, forceEjectTarget: $forceEjectTarget)
                 }
                 Button {
@@ -374,7 +495,13 @@ struct DestinationCard: View {
                     .help("Remove from this job")
                     .accessibilityLabel("Remove destination from this job")
             }
-            if let cap = Volume.capacity(ofPath: path) {
+            // Mounted drives read the 30 s volume snapshot, never statfs in
+            // body: a stalled mount would freeze the window. A folder on the
+            // Mac's own disk is not in that snapshot, so it keeps statfs.
+            if let cap = volume.flatMap({ v -> (free: Int64, total: Int64)? in
+                   guard let f = v.freeBytes, let t = v.totalBytes else { return nil }
+                   return (free: f, total: t)
+               }) ?? (path.hasPrefix("/Volumes/") ? nil : Volume.capacity(ofPath: path)) {
                 CapacityGauge(free: cap.free, total: cap.total,
                               needed: (model.inspection?.bytes).flatMap { $0 > 0 ? $0 : nil })
             }
@@ -397,7 +524,7 @@ struct DestinationCard: View {
                 // a warning, and never a claim of a second copy.
                 Text("Extra folder on \(vol.name) · same drive, not a separate copy")
                     .font(Typo.safety)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
             } else if sharesDriveWithAnother {
                 Label("same drive as another destination", systemImage: "link")
                     .font(Typo.safety)
@@ -413,14 +540,7 @@ struct DestinationCard: View {
         } ?? false)
         .contextMenu {
             if let vol = volume, !isExtraFolder {
-                Button("Select Destination Folder Inside \(vol.name)…") {
-                    model.chooseDestinationFolder(on: vol.path)
-                }
-                if path == vol.path {
-                    Button("Also Copy to Another Folder on This Drive…") {
-                        model.chooseExtraDestinationFolder(onDrive: vol.path)
-                    }
-                }
+                folderItems(vol)
             }
             Button("Reveal in Finder") {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])

@@ -14,25 +14,36 @@ enum CameraComponents {
 
     static func arriLine(engineRoot: String) -> String? {
         if let cached = cachedArriLine { return cached }
-        let helper = "\(engineRoot)/tools/arri-probe"
-        var result: String? = nil
-        if FileManager.default.isExecutableFile(atPath: helper) {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: helper)
-            p.arguments = ["--version"]
-            let pipe = Pipe()
-            p.standardOutput = pipe
-            p.standardError = Pipe()
-            if (try? p.run()) != nil {
-                try? pipe.fileHandleForWriting.close()
-                let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                p.waitUntilExit()
-                let line = out.trimmingCharacters(in: .whitespacesAndNewlines)
-                if p.terminationStatus == 0, line.hasPrefix("ARRI Image SDK Version") { result = line }
-            }
-        }
+        let result = probeArriLine(helper: "\(engineRoot)/tools/arri-probe")
         cachedArriLine = .some(result)
         return result
+    }
+
+    /// Uncached probe. The About panel runs on the main thread, so a hung
+    /// helper is killed after `timeout` rather than freezing a running offload.
+    static func probeArriLine(helper: String, timeout: TimeInterval = 2) -> String? {
+        guard FileManager.default.isExecutableFile(atPath: helper) else { return nil }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: helper)
+        p.arguments = ["--version"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = Pipe()
+        let done = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in done.signal() }
+        guard (try? p.run()) != nil else { return nil }
+        try? pipe.fileHandleForWriting.close()
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            p.terminate()
+            _ = Darwin.kill(p.processIdentifier, SIGKILL)
+            return nil
+        }
+        // One short line, well under the pipe buffer, so the helper never
+        // blocks on its write before exiting.
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let line = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard p.terminationStatus == 0, line.hasPrefix("ARRI Image SDK Version") else { return nil }
+        return line
     }
 
     static func creditsText(engineRoot: String) -> NSAttributedString {
@@ -57,7 +68,7 @@ enum CameraComponents {
         }
         lines.append("No camera maker certifies Dumptruck or guarantees its performance.")
         lines.append("")
-        lines.append("Third-party notices ship in the app's legal folder.")
+        lines.append("Third-party notices: Help > Licenses and Notices.")
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
         return NSAttributedString(string: lines.joined(separator: "\n"), attributes: [
@@ -82,6 +93,8 @@ enum CameraComponents {
 final class AppDelegate: NSObject, NSApplicationDelegate,
                          @preconcurrency UNUserNotificationCenterDelegate {
     static weak var model: AppModel?
+    /// Verify Old Copies runs outside AppModel's jobs, so Quit needs its own look.
+    static weak var verification: ExistingVerificationModel?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
@@ -100,8 +113,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate,
         let jobID = userInfo[CompletionNotification.jobIDKey] as? String
         let reportPath = userInfo[CompletionNotification.reportPathKey] as? String
         Task { @MainActor in
+            let before = (Self.model?.lastEjectError, Self.model?.lastSetupError)
             Self.model?.handleNotificationAction(
                 action, jobID: jobID, reportPath: reportPath)
+            // A refusal shows only in the main window's strip. With that
+            // window closed, ask the system to reopen the app, which brings
+            // the main window back; never in a dev run with no .app bundle.
+            if let model = Self.model,
+               (model.lastEjectError != nil && model.lastEjectError != before.0)
+                   || (model.lastSetupError != nil && model.lastSetupError != before.1),
+               !NSApp.windows.contains(where: {
+                   $0.isVisible && ($0.identifier?.rawValue.hasPrefix("main") ?? false)
+               }),
+               Bundle.main.bundleURL.pathExtension == "app" {
+                NSWorkspace.shared.open(Bundle.main.bundleURL)
+            }
             completionHandler()
         }
     }
@@ -123,6 +149,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate,
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Same question the verify window asks before it closes: an
+        // hours-long re-read must not end on a stray Command-Q.
+        if let verification = Self.verification, verification.isRunning {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "A check of old copies is still running"
+            alert.informativeText = "The checksum re-read is still running. Quitting stops it "
+                + "and leaves this folder unverified; you can run it again later."
+            alert.addButton(withTitle: "Keep Verifying")
+            alert.addButton(withTitle: "Quit Anyway")
+            if alert.runModal() == .alertFirstButtonReturn { return .terminateCancel }
+        }
         guard let model = Self.model,
               model.jobs.contains(where: { $0.isRunning }) else { return .terminateNow }
         // Queued cards have no engine and nothing copied: quitting costs a
@@ -143,12 +181,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate,
             model.terminateAllEngines()
             return .terminateNow
         }
+        // Relaunch restores a cut-off transfer as FAILED (restoreJob), so the
+        // alert names that verdict, not a gentler one the card never shows.
+        let copying = model.jobs.filter { $0.isRunning && $0.phase != .queued }.count
         let alert = NSAlert()
         alert.alertStyle = .critical
-        alert.messageText = "A transfer is still running"
+        alert.messageText = copying == 1
+            ? "A transfer is still running"
+            : "\(copying) transfers are still running"
         alert.informativeText = "Quitting stops the copy. Everything already verified stays "
-            + "on the drives. The rest of the card needs another run, and until then it "
-            + "shows as \(Job.Verdict.unverified.displayLine)."
+            + "on the drives. The rest of "
+            + (copying == 1 ? "the card needs another run, and until then it shows"
+                            : "each card needs another run, and until then they show")
+            + " as \(Job.Verdict.failed.displayLine)."
         alert.addButton(withTitle: "Keep Transferring")
         alert.addButton(withTitle: "Quit Anyway")
         if alert.runModal() == .alertFirstButtonReturn { return .terminateCancel }
@@ -159,6 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate,
     func applicationWillTerminate(_ notification: Notification) {
         // Also covers a harmless in-flight inspection when no transfer was
         // running (applicationShouldTerminate returns immediately in that case).
+        Self.verification?.cancelVerification()
         Self.model?.terminateAllEngines()
         ControlChannel.stop()
     }

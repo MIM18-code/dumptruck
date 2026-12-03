@@ -259,7 +259,9 @@ final class IngestPresetStore: ObservableObject {
         guard !raw.isEmpty, raw.count <= 32 else { return nil }
         var output: [String] = []
         for path in raw {
-            let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Picked paths stay byte-exact: "Dailies " and "Dailies" are
+            // different folders.
+            let trimmed = path
             guard !trimmed.isEmpty, trimmed.count <= maxPathLength,
                   trimmed.hasPrefix("/"), !containsControlCharacter(trimmed) else {
                 return nil
@@ -300,7 +302,8 @@ final class IngestPresetStore: ObservableObject {
 
     /// Empty is the valid representation for “mirror the destination root”.
     nonisolated static func normalizedRelativeFolder(_ raw: String) -> String? {
-        let path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Kept exact, as picked: trimming could point at a sibling folder.
+        let path = raw
         guard path.count <= maxMirroredFolderLength,
               !containsControlCharacter(path),
               !path.hasPrefix("/"), !path.hasSuffix("/"),
@@ -394,12 +397,24 @@ final class IngestPresetStore: ObservableObject {
             guard payload.schemaVersion == IngestPreset.schemaVersion else {
                 throw StorageError.invalid("unsupported schema version")
             }
-            guard Self.validatePresets(payload.presets) == nil,
-                  Self.validateRemembered(payload.lastDestinations) == nil else {
-                throw StorageError.invalid("unsafe values")
+            // One preset that fails a rule from a newer release must not take
+            // the rest with it. Keep each one that passes and say which went.
+            var kept: [IngestPreset] = []
+            var dropped: [String] = []
+            for preset in payload.presets {
+                if Self.validatePresets(kept + [preset]) == nil {
+                    kept.append(preset)
+                } else {
+                    dropped.append(Self.normalizedName(preset.name) ?? "unnamed preset")
+                }
             }
-            presets = payload.presets
-            lastDestinations = payload.lastDestinations
+            let remembered = Self.validateRemembered(payload.lastDestinations) == nil
+                ? payload.lastDestinations : nil
+            let rememberedDropped = payload.lastDestinations != nil && remembered == nil
+            presets = kept
+            lastDestinations = remembered
+            guard !dropped.isEmpty || rememberedDropped else { return }
+            setAsideAfterPartialLoad(dropped: dropped, rememberedDropped: rememberedDropped)
         } catch {
             quarantine(reason: "\(error.localizedDescription)")
         }
@@ -414,7 +429,7 @@ final class IngestPresetStore: ObservableObject {
         }
     }
 
-    private func quarantine(reason: String) {
+    private func setAsideURL() -> URL {
         let base = fileURL.deletingPathExtension()
         let stamp = Int(Date().timeIntervalSince1970)
         var target = base.appendingPathExtension("corrupt-\(stamp).json")
@@ -423,6 +438,34 @@ final class IngestPresetStore: ObservableObject {
             target = base.appendingPathExtension("corrupt-\(stamp)-\(suffix).json")
             suffix += 1
         }
+        return target
+    }
+
+    /// Some records failed this version's checks. The original file is copied
+    /// aside first; only then is the filtered list written back. If the copy
+    /// fails the file stays as it is and the bad records are just hidden.
+    private func setAsideAfterPartialLoad(dropped: [String], rememberedDropped: Bool) {
+        var names = dropped.prefix(5).joined(separator: ", ")
+        if dropped.count > 5 { names += " and \(dropped.count - 5) more" }
+        var subject = dropped.isEmpty ? "The remembered destinations" : "Some saved presets"
+        subject += " did not pass this version's checks"
+        let tail = rememberedDropped && !dropped.isEmpty
+            ? " The remembered destinations were cleared." : ""
+        let listed = dropped.isEmpty ? "" : ": " + names
+        let target = setAsideURL()
+        guard (try? fileManager.copyItem(at: fileURL, to: target)) != nil else {
+            storageNotice = subject + " and are hidden" + listed
+                + ". The preset file could not be backed up, so it was left unchanged." + tail
+            return
+        }
+        if persist() == nil {
+            storageNotice = subject + " and were set aside" + listed
+                + ". The original file was copied to \(target.lastPathComponent)." + tail
+        }
+    }
+
+    private func quarantine(reason: String) {
+        let target = setAsideURL()
         let moved = (try? fileManager.moveItem(at: fileURL, to: target)) != nil
         let detail = moved
             ? "moved to \(target.lastPathComponent)"

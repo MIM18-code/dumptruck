@@ -49,6 +49,7 @@ public struct BatchSourceStagingView: View {
                         stagingModel.notice = nil
                     } label: {
                         Image(systemName: "xmark")
+                            .imageScale(.small).frame(width: 18, height: 18).contentShape(Rectangle())
                     }
                     .buttonStyle(HoverHighlightButtonStyle())
                     .foregroundStyle(.secondary)
@@ -258,7 +259,7 @@ public struct BatchSourceStagingView: View {
             }
             .pickerStyle(.segmented)
             .fixedSize()
-            .help("Same setting as Settings › Transfers › Queueing. One at a time keeps a spinning drive from thrashing between write streams.")
+            .help("Same setting as Settings > Transfers > Queueing. One at a time keeps a spinning drive from thrashing between write streams.")
 
             Spacer()
 
@@ -326,6 +327,16 @@ public struct BatchSourceStagingView: View {
         if stagingModel.canStartReadyCards, !stagingModel.cardsReadyToQueue {
             return "Copies the Ready cards. The others stay here with their reasons."
         }
+        // Disabled: say why, in the same order startTitle checks.
+        if !stagingModel.canStartReadyCards {
+            if stagingModel.candidates.isEmpty { return "Add a card to start." }
+            if stagingModel.isInspecting {
+                return "Waiting for the cards to be read. Start unlocks when one is Ready."
+            }
+            if stagingModel.hasRefusedCard { return "No card can start. Each row says why." }
+            let waiting = max(stagingModel.notReadyCount, 1)
+            return waiting == 1 ? "Waiting on 1 card to be read." : "Waiting on \(waiting) cards to be read."
+        }
         return "Copy + verify every card (\u{2318}Return)"
     }
 
@@ -363,10 +374,13 @@ struct BatchCandidateRow: View {
     @ObservedObject var stagingModel: BatchSourceStagingModel
     @FocusState private var labelFocused: Bool
 
+    /// A pick shows the folder its files came from, never the staging folder.
+    private var shownLocation: String { LooseSourceStaging.sourceLocationForDisplay(candidate.path) }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
-                Image(systemName: candidate.path.hasPrefix("/Volumes/") ? "sdcard.fill" : "folder.fill")
+                Image(systemName: shownLocation.hasPrefix("/Volumes/") ? "sdcard.fill" : "folder.fill")
                     .font(.title3)
                     .foregroundStyle(Semantics.sourceText)
                     .padding(.top, 2)
@@ -375,11 +389,13 @@ struct BatchCandidateRow: View {
                     HStack(spacing: 8) {
                         Text(candidate.displayName)
                             .font(.callout.weight(.semibold))
-                        Text(candidate.path)
-                            .font(Typo.evidence.monospaced())
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                        if !shownLocation.isEmpty {
+                            Text(shownLocation)
+                                .font(Typo.evidence.monospaced())
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
                         Spacer()
                         statusBadge
                     }
@@ -398,6 +414,11 @@ struct BatchCandidateRow: View {
                                 .font(Typo.evidence)
                         }
                         .foregroundStyle(.secondary)
+                        ForEach(ins.notes, id: \.self) { note in
+                            Text(note)
+                                .font(.caption)
+                                .foregroundStyle(Semantics.warningText)
+                        }
                     }
 
                     HStack(spacing: 8) {
@@ -409,10 +430,14 @@ struct BatchCandidateRow: View {
                             .textFieldStyle(.roundedBorder)
                             .font(.callout.monospaced())
                             .frame(maxWidth: 240)
+                            .accessibilityLabel("Card name for \(candidate.displayName)")
                             .focused($labelFocused)
                             // Checked once typing pauses, and at once on
                             // Return or when the field loses focus.
-                            .onChange(of: candidate.customLabel) { _, _ in
+                            .onChange(of: candidate.customLabel) { _, newValue in
+                                // "11/09/26" becomes "11-09-26", as on the bench.
+                                let cleaned = CardLabelRules.cleaned(newValue)
+                                if cleaned != newValue { candidate.customLabel = cleaned; return }
                                 stagingModel.scheduleLabelRevalidation(appModel: model)
                             }
                             .onSubmit {
@@ -434,6 +459,17 @@ struct BatchCandidateRow: View {
                     if let note = candidate.renameNote, candidate.status == .ready {
                         HStack(spacing: 6) {
                             Image(systemName: "number")
+                                .foregroundStyle(.secondary)
+                            Text(note)
+                                .font(Typo.evidence)
+                                .foregroundStyle(.secondary)
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+
+                    if let note = candidate.replacedNote {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.triangle.swap")
                                 .foregroundStyle(.secondary)
                             Text(note)
                                 .font(Typo.evidence)
@@ -479,8 +515,8 @@ struct BatchCandidateRow: View {
                         .foregroundStyle(.tertiary)
                 }
                 .buttonStyle(HoverHighlightButtonStyle())
-                .help("Remove candidate from batch")
-                .accessibilityLabel("Remove source candidate")
+                .help("Remove this card from the batch")
+                .accessibilityLabel("Remove \(candidate.displayName) from the batch")
             }
         }
         .padding(10)

@@ -38,6 +38,8 @@ struct Volume: Identifiable, Equatable {
     /// signal that matches diskutil's "Device Location: External".
     var isExternal: Bool = false
     var isLocal: Bool = true
+    /// macOS mounts NTFS and locked drives read-only; a copy there can only fail.
+    var isReadOnly: Bool = false
     // Capacity gauge data (agy GUI audit rank 2): a DIT must SEE free space
     // before starting a 1.4 TB offload, not discover it from a refusal.
     let totalBytes: Int64?
@@ -48,11 +50,34 @@ struct Volume: Identifiable, Equatable {
     var id: String { path }
 
     static func appearanceDate(ofPath path: String) -> Date? {
+        guard let from = mountSource(ofPath: path) else { return nil }
+        return appearanceDate(mountSource: from)
+    }
+
+    /// The device a path is mounted from, for example /dev/disk4s1.
+    static func mountSource(ofPath path: String) -> String? {
         var fs = statfs()
         guard statfs(path, &fs) == 0 else { return nil }
-        let from = withUnsafeBytes(of: fs.f_mntfromname) {
+        return withUnsafeBytes(of: fs.f_mntfromname) {
             String(cString: $0.bindMemory(to: CChar.self).baseAddress!)
         }
+    }
+
+    /// Reuses the appearance time already read for this mount, so a volume
+    /// refresh asks DiskArbitration only for mounts it has not seen. The
+    /// caller drops a path's entry on every mount and unmount event: a new
+    /// card in the same reader can get the same path and device name.
+    static func cachedAppearanceDate(path: String, source: String?,
+                                     cache: inout [String: (source: String, appeared: Date?)],
+                                     probe: (String) -> Date?) -> Date? {
+        guard let source else { return nil }
+        if let hit = cache[path], hit.source == source { return hit.appeared }
+        let appeared = probe(source)
+        cache[path] = (source, appeared)
+        return appeared
+    }
+
+    static func appearanceDate(mountSource from: String) -> Date? {
         guard from.hasPrefix("/dev/"),
               let session = DASessionCreate(kCFAllocatorDefault),
               let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session,
@@ -196,9 +221,29 @@ struct CardInspection {
     var files = 0
     var bytes: Int64 = 0
     var previousDestinations: [String] = []
+    /// The card matches more than one card on record.
+    var ambiguous = false
+    /// Links and special files the scan skipped. Start stays enabled; the
+    /// card just cannot be marked safe to clear while any are left behind.
+    var skippedItems = 0
+    /// Set when the engine had to start its list of known cards over.
+    var registryNotice: String?
+
+    /// Plain-words notes shown before Start. Warnings only, never a gate.
+    var notes: [String] {
+        var out: [String] = []
+        if let registryNotice, !registryNotice.isEmpty { out.append(registryNotice) }
+        if ambiguous {
+            out.append("This card looks like more than one card on record. Check its name before starting.")
+        }
+        if skippedItems > 0 {
+            out.append("\(skippedItems) \(skippedItems == 1 ? "item" : "items") on this card can't be copied (such as links or special files). The card won't be marked safe to clear.")
+        }
+        return out
+    }
 }
 
-/// Result of a Verify Existing Custody run matched to a job's lane.
+/// Result of a Verify Old Copies run matched to a job's lane.
 struct LaterVerification: Codable, Hashable {
     let date: Date
     let folder: String
@@ -229,7 +274,7 @@ struct LaterVerification: Codable, Hashable {
         if missing > 0 { parts.append("\(missing) missing") }
         if new > 0 { parts.append("\(new) new") }
         if unverifiable > 0 { parts.append("\(unverifiable) unverifiable") }
-        if chainProblems > 0 { parts.append("\(chainProblems) custody problems") }
+        if chainProblems > 0 { parts.append("\(chainProblems) checksum-list problems") }
         return "Checked again \(when): " + parts.joined(separator: ", ")
     }
 }
@@ -243,6 +288,18 @@ enum JobPhase: String {
     case done = "Done"
     case failed = "FAILED"
     case refused = "REFUSED"
+}
+
+extension JobPhase {
+    /// Words for the card. rawValue stays the stored key (journal, CSV, webhook).
+    var displayName: String {
+        switch self {
+        case .copying: return "Copying and checking"
+        case .sourceVerify: return "Reading the card again"
+        case .reports: return "Writing checksums and report"
+        default: return rawValue
+        }
+    }
 }
 
 /// Severity-typed message with a stable identity — duplicate strings must
@@ -318,7 +375,7 @@ final class Job: ObservableObject, Identifiable {
     private var pausedAt: Date?
 
     /// What the card says it is doing right now.
-    var activityText: String { isPaused ? "Paused" : phase.rawValue }
+    var activityText: String { isPaused ? "Paused" : phase.displayName }
 
     func markPaused(at now: Date = Date()) {
         guard !isPaused else { return }
@@ -371,8 +428,13 @@ final class Job: ObservableObject, Identifiable {
     /// The engine's full_flush_before_close; false when a network share
     /// synced through its server instead (nil: not reported).
     @Published var mediaFlushConfirmed: Bool?
+    /// The engine's source_read_count (nil: not reported, e.g. older journals).
+    @Published var sourceReadCount: Int?
     @Published var wipeBlockers: [String] = []
     private(set) var messages: [JobMessage] = []
+    /// Starts of the engine's own wording for files that already got a plain
+    /// line from a per-file event, so job_done does not list them twice.
+    var reportedProblemPrefixes: Set<String> = []
     private(set) var errorCount = 0
     private(set) var warningCount = 0
     @Published var reportPath: String?
@@ -384,7 +446,7 @@ final class Job: ObservableObject, Identifiable {
     // and verified-progress per root from file_done's status map.
     @Published var laneRoots: [String] = []
     var destProgress: [String: DestProgress] = [:]
-    /// A later Verify Existing Custody run over one of this job's lanes. The
+    /// A later Verify Old Copies run over one of this job's lanes. The
     /// offload verdict stays what the offload proved; this is a separate,
     /// dated result, so the workbench can never show only the happy earlier
     /// one after a newer check found damage (Codex desktop QA 2026-09-15,
@@ -393,7 +455,7 @@ final class Job: ObservableObject, Identifiable {
     @Published var custodyFailures: [String: LaterVerification] = [:]
     var hasCustodyFailure: Bool { !custodyFailures.isEmpty }
     var currentCustodyEcho: String? {
-        if hasCustodyFailure { return "custody check failed, keep the card" }
+        if hasCustodyFailure { return "damaged copy found, keep the card" }
         if stoppedByOperator { return "stopped · keep the card" }
         return verifiedNeedsAttention ? "verified · keep the card" : verdict.railEcho
     }
@@ -425,16 +487,29 @@ final class Job: ObservableObject, Identifiable {
 
     /// The verdict words for this job on every surface that names one job.
     var verdictLine: String {
-        verifiedNeedsAttention ? VerdictBadge.attentionLine : verdict.displayLine
+        verifiedNeedsAttention || safeWithdrawnByCopyChange
+            ? VerdictBadge.attentionLine : verdict.displayLine
     }
+
+    /// SAFE was withdrawn because a copy changed or went missing, not because
+    /// a drive was ejected at wrap: the verdict words must stop saying clear.
+    var safeWithdrawnByCopyChange: Bool {
+        verdict == .safeToWipe && destinationAuthorityWithdrawn != nil
+            && !destinationAuthorityWithdrawnByEjection
+    }
+
+    /// Verdict words for surfaces that name one job: an operator stop reads
+    /// as a stop, not an alarm. Exports keep verdictLine.
+    var displayVerdictLine: String { stoppedByOperator ? VerdictBadge.stoppedLine : verdictLine }
 
     /// What VoiceOver says when this job finishes.
     var spokenResult: String {
-        "\(label): " + verdictLine.lowercased().replacingOccurrences(of: " · ", with: ", ")
+        "\(label): " + displayVerdictLine.lowercased().replacingOccurrences(of: " · ", with: ", ")
     }
 
     /// A routine reason in plain words. The engine's wording stays in the
-    /// receipt and report; anything unrecognized shows as written.
+    /// receipt; anything unrecognized shows as written. report.py
+    /// _plain_blocker mirrors this for the HTML report; change the two together.
     nonisolated static func plainWipeBlocker(_ blocker: String) -> String {
         if blocker.hasPrefix("copies span only 1 known physical device(s); 2+ required") {
             return "Only one separate drive has a verified copy. Add a second drive to clear this card."
@@ -443,10 +518,10 @@ final class Job: ObservableObject, Identifiable {
             return "Dumptruck couldn't confirm these drives are separate disks."
         }
         if blocker == "no consistent second source read this run" {
-            return "The card wasn't read a second time (Settings › Transfers)."
+            return "A second read of the card didn't confirm it this run: it didn't run, didn't finish, or didn't match."
         }
         if blocker.hasSuffix("(--reverify-existing re-reads them)") {
-            return "Files from earlier offloads weren't re-read. Maximum verification (Settings › Transfers) reads them again."
+            return "Files from earlier offloads weren't re-read. Maximum verification (Settings > Transfers) reads them again."
         }
         if blocker == "source tree changed after the initial scan" {
             return "The card changed while it was being copied. Offload it again before clearing it."
@@ -464,10 +539,30 @@ final class Job: ObservableObject, Identifiable {
             return "A drive couldn't be read back directly, so its check is weaker. Keep the card, or try another drive."
         }
         if blocker == "no destination copy was fully read this run" {
-            return "Nothing was read back this run. Keep the card, or use Maximum verification (Settings › Transfers)."
+            return "Nothing was read back this run. Keep the card, or use Maximum verification (Settings > Transfers)."
         }
         if blocker == "camera-written MHL custody was not preserved consistently" {
             return "The camera's own checksum records didn't copy cleanly. Keep the card."
+        }
+        // App-made reasons, matched by their stored text (journals keep it).
+        if blocker.hasPrefix("a previous custody check found damage")
+            || blocker.hasPrefix("a previous check found damage in a copy") {
+            return "An earlier check found damage in a copy of this card. Run Verify Old Copies on that drive. Keep the card until it passes."
+        }
+        if blocker.hasPrefix("a later verification found damage in ") {
+            let rest = blocker.dropFirst("a later verification found damage in ".count)
+            let folder = rest.split(separator: ":", maxSplits: 1).first.map(String.init) ?? "a copy"
+            return "A later check found damage in \(folder). Keep the card."
+        }
+        if blocker == "terminal verification did not authorize clearing"
+            || blocker == "terminal verification did not authorize wiping" {
+            return "This run's final checks didn't pass. Keep the card."
+        }
+        if blocker == "transfer interrupted before terminal verification" {
+            return "Dumptruck quit before this transfer finished its checks. Keep the card."
+        }
+        if blocker.hasPrefix("picked files:") {
+            return "Picked files, not a whole card."
         }
         return blocker.replacingOccurrences(of: "SAFE TO WIPE needs", with: "Clearing a card needs")
     }
@@ -479,6 +574,9 @@ final class Job: ObservableObject, Identifiable {
     var finishedDate: Date?
     var rereadDone: Int64 = 0
     var rereadTotal: Int64 = 0
+    // Clips analysed for the report, so a long report phase shows a count.
+    var reportDone = 0
+    var reportTotal = 0
     // Live throughput (agy GUI audit rank 1): a blank bar can't distinguish
     // 1,200 MB/s from a dying cable at 4 MB/s. Sampled ~1 Hz from progress
     // events; history feeds the sparkline.
@@ -938,8 +1036,8 @@ final class Job: ObservableObject, Identifiable {
         // Finder browsing no longer lands here (source watchers ignore its
         // .DS_Store, "._" sidecars and tags), so this is a real change to a
         // file on the card: say that plainly (Joshua, 2026-09-28).
-        error("source changed after Start: a file on the card was added, removed, renamed "
-              + "or rewritten while it was copying. This run cannot authorize wiping the card.")
+        error("Source changed after Start: a file on the card was added, removed, renamed "
+              + "or rewritten while it was copying. This run cannot mark the card safe to clear.")
         return true
     }
 
@@ -975,8 +1073,8 @@ final class Job: ObservableObject, Identifiable {
         destinationAuthorityWithdrawn = reason
         destinationAuthorityWithdrawnRoot = root
         destinationAuthorityWithdrawnByEjection = ejected && root != nil
-        warn("current wipe authority withdrawn: \(reason). The verdict above "
-             + "records what this run proved; verify the copies again before wiping.")
+        warn("current clearing permission withdrawn: \(reason). The verdict above "
+             + "records what this run proved; verify the copies again before clearing.")
         return true
     }
 
@@ -993,6 +1091,18 @@ final class Job: ObservableObject, Identifiable {
         safeToWipe = false
     }
 
+    static let staleReportWarning = "The card changed while the report was being written. "
+        + "The report and receipt on the drives show the earlier verdict and do not list the "
+        + "new files. Keep the card and copy it again."
+
+    /// Report files already on the drives are never rewritten, so when the
+    /// card changes after they were written, the job says they are stale.
+    func warnIfReportPredatesSourceMutation() {
+        guard !reportPaths.isEmpty || receiptPath != nil else { return }
+        guard !messages.contains(where: { $0.text == Self.staleReportWarning }) else { return }
+        warn(Self.staleReportWarning)
+    }
+
     /// A terminal result is not durable evidence until the journal commit
     /// succeeds. If that commit fails, revoke every pending and published
     /// safety bit before any badge, notification, webhook, or eject control
@@ -1004,7 +1114,7 @@ final class Job: ObservableObject, Identifiable {
         phase = .failed
         fullyVerified = false
         safeToWipe = false
-        let message = "job journal could not record the terminal result: "
+        let message = "The job history couldn't record the result: "
             + Job.Verdict.failed.displayLine + " (\(detail))"
         if !messages.contains(where: { $0.text == message }) {
             error(message)
@@ -1071,8 +1181,8 @@ final class Job: ObservableObject, Identifiable {
     /// run slightly ahead of the finished-file count.
     nonisolated static func copyFilesLine(copied: Int, alreadyOffloaded: Int, total: Int) -> String {
         let done = copied + alreadyOffloaded
-        let line = "\(done) of \(total) \(total == 1 ? "file" : "files") done"
-        return alreadyOffloaded > 0 ? line + " · \(alreadyOffloaded) already offloaded" : line
+        let line = "\(done.formatted()) of \(total.formatted()) \(total == 1 ? "file" : "files") done"
+        return alreadyOffloaded > 0 ? line + " · \(alreadyOffloaded.formatted()) already offloaded" : line
     }
 
     var isRunning: Bool {

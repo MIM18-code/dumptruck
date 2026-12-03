@@ -7,6 +7,16 @@ struct ConnectedShelfInteraction: NSViewRepresentable {
     let frames: [String: CGRect]
     @Binding var selection: Set<String>
 
+    /// Tile frames clipped to the visible shelf. A tile scrolled out of
+    /// view keeps a frame above or below the shelf, and a marquee that
+    /// overshoots the edge must not select a tile the operator can't see.
+    static func visibleFrames(_ frames: [String: CGRect], in viewport: CGRect) -> [String: CGRect] {
+        frames.compactMapValues { frame in
+            let visible = frame.intersection(viewport)
+            return visible.isNull || visible.isEmpty ? nil : visible
+        }
+    }
+
     func makeNSView(context: Context) -> ShelfSelectionView {
         ShelfSelectionView()
     }

@@ -28,7 +28,8 @@ struct ExistingVerificationView: View {
         .frame(minWidth: 720, minHeight: 520)
         .quickLookPreview($quickLookURL)
         // While a run is live the title-bar close button is off (⌘W then
-        // beeps), so the only way out is Close, which asks first. Closing
+        // beeps; the action bar says why), so the only way out is Close,
+        // which asks first. Closing
         // used to cancel an hours-long re-read without a word (Joshua,
         // 2026-09-28).
         .background(CloseButtonLock(locked: model.isRunning))
@@ -60,19 +61,19 @@ struct ExistingVerificationView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Label("Verify Existing Custody", systemImage: "checkmark.shield")
+            Label("Verify Old Copies", systemImage: "checkmark.shield")
                 .font(.title2.weight(.semibold))
-            Text("Re-read destination checksums against its sealed ASC MHL history.")
+            Text("Re-reads every file in a folder Dumptruck copied and compares it with the saved checksums.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-            Text("This verifies the selected destination only. It never authorizes wiping a source card.")
+            Text("This verifies the selected card folder only. It never authorizes clearing a source card.")
                 .font(Typo.safety)
                 .foregroundStyle(Semantics.warningText)
         }
     }
 
     private var folderSelection: some View {
-        GroupBox("Existing destination folder") {
+        GroupBox("Card folder on a destination") {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: "folder.fill")
@@ -87,20 +88,27 @@ struct ExistingVerificationView: View {
                     } else {
                         Text("No folder selected")
                             .foregroundStyle(.secondary)
-                            .accessibilityLabel("No existing destination folder selected")
+                            .accessibilityLabel("No card folder selected")
                     }
                     Spacer(minLength: 0)
                 }
                 HStack {
                     Button("Choose Folder…") { model.chooseFolder() }
-                        .accessibilityLabel("Choose an existing destination folder")
+                        .accessibilityLabel("Choose a card folder on a destination")
                         .disabled(model.isRunning)
+                        .help(model.isRunning ? "Available when the verification finishes or is cancelled" : "")
                     if model.selectedFolderPath != nil {
                         Button("Clear") { model.clearSelection() }
                             .buttonStyle(HoverHighlightButtonStyle())
-                            .accessibilityLabel("Clear selected destination folder")
+                            .accessibilityLabel("Clear selected card folder")
                             .disabled(model.isRunning)
+                            .help(model.isRunning ? "Available when the verification finishes or is cancelled" : "")
                     }
+                }
+                if model.isRunning {
+                    Text("The folder is locked while verification runs.")
+                        .font(Typo.evidenceQuiet)
+                        .foregroundStyle(.secondary)
                 }
             }
             .padding(.top, 2)
@@ -115,18 +123,24 @@ struct ExistingVerificationView: View {
                 case .idle:
                     Label("Ready to verify", systemImage: "circle.dashed")
                         .foregroundStyle(.secondary)
-                    Text("The engine emits only a terminal summary for this command; per-file progress and current-file names are not available.")
-                        .font(Typo.evidenceQuiet)
-                        .foregroundStyle(.secondary)
                 case .running, .cancelling:
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
                         Text(model.status == .cancelling
                              ? "Cancelling verification…"
-                             : "Checking sealed custody…")
+                             : "Re-reading files…")
                             .font(Typo.safety)
                     }
-                    Text("No per-file progress is emitted by the verify command.")
+                    // No per-file progress exists, so a ticking clock is the
+                    // only sign the re-read has not hung.
+                    if let start = model.runStartedAt {
+                        TimelineView(.periodic(from: start, by: 1)) { context in
+                            Text("\(elapsedString(context.date.timeIntervalSince(start))) elapsed")
+                                .font(Typo.evidence.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Text("Progress isn't shown file by file. The result appears when every file has been re-read. A full re-read takes about as long as the original copy; a 2 TB folder can take close to an hour.")
                         .font(Typo.evidenceQuiet)
                         .foregroundStyle(.secondary)
                 case .verified:
@@ -134,9 +148,9 @@ struct ExistingVerificationView: View {
                         .font(.headline.weight(.semibold))
                         .foregroundStyle(Semantics.successText)
                     if let summary = model.summary {
-                        Text("\(summary.passed) sealed file\(summary.passed == 1 ? "" : "s") matched on a checksum re-read in \(formatSeconds(summary.seconds)).")
+                        Text("\(summary.passed) file\(summary.passed == 1 ? "" : "s") matched on a checksum re-read in \(formatSeconds(summary.seconds)).")
                             .font(Typo.evidence)
-                        Text("F_NOCACHE: \(summary.fNocache ? "established" : "not established on every read")")
+                        Text(summary.fNocache ? "Drive read directly (not from memory)" : "Some reads may have come from memory")
                             .font(Typo.evidenceQuiet)
                             .foregroundStyle(summary.fNocache ? Semantics.successText : Semantics.warningText)
                     }
@@ -168,35 +182,40 @@ struct ExistingVerificationView: View {
     }
 
     private func evidencePanel(_ summary: ExistingVerificationSummary) -> some View {
-        GroupBox("Custody evidence") {
+        GroupBox("Results") {
             ScrollView {
                 VStack(alignment: .leading, spacing: 11) {
                     HStack(spacing: 14) {
                         evidenceMetric("Passed", value: summary.passed,
-                                       color: summary.failed.isEmpty
+                                       color: summary.failedCount == 0
                                        ? Semantics.successText : Semantics.warningText)
-                        evidenceMetric("Failed", value: summary.failed.count,
-                                       color: summary.failed.isEmpty
+                        evidenceMetric("Failed", value: summary.failedCount,
+                                       color: summary.failedCount == 0
                                        ? .secondary : Semantics.dangerText)
-                        evidenceMetric("Missing", value: summary.missing.count,
-                                       color: summary.missing.isEmpty
+                        evidenceMetric("Missing", value: summary.missingCount,
+                                       color: summary.missingCount == 0
                                        ? .secondary : Semantics.dangerText)
-                        evidenceMetric("New", value: summary.new.count,
-                                       color: summary.new.isEmpty
+                        evidenceMetric("New", value: summary.newCount,
+                                       color: summary.newCount == 0
                                        ? .secondary : Semantics.warningText)
-                        evidenceMetric("Unverifiable", value: summary.unverifiable.count,
-                                       color: summary.unverifiable.isEmpty
+                        evidenceMetric("Unverifiable", value: summary.unverifiableCount,
+                                       color: summary.unverifiableCount == 0
                                        ? .secondary : Semantics.dangerText)
                     }
 
-                    evidenceList(title: "Checksum failures", values: summary.failed)
-                    evidenceList(title: "Missing sealed files", values: summary.missing)
-                    evidenceList(title: "Unmanifested new files", values: summary.new)
-                    evidenceList(title: "Unverifiable files", values: summary.unverifiable)
-                    evidenceList(title: "MHL chain problems", values: summary.chainProblems)
-                    emittedPaths(title: "Reports emitted by the engine",
+                    evidenceList(title: "Checksum failures", values: summary.failed,
+                                 total: summary.failedCount)
+                    evidenceList(title: "Missing files", values: summary.missing,
+                                 total: summary.missingCount)
+                    evidenceList(title: "Files not in the checksum list", values: summary.new,
+                                 total: summary.newCount)
+                    evidenceList(title: "Unverifiable files", values: summary.unverifiable,
+                                 total: summary.unverifiableCount)
+                    evidenceList(title: "Checksum list problems", values: summary.chainProblems,
+                                 total: summary.chainProblemsCount)
+                    emittedPaths(title: "Reports",
                                  values: summary.reportPaths)
-                    emittedPaths(title: "Custody paths emitted by the engine",
+                    emittedPaths(title: "Checksum lists",
                                  values: summary.custodyPaths)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -219,7 +238,7 @@ struct ExistingVerificationView: View {
     }
 
     @ViewBuilder
-    private func evidenceList(title: String, values: [String]) -> some View {
+    private func evidenceList(title: String, values: [String], total: Int) -> some View {
         if !values.isEmpty {
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
@@ -229,8 +248,10 @@ struct ExistingVerificationView: View {
                         .font(Typo.evidence.monospaced())
                         .textSelection(.enabled)
                 }
-                if values.count > 100 {
-                    Text("… and \(values.count - 100) more")
+                // The engine sends only the first part of a very long list;
+                // `total` is the true number.
+                if total > min(values.count, 100) {
+                    Text("… and \(total - min(values.count, 100)) more")
                         .font(Typo.evidenceQuiet)
                         .foregroundStyle(.secondary)
                 }
@@ -277,18 +298,30 @@ struct ExistingVerificationView: View {
                 if model.status == .running { confirmStop = true } else { dismiss() }
             }
                 .keyboardShortcut(.cancelAction)
-                .accessibilityLabel("Close existing custody verification")
+                .help(model.status == .running ? "Asks before stopping the re-read" : "Close this window")
+                .accessibilityLabel("Close Verify Old Copies")
+            // The title-bar close button and ⌘W are off while a run is live;
+            // say why here so they do not just beep. While cancelling, Close
+            // closes at once, so it no longer asks.
+            if model.isRunning {
+                Text(model.status == .running
+                     ? "This window can't be closed while verifying. Close asks before stopping the re-read."
+                     : "Stopping the re-read. Click Close to close this window now.")
+                    .font(Typo.evidenceQuiet)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Spacer()
             if model.isRunning {
                 Button("Cancel Verification") { model.cancelVerification() }
                     .buttonStyle(.bordered)
-                    .accessibilityLabel("Cancel the running custody verification")
+                    .accessibilityLabel("Cancel the running check")
             } else {
                 Button("Verify Folder") { model.startVerification() }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(model.selectedFolderPath == nil)
-                    .accessibilityLabel("Verify selected folder against its sealed ASC MHL custody")
+                    .accessibilityLabel("Re-check the selected folder against its saved checksums")
             }
         }
     }

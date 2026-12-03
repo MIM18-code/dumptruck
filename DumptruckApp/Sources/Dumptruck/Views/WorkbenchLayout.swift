@@ -40,12 +40,16 @@ struct WorkbenchLayout<S: View, C: View, D: View>: View {
                     .background(Color.black.opacity(0.06))
                     .background(.bar)
                 RailDivider(width: $sourceWidth, edge: .leading,
-                            bound: bound(total: geo.size.width, other: widths.dest))
+                            bound: bound(total: geo.size.width, other: widths.dest),
+                            displayed: widths.source,
+                            onBegin: { sourceWidth = widths.source; destWidth = widths.dest })
                     .disabled(focusJobs)
                 center
                     .frame(maxWidth: .infinity)
                 RailDivider(width: $destWidth, edge: .trailing,
-                            bound: bound(total: geo.size.width, other: widths.source))
+                            bound: bound(total: geo.size.width, other: widths.source),
+                            displayed: widths.dest,
+                            onBegin: { sourceWidth = widths.source; destWidth = widths.dest })
                     .disabled(focusJobs)
                 destinations
                     .frame(width: focusJobs ? Self.spineWidth : widths.dest)
@@ -66,7 +70,8 @@ struct WorkbenchLayout<S: View, C: View, D: View>: View {
     /// When that window returns to the supported 940pt minimum, scale only the
     /// preference *above* each rail's floor so the center still receives its
     /// promised 440pt. The stored preferences are untouched and return when
-    /// the window grows again.
+    /// the window grows again. A drag on a scaled window adopts the drawn
+    /// widths as the new preferences.
     private func effectiveWidths(total: Double) -> (source: Double, dest: Double) {
         let s = min(max(sourceWidth, Self.railMin), Self.railMax)
         let d = min(max(destWidth, Self.railMin), Self.railMax)
@@ -99,10 +104,16 @@ struct RailDivider: View {
     @Binding var width: Double
     let edge: HorizontalEdge
     let bound: ClosedRange<Double>
+    /// The width actually drawn, which differs from `width` (the stored
+    /// preference) when a narrow window scales the rails down.
+    let displayed: Double
+    /// Stores both drawn widths, so a drag starts from what the operator sees.
+    let onBegin: () -> Void
     @State private var start: Double?
     /// True while the drag is pinned against a clamp bound — so the wall is
     /// felt once on arrival, not re-tapped on every frame of the same drag.
     @State private var hitEdge = false
+    @State private var hovering = false
     @Environment(\.isEnabled) private var isEnabled
 
     private static let step = 16.0
@@ -116,18 +127,22 @@ struct RailDivider: View {
             .onHover { inside in
                 // §8: a disabled divider must not promise a drag it will not
                 // perform (focusJobs pins both rails to 56pt spines).
+                // Mid-drag the pointer can leave the 8pt strip (pinned at a
+                // bound, or a fast flick); keep the resize cursor until release.
+                hovering = inside
                 if inside && isEnabled { NSCursor.resizeLeftRight.set() }
-                else { NSCursor.arrow.set() }
+                else if start == nil { NSCursor.arrow.set() }
             }
             .onChange(of: isEnabled) { _, nowEnabled in
                 if !nowEnabled { NSCursor.arrow.set() }   // cursor set while hovered, then disabled
             }
             .gesture(DragGesture(minimumDistance: 1).onChanged { g in
-                let base = start ?? width
-                if start == nil { start = width }
+                if start == nil { onBegin(); start = displayed }
+                let base = start ?? displayed
                 let delta = edge == .leading ? g.translation.width : -g.translation.width
                 let requested = base + delta
                 width = min(max(requested, bound.lowerBound), bound.upperBound)
+                NSCursor.resizeLeftRight.set()
                 let atEdge = requested < bound.lowerBound || requested > bound.upperBound
                 if atEdge != hitEdge {
                     if atEdge { Haptics.level() }
@@ -136,15 +151,16 @@ struct RailDivider: View {
             }.onEnded { _ in
                 start = nil
                 hitEdge = false
+                if !hovering { NSCursor.arrow.set() }
             })
             .accessibilityElement()
             .accessibilityLabel(edge == .leading ? "Sources rail width"
                                                  : "Destinations rail width")
-            .accessibilityValue("\(Int(width.rounded())) points")
+            .accessibilityValue("\(Int(displayed.rounded())) points")
             .accessibilityAdjustableAction { direction in
                 switch direction {
-                case .increment: width = min(width + Self.step, bound.upperBound)
-                case .decrement: width = max(width - Self.step, bound.lowerBound)
+                case .increment: onBegin(); width = min(displayed + Self.step, bound.upperBound)
+                case .decrement: onBegin(); width = max(displayed - Self.step, bound.lowerBound)
                 @unknown default: break
                 }
             }

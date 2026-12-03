@@ -137,14 +137,20 @@ final class ExistingVerificationModel: ObservableObject {
     @Published private(set) var summary: ExistingVerificationSummary?
     @Published private(set) var failureReason: String?
     @Published private(set) var stderrText = ""
-    /// Fired once per settled run that produced a summary, with the folder
-    /// it verified. The workbench attaches it to the matching job.
+    /// When the current re-read began, so the window can show it is alive.
+    @Published private(set) var runStartedAt: Date?
+    /// Fired once per settled run whose result may go on the card: a
+    /// verified summary, or a failed run's damage findings. A clean summary
+    /// from an untrusted run is not passed. The workbench attaches it to the
+    /// matching job.
     var onSettled: ((String, ExistingVerificationSummary) -> Void)?
 
     private var processBox: ExistingVerificationProcessBox?
     private var process: Process?
     private var streamState: ExistingVerificationStreamState?
     private var runID: UUID?
+    /// A re-read can run for hours; without this an idle Mac sleeps mid-check.
+    private var sleepActivity: NSObjectProtocol?
 
     var isRunning: Bool {
         status == .running || status == .cancelling
@@ -176,6 +182,7 @@ final class ExistingVerificationModel: ObservableObject {
         let panel = NSOpenPanel()
         panel.title = "Choose Existing Folder to Verify"
         panel.prompt = "Verify Folder"
+        panel.message = "Choose a card folder (for example A001) on a destination drive, not the drive itself."
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
@@ -210,7 +217,7 @@ final class ExistingVerificationModel: ObservableObject {
     func startVerification() {
         guard !isRunning else { return }
         guard let selectedFolderPath else {
-            failBeforeLaunch("Choose an existing destination folder first.")
+            failBeforeLaunch("Choose a card folder first.")
             return
         }
         guard Self.isExistingDirectory(selectedFolderPath),
@@ -253,7 +260,9 @@ final class ExistingVerificationModel: ObservableObject {
         summary = nil
         failureReason = nil
         stderrText = ""
+        runStartedAt = Date()
         status = .running
+        beginSleepActivity()
 
         p.terminationHandler = { [weak self, weak state] proc in
             guard let state else { return }
@@ -299,6 +308,7 @@ final class ExistingVerificationModel: ObservableObject {
             self.process = nil
             self.streamState = nil
             self.runID = nil
+            endSleepActivity()
             failBeforeLaunch("Could not start verification engine: \(error.localizedDescription)")
             return
         }
@@ -370,6 +380,7 @@ final class ExistingVerificationModel: ObservableObject {
             process = nil
             streamState = nil
             self.runID = nil
+            endSleepActivity()
         }
         self.stderrText = stderr
         switch outcome {
@@ -382,12 +393,13 @@ final class ExistingVerificationModel: ObservableObject {
             status = .failed
             failureReason = reason
         }
-        if let folder = selectedFolderPath, let settled = self.summary {
+        if let folder = selectedFolderPath, let settled = outcome.cardSummary {
             onSettled?(folder, settled)
         }
     }
 
     private func failBeforeLaunch(_ reason: String) {
+        endSleepActivity()
         summary = nil
         status = .failed
         failureReason = reason
@@ -400,6 +412,20 @@ final class ExistingVerificationModel: ObservableObject {
         // model. A detached verifier must never outlive its owner.
         processBox?.terminate()
         processBox?.forceKillIfRunning()
+        if let sleepActivity { ProcessInfo.processInfo.endActivity(sleepActivity) }
+    }
+
+    private func beginSleepActivity() {
+        guard sleepActivity == nil else { return }
+        sleepActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.idleSystemSleepDisabled, .suddenTerminationDisabled],
+            reason: "Dumptruck is re-checking old copies")
+    }
+
+    private func endSleepActivity() {
+        guard let token = sleepActivity else { return }
+        ProcessInfo.processInfo.endActivity(token)
+        sleepActivity = nil
     }
 
     private static func isExistingDirectory(_ path: String) -> Bool {

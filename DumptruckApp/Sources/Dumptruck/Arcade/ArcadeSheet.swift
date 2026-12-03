@@ -15,6 +15,10 @@ struct ArcadeSheet: View {
     /// said "live" while every key went to the other window and the truck
     /// crashed unattended (Joshua, 2026-09-28).
     @State private var windowKey = true
+    /// Failures the operator has seen or that stood before the sheet opened.
+    /// A new failure not in this set pauses the game so the fun layer never
+    /// competes with it.
+    @State private var seenFailures: Set<UUID> = []
 
     var body: some View {
         VStack(spacing: 12) {
@@ -22,13 +26,14 @@ struct ArcadeSheet: View {
                 Label("The Dump Yard", systemImage: "gamecontroller.fill")
                     .font(.headline)
                 Spacer()
-                Picker("", selection: $game) {
+                Picker("Game", selection: $game) {
                     Text("Gravel Drop").tag(0)
                     Text("Checksum Pairs").tag(1)
                     Text("Convoy").tag(2)
                     Text("Scavenger").tag(3)
                 }
                 .pickerStyle(.segmented)
+                .labelsHidden()
                 .frame(width: 420)
                 Button {
                     dismiss()
@@ -56,6 +61,7 @@ struct ArcadeSheet: View {
             // playing"). The material overlay also blocks game gestures.
             Group {
                 let live = scenePhase == .active && windowVisible && windowKey
+                    && interruptingAlarm == nil
                 ZStack {
                     switch game {
                     case 0: GravelDropView(paused: !live)
@@ -63,7 +69,16 @@ struct ArcadeSheet: View {
                     case 2: ConvoyView(paused: !live)
                     default: ScavengerView(paused: !live)
                     }
-                    if !live {
+                    if let alarm = interruptingAlarm {
+                        VStack(spacing: 10) {
+                            ContentUnavailableView("A card needs you",
+                                                   systemImage: "exclamationmark.triangle.fill",
+                                                   description: Text("\(alarm.label) did not finish clean. Check it before you clear anything."))
+                            Button("Keep Playing") { seenFailures.insert(alarm.id) }
+                                .buttonStyle(HoverHighlightButtonStyle())
+                        }
+                        .background(.regularMaterial)
+                    } else if !live {
                         ContentUnavailableView("Dump Yard paused",
                                                systemImage: "pause.circle",
                                                description: Text(scenePhase == .active && windowVisible
@@ -84,7 +99,13 @@ struct ArcadeSheet: View {
             // A game left mid-note must not keep ringing under its sibling.
             ArcadeSounds.stopAll()
         }
+        .onChange(of: interruptingAlarm?.id) { _, id in
+            // Cut any game sound still ringing so the failure is heard alone.
+            if id != nil { ArcadeSounds.stopAll() }
+        }
         .onAppear {
+            // A failure already standing when the sheet opens must not block play.
+            seenFailures = Set(model.jobs.filter { $0.verdict == .failed || $0.verdict == .unverified }.map(\.id))
             // Let AppKit finish attaching the sheet before resolving its own
             // window; the parent is legitimately occluded by that sheet.
             DispatchQueue.main.async { refreshWindowVisibility() }
@@ -130,10 +151,20 @@ struct ArcadeSheet: View {
     private var alarmJob: Job? {
         let raw = UserDefaults.standard.string(
             forKey: ReceiptVisibility.clearedIDsKey) ?? ""
-        return model.jobs.first(where: { job in
-            guard !job.isRunning,
-                  job.verdict == .failed || job.verdict == .unverified else { return false }
+        let standing = model.jobs.filter { job in
+            guard !job.isRunning, ArcadeJobStatus.needsAlarmRow(job) else { return false }
             return !ReceiptVisibility.isCleared(job, raw: raw)
+        }
+        return ArcadeJobStatus.alarmPick(standing, statusID: statusJob?.id)
+    }
+
+    /// The newest failure the operator has not yet seen here. Jobs the
+    /// operator stopped never interrupt (no beeper or banner on Stop either).
+    private var interruptingAlarm: Job? {
+        model.jobs.first(where: { job in
+            !job.isRunning && !job.restoredFromJournal && !job.stopRequested
+                && (job.verdict == .failed || job.verdict == .unverified)
+                && !seenFailures.contains(job.id)
         })
     }
 
@@ -160,19 +191,73 @@ struct ArcadeSheet: View {
 
 /// A modal game may cover the job card, so repeat the SAME Job.verdict at the
 /// top of the sheet. This is a pointer, not a second safety state machine.
-private struct ArcadeJobStatus: View {
+struct ArcadeJobStatus: View {
     @ObservedObject var job: Job
 
+    /// Standing keep-card facts the main window shows on the card. A routine
+    /// backup-drive eject at wrap stays a quiet qualifier, not an alarm row.
+    static func needsAlarmRow(_ job: Job) -> Bool {
+        job.verdict == .failed || job.verdict == .unverified
+            || job.verifiedNeedsAttention || job.hasCustodyFailure
+            || (job.destinationAuthorityWithdrawn != nil
+                && !job.destinationAuthorityWithdrawnByEjection)
+    }
+
+    /// The job for the alarm row. A failure outranks a keep-card note, so a
+    /// newer note never hides an older failure, and the job already in the
+    /// status row is skipped so a second standing problem still shows.
+    static func alarmPick(_ standing: [Job], statusID: UUID?) -> Job? {
+        let others = standing.filter { $0.id != statusID }
+        return others.first(where: { $0.verdict == .failed || $0.verdict == .unverified })
+            ?? others.first
+    }
+
+    /// One keep-card line under the badge, same order as the card's header.
+    static func qualifier(_ job: Job) -> String? {
+        if job.hasCustodyFailure { return "A later check found a damaged copy. Keep the card." }
+        if let drive = job.ejectedDestinationName {
+            return "\(drive) was ejected. Verify again before clearing the card."
+        }
+        if job.destinationAuthorityWithdrawn != nil {
+            return "Clearing is no longer safe. Keep the card. The verdict above is historical."
+        }
+        if job.destinationCheckPending { return VerdictBadge.checkingLine }
+        if job.verifiedNeedsAttention { return "Verified. Keep the card." }
+        return nil
+    }
+
     var body: some View {
-        HStack(spacing: 8) {
-            Text(job.label)
-                .font(.caption.monospaced())
-                .lineLimit(1).truncationMode(.middle)
-            Spacer()
-            VerdictBadge(verdict: job.verdict, phaseText: job.phase.rawValue,
-                         authorityWithdrawn: job.destinationAuthorityWithdrawn != nil,
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(job.label)
+                    .font(.caption.monospaced())
+                    .lineLimit(1).truncationMode(.middle)
+                Spacer()
+                VerdictBadge(verdict: job.verdict, phaseText: job.activityText,
+                             paused: job.isPaused,
+                             authorityWithdrawn: job.destinationAuthorityWithdrawn != nil,
+                             copyChanged: job.safeWithdrawnByCopyChange,
                              needsAttention: job.verifiedNeedsAttention,
-                         stopped: job.stoppedByOperator)
+                             stopped: job.stoppedByOperator, compact: true)
+            }
+            // Same 120 s threshold as the simple-view card, so the sheet does
+            // not show a stall the card itself would still hide.
+            if job.stallSeconds >= 120, let note = job.stallObservation {
+                Label(note, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(Semantics.warningText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let q = Self.qualifier(job) {
+                // Damage and a changed copy are red on the job card; the
+                // sheet must not read calmer. A routine eject stays amber.
+                let damaged = job.hasCustodyFailure
+                    || (job.destinationAuthorityWithdrawn != nil && job.ejectedDestinationName == nil)
+                Text(q).font(.caption)
+                    .foregroundStyle(q == VerdictBadge.checkingLine ? Semantics.runningText
+                                     : damaged ? Semantics.dangerText : Semantics.warningText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
         .background(.quaternary.opacity(0.35), in: .rect(cornerRadius: 8))

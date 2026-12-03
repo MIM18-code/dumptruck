@@ -13,14 +13,23 @@ struct VerdictBadge: View {
     /// it must not stay bright green beside "verify again before wiping"
     /// (Codex GUI review of 0.5.9).
     var authorityWithdrawn = false
+    /// Withdrawn because a copy changed or went missing (not a wrap-time
+    /// eject): the words become KEEP CARD, not only the colour.
+    var copyChanged = false
     /// A verified copy with something the operator must look at
     /// (Job.verifiedNeedsAttention): amber, with its own words.
     var needsAttention = false
     /// Job.stoppedByOperator: amber and its own words. The verdict stays
     /// FAILED for every safety decision.
     var stopped = false
+    /// The narrow list rows keep the smaller chip so the card name has room.
+    var compact = false
 
-    static let stoppedLine = "STOPPED · KEEP CARD"
+    // nonisolated: the webhook payload builds off the main actor.
+    nonisolated static let stoppedLine = "STOPPED · KEEP CARD"
+    /// Shared so the job card and the Dump Yard sheet say the same thing
+    /// while the copies are re-checked after SAFE.
+    static let checkingLine = "Checking copied files. Keep the card until this check finishes."
 
     private struct ChipStyle {
         let ink: AnyShapeStyle
@@ -82,6 +91,8 @@ struct VerdictBadge: View {
         Group {
             switch verdict {
             case .unverified:       chip(verdict.displayLine, "exclamationmark.triangle.fill")
+            case .safeToWipe where authorityWithdrawn && copyChanged:
+                chip(Self.attentionLine, "externaldrive.badge.exclamationmark")
             case .safeToWipe:       chip(verdict.displayLine, "checkmark.seal.fill")
             case .verifiedKeepCard:
                 if needsAttention {
@@ -115,7 +126,8 @@ struct VerdictBadge: View {
         // distinct subtree — codex review).
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(verdict == .running ? phaseText
-                            : (verdict == .verifiedKeepCard && needsAttention
+                            : ((verdict == .verifiedKeepCard && needsAttention)
+                                || (verdict == .safeToWipe && authorityWithdrawn && copyChanged)
                                ? Self.attentionLine
                                : (verdict == .failed && stopped ? Self.stoppedLine
                                                                 : verdict.displayLine)))
@@ -136,7 +148,7 @@ struct VerdictBadge: View {
     private func chip(_ text: String, _ symbol: String) -> some View {
         let s = style
         return Label(text, systemImage: symbol)
-            .font(.caption.weight(.semibold))
+            .font(compact ? Typo.evidence.weight(.semibold) : Typo.safety)
             .imageScale(.small)
             .tracking(0.4)
             .symbolEffect(.pulse, isActive: !reduceMotion && verdict == .running && !paused)

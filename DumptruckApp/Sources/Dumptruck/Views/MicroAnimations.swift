@@ -44,8 +44,10 @@ private struct VisibilityGate: ViewModifier {
             }
             .onReceive(NotificationCenter.default
                 .publisher(for: NSWindow.didChangeOcclusionStateNotification)) { _ in
+                    // canBecomeMain skips the menu bar item's window, which is
+                    // always visible and kept the gate open under a covered window.
                     windowVisible = NSApp.windows.contains {
-                        $0.isVisible && $0.occlusionState.contains(.visible)
+                        $0.canBecomeMain && $0.isVisible && $0.occlusionState.contains(.visible)
                     }
                     push()
                 }
@@ -73,7 +75,7 @@ private extension View {
 struct ManifestSealView: View {
     enum SealState: Equatable, Sendable {
         case idle       // Standby / pending (subtle hairline boundary)
-        case sealing    // Actively hashing manifests (quiet amber breathing pulse, mechanical notched rim)
+        case sealing    // Actively hashing manifests (quiet indigo breathing pulse, mechanical notched rim)
         case sealed     // Report written & sealed (crisp green stamped seal with embossed checkmark)
     }
 
@@ -143,14 +145,14 @@ struct ManifestSealView: View {
             .frame(width: size, height: size)
     }
 
-    // MARK: Sealing View (Amber Breathing Pulse)
+    // MARK: Sealing View (Indigo Breathing Pulse)
 
     private var staticSealingSeal: some View {
         ZStack {
             NotchedSealShape(teeth: 12, insetDepth: 1.2)
-                .stroke(Semantics.warningText, lineWidth: 1.2)
+                .stroke(Semantics.runningText, lineWidth: 1.2)
             Circle()
-                .fill(Semantics.warningText)
+                .fill(Semantics.runningText)
                 .frame(width: size * 0.38, height: size * 0.38)
         }
     }
@@ -165,17 +167,17 @@ struct ManifestSealView: View {
             ZStack {
                 // Subtle ambient glow
                 Circle()
-                    .fill(Semantics.warning.opacity(0.12 * breath))
+                    .fill(Semantics.running.opacity(0.12 * breath))
                     .frame(width: size * 1.3, height: size * 1.3)
 
                 // Mechanical notched rim
                 NotchedSealShape(teeth: 12, insetDepth: 1.2)
-                    .stroke(Semantics.warningText.opacity(outerAlpha), lineWidth: 1.2)
+                    .stroke(Semantics.runningText.opacity(outerAlpha), lineWidth: 1.2)
                     .frame(width: size, height: size)
 
                 // Concentric inner breathing pulse
                 Circle()
-                    .fill(Semantics.warningText.opacity(0.85 + 0.15 * breath))
+                    .fill(Semantics.runningText.opacity(0.85 + 0.15 * breath))
                     .frame(width: size * innerScale, height: size * innerScale)
             }
         }
@@ -189,7 +191,7 @@ struct ManifestSealView: View {
                 .fill(Semantics.successText)
             Image(systemName: "checkmark")
                 .font(.system(size: size * 0.52, weight: .bold))
-                .foregroundStyle(Color.white)
+                .foregroundStyle(Semantics.badgeInk)
         }
     }
 
@@ -203,10 +205,10 @@ struct ManifestSealView: View {
                         .stroke(Color.black.opacity(0.15), lineWidth: 0.8)
                 )
 
-            // Crisp stamped white checkmark
+            // Crisp stamped checkmark
             Image(systemName: "checkmark")
                 .font(.system(size: size * 0.52, weight: .bold))
-                .foregroundStyle(Color.white)
+                .foregroundStyle(Semantics.badgeInk)
                 .shadow(color: Color.black.opacity(0.2), radius: 0.5, x: 0, y: 0.5)
         }
         .scaleEffect(stampTrigger ? 1.0 : 1.18)
@@ -221,9 +223,9 @@ struct ManifestSealView: View {
 
     private var accessibilityDescription: String {
         switch state {
-        case .idle: return "Manifest sealing not started"
-        case .sealing: return "Sealing manifests in progress"
-        case .sealed: return "Manifests sealed and verified"
+        case .idle: return "Checksums not written yet"
+        case .sealing: return "Writing checksums in progress"
+        case .sealed: return "Checksums written and checked"
         }
     }
 }

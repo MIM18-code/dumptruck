@@ -19,6 +19,7 @@ HELPER_ENTITLEMENTS="$RELEASE_SIGNING_DIR/entitlements/camera-helper.plist"
 
 pick_signing_identity() {
     local identities developer_id
+    NOTARIZED=0
     identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
     developer_id="$(sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' <<< "$identities" | head -1)"
     if [ -n "${DUMPTRUCK_SIGN_IDENTITY:-}" ]; then
@@ -109,6 +110,7 @@ notary_submit() {
 # install of 0.5.19). Skips on the same terms as notarize_dmg.
 notarize_app() {
     local app="$1" archive submission
+    NOTARIZED=0
     if [ "$DEVELOPER_ID" != "1" ]; then
         echo "App not notarized: no Developer ID Application identity in the keychain."
         return 0
@@ -127,6 +129,7 @@ notarize_app() {
     xcrun stapler validate "$app"
     codesign --verify --deep --strict "$app"
     printf 'App notarized and stapled (submission %s)\n' "$submission"
+    NOTARIZED=1
 }
 
 # Sign the DMG, submit it, staple the ticket, and check Gatekeeper accepts

@@ -32,7 +32,7 @@ struct SaveIngestPresetSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Save ingest preset")
                 .font(.title3.weight(.semibold))
-            Text("This saves the current destinations, destination folder, folder template, verification, report, and queue settings. It never saves a card or starts a transfer.")
+            Text("This saves the current destinations, destination folder, project name, folder template, verification, report, and queue settings. It never saves a card or starts a transfer.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -40,7 +40,7 @@ struct SaveIngestPresetSheet: View {
             let preflight = templatePreflight
             if !preflight.template.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Organization template:")
+                    Text("Organize template:")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                     Text(preflight.template)
@@ -113,9 +113,9 @@ struct SaveIngestPresetSheet: View {
                 Text(report.summaryDescription)
                     .font(Typo.safety)
             } icon: {
-                Image(systemName: "exclamationmark.triangle.fill")
+                Image(systemName: "info.circle")
             }
-            .foregroundStyle(Semantics.warningText)
+            .foregroundStyle(.secondary)
             .accessibilityLabel("Preset template note: \(report.accessibilitySummary)")
         } else if report.hasFallback {
             Label {
@@ -128,7 +128,7 @@ struct SaveIngestPresetSheet: View {
             .accessibilityLabel("Preset template fallback inputs: \(report.accessibilitySummary)")
         } else if !report.tokens.isEmpty {
             Label {
-                Text("All \(report.tokens.count) template tokens resolved")
+                Text("Folder path ready")
                     .font(Typo.safety)
             } icon: {
                 Image(systemName: "checkmark.circle")

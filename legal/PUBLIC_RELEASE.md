@@ -24,7 +24,9 @@ contributions unless a separate agreement provides otherwise.
 ## Downloadable application
 
 Run `python3 packaging/prepare_runtime.py`, then `packaging/make_public_dmg.sh`. The
-builder produces a locally signed review candidate with Python, FFmpeg,
+builder signs with the Developer ID, notarizes and staples when that identity
+and a notarytool keychain profile are installed, and otherwise produces a
+locally signed review candidate. It includes Python, FFmpeg,
 artwork, sounds, and dependency notices. FFmpeg's source and build script ship
 inside the app. This fixes the former recipe's missing corresponding source.
 
@@ -33,9 +35,10 @@ include compiled RED and Blackmagic helpers under separate component terms.
 The public checkout cannot compile SDK-derived sources it does not contain.
 End users of a candidate with those helpers need no compiler or SDK install.
 
-The candidate is not a fully cleared public release. ARRI's decoder cannot be
-bundled under the art-cmd EULA examined here. Obtain the appropriate ARRI
-agreement and SDK or written redistribution permission. Confirm the proposed
+The candidate is not a fully cleared public release. The art-cmd EULA does not allow
+bundling ARRI's downloaded tool. The ARRI Image SDK runtime is bundled only
+with `DUMPTRUCK_ARRI_APPROVED=1`, under ARRI's Partner Program permission
+recorded on 2026-10-12; a build without that flag leaves it out. Confirm the proposed
 camera-component terms and their acceptance mechanism meet the actual vendor
 agreements before distributing the mixed-license app.
 

@@ -47,6 +47,12 @@ _RESERVED_LABELS = {"reports", "ascmhl", "ascmhl_camera"}  # the tool's own fold
 _VERIFY_MAX_LIST_ITEMS = 1_000_000
 _VERIFY_MAX_TREE_ENTRIES = 1_000_000
 _VERIFY_MAX_DEPTH = 256
+# The app reads the verify terminal as one line of at most 1 MiB, with each
+# list item at most 16 KiB.  A badly damaged frame-sequence card can list
+# tens of thousands of paths, so each list ships only a prefix that fits this
+# budget, and the full totals travel in the *_count keys.
+_VERIFY_LIST_BUDGET_BYTES = 160 * 1024
+_VERIFY_ITEM_MAX_BYTES = 16 * 1024 - 64
 
 
 def _valid_label(label: str) -> bool:
@@ -75,7 +81,13 @@ def _make_printer(as_json):
         elif kind == "file_skipped_content_match":
             print(f"  == {d['path']} (content-identical at destination, skipped)")
         elif kind == "verification_failed":
-            print(f"  !! CHECKSUM MISMATCH {d['path']} at {d['destination']}", file=sys.stderr)
+            # error is set only when the copy could not be read back at all.
+            if d.get("error"):
+                print(f"  !! VERIFY READ FAILED {d['path']} at {d['destination']}: "
+                      f"{d['error']}", file=sys.stderr)
+            else:
+                print(f"  !! CHECKSUM MISMATCH {d['path']} at {d['destination']}",
+                      file=sys.stderr)
         elif kind == "source_inconsistent":
             print(f"  !! SOURCE INCONSISTENT {d['path']}", file=sys.stderr)
         elif kind == "name_collision":
@@ -92,11 +104,15 @@ def _make_printer(as_json):
         elif kind == "source_reread_started":
             print("Re-reading source to confirm card integrity...")
         elif kind == "job_done":
-            state = ("FULLY VERIFIED" if d["fully_verified"]
-                     else ("OK (not fully verified)" if d["ok"] else "FAILED"))
-            print(f"Done in {d['seconds']}s: {state}")
+            # Not the result yet: the copies are checked once more after
+            # this. The RESULT line says how it ended.
+            print(f"Copy finished in {d['seconds']}s; finishing up")
             for e in d["errors"]:
                 print(f"  error: {e}", file=sys.stderr)
+            more = d.get("errors_total", len(d["errors"])) - len(d["errors"])
+            if more > 0:
+                print(f"  ... and {more} more errors (all are in the receipt)",
+                      file=sys.stderr)
     return ev
 
 
@@ -112,21 +128,55 @@ def _emit_failed_terminal():
                       "safe_to_wipe_source": False}), flush=True)
 
 
+def _verify_item(value):
+    """One list item the app's parser accepts: no control characters, not
+    empty, and short enough for its per-item limit."""
+    text = "".join(c if ord(c) >= 0x20 else "�" for c in str(value)) or "�"
+    # A name that is not valid UTF-8 arrives with lone surrogates, which the
+    # app's JSON reader rejects; show those bytes as replacement marks.
+    raw = text.encode("utf-8", "surrogatepass").decode("utf-8", "replace").encode("utf-8")
+    text = raw.decode("utf-8")
+    if len(raw) > _VERIFY_ITEM_MAX_BYTES:
+        text = raw[:_VERIFY_ITEM_MAX_BYTES].decode("utf-8", "ignore") + "…"
+    return text
+
+
+def _verify_bounded(items):
+    """The longest prefix of ``items`` whose JSON text fits the list budget."""
+    out, used = [], 0
+    for value in items:
+        item = _verify_item(value)
+        cost = len(json.dumps(item)) + 2
+        if used + cost > _VERIFY_LIST_BUDGET_BYTES:
+            break
+        out.append(item)
+        used += cost
+    return out
+
+
 def _verify_done(*, passed=0, failed=None, missing=None, new=None,
                  unverifiable=None, chain_problems=None, seconds=0.0,
                  f_nocache=False):
     """Build the one strict terminal frame emitted by ``verify --json``."""
+    failed, missing, new = list(failed or []), list(missing or []), list(new or [])
+    unverifiable, chain_problems = list(unverifiable or []), list(chain_problems or [])
     return {
         "event": "verify_done",
         # Unlike the older optional offload handshake, every verify terminal
         # carries the exact protocol epoch.  GUI parsers must require it.
         "protocol": PROTOCOL_VERSION,
         "passed": int(passed),
-        "failed": list(failed or []),
-        "missing": list(missing or []),
-        "new": list(new or []),
-        "unverifiable": list(unverifiable or []),
-        "chain_problems": list(chain_problems or []),
+        "failed": _verify_bounded(failed),
+        "missing": _verify_bounded(missing),
+        "new": _verify_bounded(new),
+        "unverifiable": _verify_bounded(unverifiable),
+        "chain_problems": _verify_bounded(chain_problems),
+        # Full totals; the lists above may be a shorter prefix.
+        "failed_count": len(failed),
+        "missing_count": len(missing),
+        "new_count": len(new),
+        "unverifiable_count": len(unverifiable),
+        "chain_problems_count": len(chain_problems),
         "seconds": round(float(seconds), 3),
         # False means F_NOCACHE was not established for every checksum
         # re-read (including unsupported platforms/no files); it is an
@@ -339,6 +389,19 @@ def cmd_offload(args):
         # protocol major (a configurable engineRoot makes skew reachable).
         print(json.dumps({"event": "engine_hello", "protocol": PROTOCOL_VERSION,
                           "version": __version__}), flush=True)
+    # A typo in --hash used to surface only mid-copy, after card folders and
+    # a lock were made. Refuse it before anything touches a drive.
+    unknown = [f.strip() for f in (args.hash or "").split(",")
+               if f.strip() and f.strip() not in hasher.SUPPORTED_FORMATS]
+    if unknown:
+        msg = (f"unknown checksum type: {', '.join(unknown)} "
+               f"(choose from {', '.join(hasher.SUPPORTED_FORMATS)})")
+        if args.json:
+            print(json.dumps({"event": "job_failed", "error": msg}), flush=True)
+            _emit_failed_terminal()
+        else:
+            print(f"REFUSED: {msg}", file=sys.stderr)
+        return 2
     picked = bool(getattr(args, "selection", False))
     loose = picked or bool(getattr(args, "loose_files", False))
     source, selection = args.source, None
@@ -366,8 +429,13 @@ def cmd_offload(args):
              or os.path.basename(os.path.normpath(args.source)))
 
     if not _valid_label(label):
-        msg = (f"invalid card name {label!r}: must be a single folder name "
-               "(no /, no .., not absolute)")
+        # A reserved name is a fine folder name; say the real reason.
+        if label.casefold() in _RESERVED_LABELS:
+            msg = (f"card name {label!r} is a folder Dumptruck uses for its "
+                   "own files; pick another name")
+        else:
+            msg = (f"invalid card name {label!r}: must be a single folder name "
+                   "(no /, no .., not absolute)")
         if args.json:
             print(json.dumps({"event": "job_failed", "error": msg}), flush=True)
             _emit_failed_terminal()
@@ -383,6 +451,13 @@ def cmd_offload(args):
 
     dataset_id = None if loose else (known["id"] if known else None)
     try:
+        # The app hides engine stderr, so a reset registry is told as a warning.
+        notice = identity.recovery_notice()
+        if notice:
+            if args.json:
+                print(json.dumps({"event": "source_warning", "message": notice}), flush=True)
+            else:
+                print(f"WARNING: {notice}", file=sys.stderr)
         # Loose files own no dataset, so the folder check runs with no
         # exemption: a drop named after a real card must not be filed into
         # a folder that card's footage is in (Opus review 2026-09-15,
@@ -519,16 +594,27 @@ def cmd_offload(args):
     # and its media analysis are optional (desktop QA round 6, R6-01).
     if True:
         try:
-            first_card_root = os.path.join(result.destinations[0], label)
-            # Probe each clip where it sits on the first destination: a file
+            # Probe the destination with the most good copies; ties keep the
+            # first, so a dropped first drive does not blank every clip.
+            good = ("verified", "skipped", "trusted", "size-only")
+            roots = [os.path.join(d, label) for d in result.destinations]
+            first_card_root = max(roots, key=lambda cr: sum(
+                f.dest_status.get(cr) in good for f in result.files))
+            # Probe each clip where it sits on that destination: a file
             # saved beside an older one of the same name is not at its card
-            # path there. The report still lists it by its card path.
-            placed = {f.dest_rel(first_card_root): f.rel_path for f in result.files}
+            # path there. The report still lists it by its card path. Only
+            # clips this run verified, matched or trusted there are probed,
+            # so a failed row never shows an older clip's picture.
+            placed = {f.dest_rel(first_card_root): f.rel_path for f in result.files
+                      if f.dest_status.get(first_card_root) in good}
             minfo = {}
             if not args.no_report:
                 minfo = {placed[rel]: info for rel, info in media.analyze_card(
                     first_card_root, list(placed), thumbs=not args.no_thumbs,
-                    slate_first=args.slate_first).items()}
+                    slate_first=args.slate_first,
+                    # Per-clip progress so a long report phase does not look
+                    # hung; the path is the card path, not the saved-beside name.
+                    event=lambda d: ev({**d, "path": placed.get(d["path"], d["path"])})).items()}
             paths, receipts = report.write_receipts_and_report(
                 result, att, card, minfo, dataset, html=not args.no_report)
             if not receipts:
@@ -539,14 +625,14 @@ def cmd_offload(args):
                 print(json.dumps({"event": "report_written", "paths": paths,
                                   "receipt_paths": receipts}), flush=True)
                 for w in result.warnings:
-                    if w.startswith("PDF report not generated"):
+                    if w.startswith(("PDF report not generated", "Report folder ", "Report not written")):
                         print(json.dumps({"event": "source_warning", "message": w}), flush=True)
             else:
                 for p in paths:
                     if p.endswith((".html", ".pdf")):
                         print(f"  report: {p}")
                 for w in result.warnings:
-                    if w.startswith("PDF report not generated"):
+                    if w.startswith(("PDF report not generated", "Report folder ", "Report not written")):
                         print(f"  WARNING: {w}", file=sys.stderr)
         except Exception as e:  # noqa: BLE001 — report failure never affects copy state
             if args.json:
@@ -579,6 +665,8 @@ def cmd_offload(args):
               f"cache-bypassed writes+verify={'yes' if att['write_fd_nocache'] and att['verify_fd_nocache'] else 'DEGRADED'}, "
               f"flushed to media={_flush_word(att)}, "
               f"codec validation=not performed{trusted_note}")
+        print("RESULT: " + ("FULLY VERIFIED" if result.fully_verified and ok
+                            else "OK (not fully verified)" if ok else "FAILED"))
         if att["safe_to_wipe_source"] and ok:
             print(f"SAFE TO WIPE SOURCE: yes ({att['independently_verified_destinations']} verified "
                   f"copies on {att['distinct_physical_devices']} separate physical devices)")
@@ -614,10 +702,10 @@ def cmd_verify(args):
             for p in summary["chain_problems"]:
                 print(f"  !! CHAIN: {p}", file=sys.stderr)
             print(f"Checksum re-read {summary['passed']}/"
-                  f"{summary['passed'] + len(summary['failed']) + len(summary['missing'])} files "
-                  f"in {summary['seconds']}s; {len(summary['failed'])} failed, "
-                  f"{len(summary['missing'])} missing, {len(summary['new'])} new"
-                  f"{', ' + str(len(summary['unverifiable'])) + ' unverifiable' if summary['unverifiable'] else ''}; "
+                  f"{summary['passed'] + summary['failed_count'] + summary['missing_count']} files "
+                  f"in {summary['seconds']}s; {summary['failed_count']} failed, "
+                  f"{summary['missing_count']} missing, {summary['new_count']} new"
+                  f"{', ' + str(summary['unverifiable_count']) + ' unverifiable' if summary['unverifiable_count'] else ''}; "
                   f"F_NOCACHE={'established' if summary['f_nocache'] else 'not established'}")
             if summary["new"] and not args.allow_new:
                 print("  NOTE: unmanifested new files make this card INCOMPLETE as sealed "
@@ -626,6 +714,32 @@ def cmd_verify(args):
                 print("  NOTE: unverifiable evidence never grants source/eject authority",
                       file=sys.stderr)
         return exit_code
+
+    def card_folder_hint(problems):
+        # Picking the drive or a parent folder is the usual mistake: name
+        # the card folders inside so the operator knows what to pick.
+        # The result still fails; this only adds a hint.
+        if root_fd is None or problems != [f"no {mhl.ASCMHL_DIR}/ generations found"]:
+            return problems
+        cards_here = []
+        try:
+            names = sorted(os.listdir(root_fd))
+        except OSError:
+            names = []
+        for name in names:
+            try:
+                st = os.stat(f"{name}/{mhl.ASCMHL_DIR}", dir_fd=root_fd,
+                             follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                cards_here.append(name)
+        if not cards_here:
+            return problems
+        more = ", …" if len(cards_here) > 5 else ""
+        return problems + [
+            f"this folder holds card folders ({', '.join(cards_here[:5])}{more}); "
+            "choose one card folder to verify"]
 
     try:
         try:
@@ -642,13 +756,18 @@ def cmd_verify(args):
             chain_problems, manifest, history_pin = mhl.load_validated_history_bound(
                 root_path, root_fd=root_fd)
             if chain_problems:
-                raise RuntimeError("; ".join(chain_problems))
+                # Keep them as separate items: one joined string can pass
+                # the app's per-item size limit and make the result unreadable.
+                summary = _verify_done(chain_problems=card_folder_hint(chain_problems),
+                                       seconds=time.time() - t0, f_nocache=False)
+                return emit(summary, 1)
             if not _verify_root_still_bound(root_path, root_fd, root_pin):
                 raise RuntimeError("selected verify root was replaced while reading history")
             if not _verify_history_still_bound(root_fd, history_pin):
                 raise RuntimeError("ASC MHL history directory was replaced while reading history")
         except (FileNotFoundError, RuntimeError, OSError, ValueError, TypeError) as e:
             chain_problems = [str(e)]
+            chain_problems = card_folder_hint(chain_problems)
             summary = _verify_done(chain_problems=chain_problems,
                                    seconds=time.time() - t0, f_nocache=False)
             return emit(summary, 1)
@@ -742,13 +861,16 @@ def cmd_inspect(args):
             # Picked files are not a card: no detection, no identity.
             root, picked = engine.load_selection(args.source)
             card = cards.CardInfo("loose", "Picked files")
-            known, ambiguous = None, False
+            known, ambiguous, notice = None, False, None
             entries, _dirs, warnings = engine.scan_selected(root, picked)
         else:
             card = cards.detect(args.source)
             known, _vol, _anchors, ambiguous = identity.identify(args.source)
             entries, _dirs, warnings = engine.scan_source(args.source)
-    except (RuntimeError, OSError) as e:
+            # Kept apart from the scan warnings: the app counts those as
+            # items on the card that cannot be copied.
+            notice = identity.recovery_notice()
+    except Exception as e:  # noqa: BLE001
         # A refusal must reach the GUI as its actual reason, not a traceback
         # on a discarded stderr and a generic "check the engine folder" hint
         # (alpha field report: a whole drive staged as source refused on an
@@ -777,6 +899,7 @@ def cmd_inspect(args):
         "files": len(entries),
         "bytes": sum(e.size for e in entries),
         "warnings": warnings,
+        "registry_notice": notice,
     }
     print(json.dumps(out))
     return 0
@@ -877,7 +1000,7 @@ def main(argv=None):
     o.add_argument("--label", help="card name (default: remembered/reel/source folder name)")
     o.add_argument("--force-label", action="store_true",
                    help="override the different-card-owns-this-name refusal")
-    o.add_argument("--hash", help="comma list of extra hashes (md5,sha1,c4,xxh3,xxh128)")
+    o.add_argument("--hash", help="comma list of extra hashes (md5,sha1,sha256,sha512,c4,xxh3,xxh128)")
     o.add_argument("--fast", action="store_true", help="size-only destination check (LOUDLY unverified)")
     o.add_argument("--no-source-verify", action="store_true", help="skip end-of-job source re-read")
     o.add_argument("--reverify-existing", action="store_true",

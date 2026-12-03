@@ -34,6 +34,9 @@ final class BatchSourceCandidate: ObservableObject, Identifiable {
     /// ("Copying to "NO NAME_2": …"), so the DIT sees it before Start
     /// (Joshua, 2026-09-28).
     @Published var renameNote: String?
+    /// Set when a re-check finds a different card at this path and drops
+    /// the name typed for the first one, so the DIT sees why it changed.
+    @Published var replacedNote: String?
     var identityPin: FileIdentityPin?
     /// Why the last preflight held this card out, or nil when it passed.
     /// Only a new preflight (Re-check, a destination change, a card added)
@@ -148,6 +151,7 @@ private struct LooseAwareBatchInspector: BatchSourceInspector {
         guard LooseSourceStaging.isStagedSet(sourcePath) else { return result }
         var properties = result.metadata.customProperties
         properties["known"] = "false"
+        properties["ambiguous"] = "false"
         properties["mounts"] = "0"
         properties["previous_destinations_count"] = "0"
         return BatchInspectionResult(
@@ -272,30 +276,73 @@ final class BatchSourceStagingModel: ObservableObject {
     }
 
     func addCandidates(paths: [String], appModel: AppModel) {
+        // The rename note is about the last Start only; the batch has changed.
+        renamedAtLastStart = 0
         let existing = Set(candidates.map(\.path))
         var seen = existing
         // A card with a queued or running job is not a candidate. The rail
         // drop already refuses it; the folder pickers used to let it in, and
         // the preflight then refused every card in the list (issue #24).
         let copying = Set(appModel.jobs.filter(\.isRunning).map(\.sourcePath))
+        // A folder a running transfer is writing into is not a source
+        // either: reading it would copy a half-written tree. The rail drop
+        // refuses it through assignmentBlockedReason.
+        let beingWritten = appModel.jobs.filter(\.isRunning).flatMap(\.destinations)
         var leftOut: [String] = []
+        var writtenOut: [String] = []
+        // A card dropped again is said so, not ignored behind the success haptic.
+        var duplicates: [String] = []
+        let limit = BatchSourceStagingOptions().maxCandidates
+        var overLimit = 0
         for original in paths {
             let normalized = StandardPurePathNormalizer.normalize(
                 original.trimmingCharacters(in: .whitespacesAndNewlines))
-            guard normalized.hasPrefix("/"), !normalized.isEmpty, !seen.contains(normalized) else {
+            guard normalized.hasPrefix("/"), !normalized.isEmpty else { continue }
+            if existing.contains(normalized) {
+                duplicates.append(LooseSourceStaging.displayName(for: normalized)
+                    ?? LooseSourceStaging.templateVolumeName(for: normalized))
                 continue
             }
+            guard !seen.contains(normalized) else { continue }
             seen.insert(normalized)
             if copying.contains(normalized) {
                 leftOut.append(LooseSourceStaging.displayName(for: normalized)
                     ?? LooseSourceStaging.templateVolumeName(for: normalized))
                 continue
             }
+            if beingWritten.contains(where: { appModel.pathsOverlap($0, normalized) }) {
+                writtenOut.append(LooseSourceStaging.displayName(for: normalized)
+                    ?? LooseSourceStaging.templateVolumeName(for: normalized))
+                continue
+            }
+            // One more card than the core allows would refuse the whole batch.
+            if candidates.count >= limit {
+                overLimit += 1
+                continue
+            }
             candidates.append(BatchSourceCandidate(path: normalized, originalPath: original))
         }
         generalError = nil
-        notice = Self.alreadyCopyingNotice(leftOut)
+        let notices = [Self.alreadyInBatchNotice(duplicates), Self.alreadyCopyingNotice(leftOut),
+                       Self.beingWrittenNotice(writtenOut), Self.overLimitNotice(overLimit, limit: limit)]
+            .compactMap { $0 }
+        notice = notices.isEmpty ? nil : notices.joined(separator: " ")
         if !candidates.isEmpty { startSerialInspection(appModel: appModel) }
+    }
+
+    /// "A001 is already in this batch."
+    static func alreadyInBatchNotice(_ names: [String]) -> String? {
+        switch names.count {
+        case 0: return nil
+        case 1: return "\(names[0]) is already in this batch."
+        default:
+            let list = names.dropLast().joined(separator: ", ") + " and " + names[names.count - 1]
+            return "\(list) are already in this batch."
+        }
+    }
+
+    static func overLimitNotice(_ dropped: Int, limit: Int) -> String? {
+        dropped > 0 ? "Only the first \(limit) cards were added; start these, then add the rest." : nil
     }
 
     /// "A001 is already copying, so it was not added."
@@ -309,16 +356,38 @@ final class BatchSourceStagingModel: ObservableObject {
         }
     }
 
+    /// "Raws is being written by a running transfer, so it was not added."
+    static func beingWrittenNotice(_ names: [String]) -> String? {
+        switch names.count {
+        case 0: return nil
+        case 1: return "\(names[0]) is being written by a running transfer, so it was not added."
+        default:
+            let list = names.dropLast().joined(separator: ", ") + " and " + names[names.count - 1]
+            return "\(list) are being written by running transfers, so they were not added."
+        }
+    }
+
     func removeCandidate(id: UUID, appModel: AppModel) {
+        // The rename note is about the last Start only; the batch has changed.
+        renamedAtLastStart = 0
+        // Nothing in flight: the other cards keep the preflight they passed.
+        let settled = !isInspecting
         inspectionTask?.cancel()
         inspectionTask = nil
         candidates.removeAll { $0.id == id }
         generalError = nil
         notice = nil
-        if !candidates.isEmpty {
-            startSerialInspection(appModel: appModel)
-        } else {
+        if candidates.isEmpty {
             isInspecting = false
+        } else if settled, candidates.allSatisfy({
+            $0.inspection != nil && $0.identityPin != nil && $0.preflightRefusal == nil }) {
+            // Removing a card only loosens the checks between cards, so the
+            // engine need not read every card again; the naming pass hands
+            // a renumbered card its plain name back. A held-out card still
+            // gets a fresh read below, since removing this card may free it.
+            revalidateAll(appModel: appModel)
+        } else {
+            startSerialInspection(appModel: appModel)
         }
     }
 
@@ -332,6 +401,10 @@ final class BatchSourceStagingModel: ObservableObject {
         // Removed in place: the other cards keep the preflight they passed,
         // so the same click can still start them.
         candidates.removeAll { active.contains($0.path) }
+        // The rename note, and the banner that repeats it, are about the
+        // batch as it was.
+        if let note = heldBackLine, renamedAtLastStart > 0, generalError == note { generalError = nil }
+        renamedAtLastStart = 0
         if candidates.isEmpty {
             inspectionTask?.cancel()
             inspectionTask = nil
@@ -341,6 +414,8 @@ final class BatchSourceStagingModel: ObservableObject {
     }
 
     func cancelStaging() {
+        // The rename note is about the last Start only; the batch has changed.
+        renamedAtLastStart = 0
         inspectionTask?.cancel()
         inspectionTask = nil
         labelRevalidation?.cancel()
@@ -429,6 +504,11 @@ final class BatchSourceStagingModel: ObservableObject {
         // single-card Start applies (AppModel.planUnderFreeName).
         let busy = Set(appModel.jobs.filter(\.isRunning)
             .flatMap(appModel.verdictLaneRoots).map(BatchCardNaming.labelKey))
+        // The same lanes as path keys, so nesting either way is caught too.
+        let resolve: (String) -> String = { ($0 as NSString).resolvingSymlinksInPath }
+        let busyLanes = appModel.jobs.filter(\.isRunning).flatMap { job in
+            appModel.verdictLaneRoots(job).map { (job: job, keys: BatchCardNaming.pathKeys($0, resolve: resolve)) }
+        }
         var allocator = BatchLabelAllocator(entries: entries)
         while let request = allocator.nextRequest() {
             let candidate = named[request.index]
@@ -446,6 +526,7 @@ final class BatchSourceStagingModel: ObservableObject {
             }
             var probes: [BatchLabelAllocator.LaneProbe] = []
             var rootInvalid = false
+            var nestedIn: String?
             // Picked files have no card record, so nothing on record is theirs.
             let datasetID = LooseSourceStaging.isStagedSet(candidate.path)
                 ? nil : candidate.inspection?.datasetID
@@ -458,10 +539,22 @@ final class BatchSourceStagingModel: ObservableObject {
                 // The engine's rule, the one single-card Start uses: a
                 // folder is taken only when it holds files another card
                 // on record wrote (or, unclaimed, carries its name).
+                let keys = BatchCardNaming.pathKeys(lane, resolve: resolve)
+                // Another number cannot fix a lane under a busy card folder.
+                if let outer = busyLanes.first(where: { BatchCardNaming.isInside(keys, $0.keys) }) {
+                    nestedIn = outer.job.label
+                    break
+                }
                 let foreign = busy.contains(BatchCardNaming.labelKey(lane))
+                    || busyLanes.contains { BatchCardNaming.isInside($0.keys, keys) }
                     || CardFolderClaims.isTaken(
                         lane: lane, label: request.label, datasetID: datasetID, registry: registry)
                 probes.append(BatchLabelAllocator.LaneProbe(path: lane, foreign: foreign))
+            }
+            if let nestedIn {
+                allocator.answer(.refuse(
+                    "would sit inside \(nestedIn)'s card folder, which another transfer is still writing"))
+                continue
             }
             allocator.answer(rootInvalid
                 ? .refuse("destination root is invalid; reselect destinations")
@@ -500,10 +593,14 @@ final class BatchSourceStagingModel: ObservableObject {
     }
 
     func updateLabel(id: UUID, newLabel: String, appModel: AppModel) {
+        // The rename note is about the last Start only; the batch has changed.
+        renamedAtLastStart = 0
         guard let candidate = candidates.first(where: { $0.id == id }) else { return }
         labelRevalidation?.cancel()
         labelRevalidation = nil
-        candidate.customLabel = newLabel
+        candidate.customLabel = CardLabelRules.cleaned(newLabel)
+        // The note stands until the operator types a name of their own.
+        if !candidate.labelIsAutomatic { candidate.replacedNote = nil }
         revalidateAll(appModel: appModel)
     }
 
@@ -605,7 +702,12 @@ final class BatchSourceStagingModel: ObservableObject {
         let core = BatchSourceStagingCore(
             fileSystem: StandardBatchSourceFileSystem(),
             inspector: inspector,
-            options: BatchSourceStagingOptions(expectedProtocolVersion: EngineContract.protocolVersion)
+            // A big folder on a slow drive can take minutes to read. Each
+            // card gets 10 minutes, and only a card that runs past that is
+            // refused; the whole-batch deadline stays as a backstop.
+            options: BatchSourceStagingOptions(expectedProtocolVersion: EngineContract.protocolVersion,
+                                               perCandidateTimeoutSeconds: 600,
+                                               cardInspectionTimeoutSeconds: 600)
         )
 
         let d = UserDefaults.standard
@@ -671,13 +773,40 @@ final class BatchSourceStagingModel: ObservableObject {
                 guard let stagingError,
                       let refusal = cardRefusal(for: stagingError),
                       remaining.contains(refusal.path) else {
-                    return .failed(stagingError?.description ?? "Batch source preflight failed.")
+                    return .failed(stagingError.map(batchWideMessage(for:)) ?? "Batch source preflight failed.")
                 }
                 heldOut[refusal.path] = refusal.reason
                 remaining.removeAll { $0 == refusal.path }
             }
         }
         return .checked([], heldOut: heldOut)
+    }
+
+    /// Operator wording for the refusals that are not about one card. The
+    /// core keeps its technical text for logs and its own checks.
+    nonisolated static func batchWideMessage(for error: BatchSourceStagingError) -> String {
+        switch error {
+        case .protocolMismatch:
+            return "engine mismatch: update the engine folder (Settings > Engine), then re-select the source"
+        case let .timeout(seconds):
+            return "Reading the cards took longer than \(Int(seconds.rounded())) seconds. Press Re-check."
+        case let .candidateLimitExceeded(_, limit):
+            return "A batch holds up to \(limit) cards; remove some or start these first."
+        case .emptyCandidates:
+            return "Add a card to start."
+        case .emptyDestinations:
+            return "Choose a destination first."
+        case .duplicateLabel:
+            return "Two cards have the same name; rename one and press Re-check."
+        case .labelLengthExceeded, .invalidLabel:
+            return "A card name cannot be used; rename it and press Re-check."
+        case .destinationLaneCollision, .existingDestinationLaneConflict:
+            return "A destination folder for these cards is already in use; rename a card or choose another destination."
+        case .duplicateCandidatePath:
+            return "The same card was added twice."
+        default:
+            return error.description
+        }
     }
 
     /// The one card a preflight refusal is about, and a short reason for
@@ -874,20 +1003,36 @@ final class BatchSourceStagingModel: ObservableObject {
                 mounts: Int(item.metadata.customProperties["mounts"] ?? "0") ?? 0,
                 files: item.metadata.fileCount,
                 bytes: item.metadata.totalBytes,
-                previousDestinations: item.metadata.previousDestinations
+                previousDestinations: item.metadata.previousDestinations,
+                ambiguous: item.metadata.customProperties["ambiguous"] == "true",
+                skippedItems: Int(item.metadata.customProperties["skipped_items"] ?? "0") ?? 0
             )
             candidate.inspection = inspection
+            // A different card at the same path must not inherit the name
+            // typed for the first one: its folder and log would say A001
+            // while A001 is still uncopied.
+            let replaced = candidate.identityPin.map { Self.isDifferentVolume($0, item.identityPin) } ?? false
+            let typed = candidate.customLabel.trimmingCharacters(in: .whitespacesAndNewlines)
             candidate.identityPin = item.identityPin
             // An empty field, or one still holding a name the batch chose,
-            // takes this run's name. A typed name stays.
-            if candidate.labelIsAutomatic
-                || candidate.customLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // takes this run's name. A typed name stays, unless the card
+            // itself changed.
+            if replaced && !candidate.labelIsAutomatic && !typed.isEmpty {
+                candidate.replacedNote = "A different card is mounted here now, so the name \"\(typed)\" you typed was cleared."
+                candidate.seedAutomaticLabel(item.label)
+            } else if candidate.labelIsAutomatic || typed.isEmpty {
                 candidate.seedAutomaticLabel(item.label)
             }
             candidate.status = .ready
         }
         isInspecting = false
         revalidateAll(appModel: appModel)
+    }
+
+    /// A different card, not the same one remounted: the device id changes
+    /// on every mount, so only the volume UUID and root file id count.
+    static func isDifferentVolume(_ old: FileIdentityPin, _ new: FileIdentityPin) -> Bool {
+        old.volumeUUID != new.volumeUUID || old.fileId != new.fileId
     }
 
     private func validateLabel(_ label: String) -> String? {

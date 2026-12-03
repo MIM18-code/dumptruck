@@ -60,9 +60,11 @@ enum JobHistoryStatusFilter: CaseIterable, Identifiable, Hashable {
                 && record.fullyVerified
         case .verifiedOnly:
             return phase == .done && record.fullyVerified && !record.safeToWipe && record.filesFailed == 0
+                && !HistoryExport.needsAttention(record)
         case .failedOrUnverified:
             return phase == .failed || phase == .refused
                 || (phase == .done && (!record.fullyVerified || record.filesFailed > 0))
+                || HistoryExport.needsAttention(record)
         case .live:
             return phase == .queued || phase == .starting || phase == .copying
                 || phase == .sourceVerify || phase == .reports
@@ -74,11 +76,14 @@ enum JobHistoryStatusFilter: CaseIterable, Identifiable, Hashable {
         case .all:
             return true
         case .safeToWipe:
-            return job.verdict == .safeToWipe
+            // A SAFE card whose copy then changed shows KEEP CARD; it is not safe.
+            return job.verdict == .safeToWipe && !job.safeWithdrawnByCopyChange
         case .verifiedOnly:
-            return job.verdict == .verifiedKeepCard
+            // Amber KEEP CARD rows belong under Needs Attention, like their badge.
+            return job.verdict == .verifiedKeepCard && !job.verifiedNeedsAttention
         case .failedOrUnverified:
-            return job.verdict == .failed || job.verdict == .unverified
+            return job.verdict == .failed || job.verdict == .unverified || job.verifiedNeedsAttention
+                || job.safeWithdrawnByCopyChange
         case .live:
             return job.isRunning
         }
@@ -115,6 +120,16 @@ enum JobHistoryDateFilter: String, CaseIterable, Identifiable {
             return true
         }
     }
+
+    /// Whole days from the earlier picked day to the end of the later one.
+    /// The date-only pickers keep the time History opened at, which would
+    /// drop part of each boundary day.
+    static func customRange(from a: Date, to b: Date, calendar: Calendar = .current) -> ClosedRange<Date> {
+        let start = calendar.startOfDay(for: min(a, b))
+        let lastDay = calendar.startOfDay(for: max(a, b))
+        let end = (calendar.date(byAdding: .day, value: 1, to: lastDay) ?? lastDay).addingTimeInterval(-0.001)
+        return start...end
+    }
 }
 
 /// Sort order for historical transfer queries with guaranteed deterministic tie-breaking.
@@ -134,7 +149,8 @@ enum JobHistorySortOrder: String, CaseIterable, Identifiable {
 /// 1. Journal is the single persistent history source.
 /// 2. Fixed documented columns with RFC 4180 escaping (double-quote escaping, CRLF line endings).
 /// 3. Neutralizes spreadsheet formula injection (=, +, -, @, \t, \r, |, %) by prepending a single quote.
-/// 4. ISO-8601 timestamps.
+/// 4. ISO-8601 timestamps with the operator's local offset, so the day
+///    matches the filename. The file is UTF-8 with a BOM so Excel reads accents.
 /// 5. Bounded string fields (prevents memory/file inflation).
 /// 6. Strict privacy exclusions: NO per-file names, NO source/destination absolute filesystem paths, NO secrets.
 /// 7. Operator-initiated export via NSSavePanel or explicit non-silent atomic file write.
@@ -190,6 +206,8 @@ enum HistoryExport {
         // the exporter remains valid under Swift 6 strict concurrency.
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
+        // Local time with its offset: an evening wrap reads as that day.
+        formatter.timeZone = .current
         return formatter.string(from: date)
     }
 
@@ -258,6 +276,24 @@ enum HistoryExport {
                                 filesFailed: record.filesFailed)
     }
 
+    /// Same rule as Job.verifiedNeedsAttention, for a record on disk. A
+    /// later check that found damage counts, as it does after a restore.
+    static func needsAttention(_ record: JobJournalRecord) -> Bool {
+        verdict(for: record) == .verifiedKeepCard
+            && (!(record.custodyFailures ?? [:]).isEmpty
+                || !(record.laterVerification?.isClean ?? true)
+                || record.wipeBlockers.contains { !Job.isRoutineWipeBlocker($0) })
+    }
+
+    /// The verdict words for a record, matching the History badge: an
+    /// operator stop reads STOPPED, as it does for a live job.
+    static func verdictLine(for record: JobJournalRecord) -> String {
+        if needsAttention(record) { return VerdictBadge.attentionLine }
+        let verdict = verdict(for: record)
+        return record.stopRequested && verdict == .failed && record.filesFailed == 0
+            ? VerdictBadge.stoppedLine : verdict.displayLine
+    }
+
     /// Verdict display calculation for callers that still use the historical
     /// helper API. It delegates to the shared semantic mapping and never
     /// redefines the display strings here.
@@ -286,12 +322,7 @@ enum HistoryExport {
         // Records keep only their first messages; the totals are separate.
         let errorCount = max(record.errorTotal ?? 0, storedErrors)
         let warningCount = max(record.warningTotal ?? 0, storedWarnings)
-        let baseVerdict = verdict(for: record)
-        // Same rule as Job.verifiedNeedsAttention, for a record on disk.
-        let attention = baseVerdict == .verifiedKeepCard
-            && (!(record.custodyFailures ?? [:]).isEmpty
-                || record.wipeBlockers.contains { !Job.isRoutineWipeBlocker($0) })
-        let verdict = attention ? VerdictBadge.attentionLine : baseVerdict.displayLine
+        let verdict = verdictLine(for: record)
 
         return [
             record.id.uuidString,
@@ -332,8 +363,10 @@ enum HistoryExport {
             formatISO8601(job.recoveredAt),
             boundField(job.label, maxLength: maxLabelLength),
             job.phase.rawValue,
-            job.verdictLine,
-            job.safeToWipe ? "true" : "false",
+            // Same words as the History badge, STOPPED included.
+            job.stoppedByOperator ? VerdictBadge.stoppedLine : job.verdictLine,
+            // Agrees with the words beside it: a copy that changed is not safe.
+            (job.safeToWipe && !job.safeWithdrawnByCopyChange) ? "true" : "false",
             job.fullyVerified ? "true" : "false",
             "\(job.physicalDevices)",
             "\(destCount)",
@@ -388,14 +421,17 @@ enum HistoryExport {
         return lines.joined(separator: "\r\n") + "\r\n"
     }
 
-    /// Generate CSV data in UTF-8.
+    /// Marks the file as UTF-8 so Excel does not garble accented labels.
+    static let utf8BOM = Data([0xEF, 0xBB, 0xBF])
+
+    /// Generate CSV data in UTF-8 with BOM.
     static func generateCSVData(records: [JobJournalRecord]) -> Data {
-        Data(generateCSV(records: records).utf8)
+        utf8BOM + Data(generateCSV(records: records).utf8)
     }
 
-    /// Generate CSV data from Jobs in UTF-8.
+    /// Generate CSV data from Jobs in UTF-8 with BOM.
     static func generateCSVData(jobs: [Job]) -> Data {
-        Data(generateCSV(jobs: jobs).utf8)
+        utf8BOM + Data(generateCSV(jobs: jobs).utf8)
     }
 
     /// Atomic file exporter with overwrite protection.
@@ -541,10 +577,38 @@ enum HistoryExport {
         parentWindow: NSWindow? = nil,
         completion: @escaping (Result<URL, Error>) -> Void
     ) {
+        presentSavePanel(suggestedFilename: suggestedFilename ?? defaultFilename(count: records.count),
+                         parentWindow: parentWindow, completion: completion) { url in
+            try export(records: records, to: url, overwrite: true)
+        }
+    }
+
+    /// Export live jobs, so the file carries the phase and verdict words the
+    /// History rows show rather than a journal record's raw phase.
+    @MainActor
+    static func exportWithSavePanel(
+        jobs: [Job],
+        suggestedFilename: String? = nil,
+        parentWindow: NSWindow? = nil,
+        completion: @escaping (Result<URL, Error>) -> Void
+    ) {
+        presentSavePanel(suggestedFilename: suggestedFilename ?? defaultFilename(count: jobs.count),
+                         parentWindow: parentWindow, completion: completion) { url in
+            try export(jobs: jobs, to: url, overwrite: true)
+        }
+    }
+
+    @MainActor
+    private static func presentSavePanel(
+        suggestedFilename: String,
+        parentWindow: NSWindow?,
+        completion: @escaping (Result<URL, Error>) -> Void,
+        write: @escaping (URL) throws -> Void
+    ) {
         let panel = NSSavePanel()
         panel.title = "Export Job History to CSV"
         panel.prompt = "Export"
-        panel.nameFieldStringValue = suggestedFilename ?? defaultFilename(count: records.count)
+        panel.nameFieldStringValue = suggestedFilename
         panel.canCreateDirectories = true
         panel.showsHiddenFiles = false
         panel.isExtensionHidden = false
@@ -557,7 +621,7 @@ enum HistoryExport {
             }
             do {
                 // Overwrite is confirmed by the modal NSSavePanel replace prompt
-                try export(records: records, to: selectedURL, overwrite: true)
+                try write(selectedURL)
                 completion(.success(selectedURL))
             } catch {
                 completion(.failure(error))
@@ -611,7 +675,7 @@ enum JobHistoryFilterEngine {
     /// Full searchable string summary built strictly from safe metadata.
     /// INVARIANT: Does NOT expose or index per-file names or absolute paths.
     static func safeSearchText(for record: JobJournalRecord) -> String {
-        let verdict = HistoryExport.verdict(for: record).displayLine
+        let verdict = HistoryExport.verdictLine(for: record)
         let destCount = record.destinations.count
         let destText = destCount == 1 ? "1 destination 1 dest" : "\(destCount) destinations \(destCount) dests"
         let effectiveDate = record.finishedDate ?? record.startedDate ?? record.createdDate
@@ -633,7 +697,7 @@ enum JobHistoryFilterEngine {
         let medDate = mediumDateString(effectiveDate)
         let isoDate = isoDateString(effectiveDate)
         let blockerText = "\(HistoryExport.boundedBlockerCount(job.wipeBlockers)) wipe blockers"
-        return "\(safeLabel(job.label)) \(job.verdict.displayLine) \(job.phase.rawValue) \(destText) \(job.physicalDevices) physical devices \(shortDate) \(medDate) \(isoDate) \(bytesString(job.bytesTotal)) \(blockerText)".lowercased()
+        return "\(safeLabel(job.label)) \(job.displayVerdictLine) \(job.phase.rawValue) \(destText) \(job.physicalDevices) physical devices \(shortDate) \(medDate) \(isoDate) \(bytesString(job.bytesTotal)) \(blockerText)".lowercased()
     }
 
     /// Safe display metadata string tokens for search query matching.
@@ -643,7 +707,7 @@ enum JobHistoryFilterEngine {
 
         tokens.append(safeLabel(record.label).lowercased())
 
-        let verdict = HistoryExport.verdict(for: record).displayLine
+        let verdict = HistoryExport.verdictLine(for: record)
         tokens.append(verdict.lowercased())
         tokens.append((JobPhase(rawValue: record.phase)?.rawValue ?? JobPhase.failed.rawValue).lowercased())
 
@@ -671,7 +735,7 @@ enum JobHistoryFilterEngine {
         var tokens: [String] = []
 
         tokens.append(safeLabel(job.label).lowercased())
-        tokens.append(job.verdict.displayLine.lowercased())
+        tokens.append(job.displayVerdictLine.lowercased())
         tokens.append(job.phase.rawValue.lowercased())
 
         let destCount = job.destinations.isEmpty ? job.laneRoots.count : job.destinations.count

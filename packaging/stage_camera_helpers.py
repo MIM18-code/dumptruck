@@ -26,7 +26,13 @@ def main():
     # for the prototype ARRI tests; the public build only once ARRI has
     # approved the Licensed Product (DUMPTRUCK_ARRI_APPROVED=1).
     arri_vendor = ROOT / 'tools/vendor/arri'
-    include_arri = arri_vendor.exists() and os.environ.get('DUMPTRUCK_ARRI', '1') == '1'
+    want_arri = os.environ.get('DUMPTRUCK_ARRI', '1') == '1'
+    # The public recipe always sets the variable. If it asks for ARRI and the
+    # runtime is missing, stop here: a silent skip ships a build without ARRI
+    # while the Read Me says it is bundled. Unset (private build) stays lenient.
+    if want_arri and 'DUMPTRUCK_ARRI' in os.environ and not arri_vendor.exists():
+        raise SystemExit(f'DUMPTRUCK_ARRI=1 but {arri_vendor} is missing; clone tools/vendor/arri or build without ARRI')
+    include_arri = want_arri and arri_vendor.exists()
     helpers = ['r3d', 'braw'] + (['arri'] if include_arri else [])
     # Compile from the private checkout. The public source package intentionally lacks these sources.
     for name in helpers:

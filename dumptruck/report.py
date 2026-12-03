@@ -77,6 +77,25 @@ def _esc(s):
     return html.escape(str(s if s is not None else ""))
 
 
+def _receipt_errors(errors):
+    """Keep the receipt's error list inside the limits its readers enforce.
+    A dead destination on a 60,000-file card logs one error per file; the
+    per-file status in the files list keeps the full detail."""
+    def clip(s):
+        s = str(s)
+        b = s.encode("utf-8")
+        if len(b) <= MAX_STRING_BYTES:
+            return s
+        return b[:MAX_STRING_BYTES - 3].decode("utf-8", "ignore") + "..."
+    errs = [clip(e) for e in errors]
+    if len(errs) <= MAX_ERRORS_PER_RECEIPT:
+        return errs
+    keep = errs[:MAX_ERRORS_PER_RECEIPT - 1]
+    keep.append(f"... and {len(errs) - len(keep)} more errors; every file's "
+                "per-destination status is in this receipt's files list")
+    return keep
+
+
 def _string_bytes(value):
     """Return UTF-8 byte length without accepting non-string values."""
     return len(value.encode("utf-8")) if isinstance(value, str) else None
@@ -145,16 +164,24 @@ def _durability_html(result, att):
             f'one file (plain fsync fallback){reasons}</span>')
 
 
+def _counted_shares(result):
+    """The shares attestation counts as a drive. None when the source is on a
+    share too: a copy sent back to a share is not separate from it."""
+    if getattr(result, "source_stores", None) == frozenset({"network-share"}):
+        return set()
+    return getattr(result, "counted_shares", set())
+
+
 def _share_lists(result):
     shares = getattr(result, "network_roots", {})
-    counted = getattr(result, "counted_shares", set())
+    counted = _counted_shares(result)
     return {"counted": sorted({v for k, v in shares.items() if k in counted}),
             "not_counted": sorted({v for k, v in shares.items() if k not in counted})}
 
 
 def _share_note(result):
     shares = getattr(result, "network_roots", {})
-    counted = getattr(result, "counted_shares", set())
+    counted = _counted_shares(result)
     notes = []
     names = sorted({label for cr, label in shares.items() if cr in counted})
     if names:
@@ -178,10 +205,12 @@ def _attestation_text(attestation, field):
 
 
 def _human(n):
+    # Decimal units, as the app and the drive label print them: a 128 GB
+    # card reads 128 GB, not 119.21.
     for unit in ("B", "KB", "MB", "GB", "TB"):
-        if n < 1024 or unit == "TB":
+        if n < 1000 or unit == "TB":
             return f"{n} B" if unit == "B" else f"{n:.2f} {unit}"
-        n /= 1024
+        n /= 1000
 
 
 def _dur(seconds):
@@ -261,6 +290,52 @@ def _is_routine_blocker(blocker):
             or blocker.endswith("(--reverify-existing re-reads them)"))
 
 
+def _plain_blocker(b):
+    """Mirrors Job.plainWipeBlocker in the Swift app (Models.swift); change
+    the two together. A routine reason in plain words for the client-facing
+    report; anything unrecognized shows as written. The receipt keeps the
+    engine's wording, which other code matches on."""
+    if b.startswith("copies span only 1 known physical device(s); 2+ required"):
+        return "Only one separate drive has a verified copy. Add a second drive to clear this card."
+    if b.startswith("copies span only 0 "):
+        return "Dumptruck couldn't confirm these drives are separate disks."
+    if b == "no consistent second source read this run":
+        return ("A second read of the card didn't confirm it this run: it didn't "
+                "run, didn't finish, or didn't match.")
+    if b.endswith("(--reverify-existing re-reads them)"):
+        return ("Files from earlier offloads weren't re-read. Maximum verification "
+                "(Settings \u203a Transfers) reads them again.")
+    if b == "source tree changed after the initial scan":
+        return "The card changed while it was being copied. Offload it again before clearing it."
+    if b.endswith(" source object(s) were not copied"):
+        count = ""
+        for ch in b:
+            if not ch.isdigit():
+                break
+            count += ch
+        return ("1 item on the card wasn't copied. The notes below say which."
+                if count == "1" else
+                f"{count} items on the card weren't copied. The notes below say which.")
+    if b.startswith("full flush-to-media failed"):
+        return "A drive didn't confirm everything reached the disk. Keep the card, or try another drive."
+    if b.startswith("cache bypass failed"):
+        return ("A drive couldn't be read back directly, so its check is weaker. "
+                "Keep the card, or try another drive.")
+    if b == "no destination copy was fully read this run":
+        return ("Nothing was read back this run. Keep the card, or use Maximum "
+                "verification (Settings \u203a Transfers).")
+    if b == "camera-written MHL custody was not preserved consistently":
+        return "The camera's own checksum records didn't copy cleanly. Keep the card."
+    return b.replace("SAFE TO WIPE needs", "Clearing a card needs")
+
+
+def _blocker_html(b):
+    plain = _plain_blocker(b)
+    if plain == b:
+        return _esc(b)
+    return _esc(plain) + ' <span class="mono" title="engine reason">' + _esc(b) + '</span>'
+
+
 def verdict_display_line(*, ok, fully_verified, safe_to_wipe, blockers=()):
     """The report's single terminal verdict vocabulary.
 
@@ -277,6 +352,17 @@ def verdict_display_line(*, ok, fully_verified, safe_to_wipe, blockers=()):
     if all(_is_routine_blocker(b) for b in blockers):
         return "VERIFIED", "ok"
     return "VERIFIED · KEEP CARD", "warn"
+
+
+def _audio_spec(a):
+    # AAC and MP3 have no bit depth; ffprobe gives '' or '0', so leave it out.
+    parts = [f'{a["channels"]}ch']
+    if a.get("sample_rate"):
+        parts.append(f'{a["sample_rate"]}Hz')
+    bits = a.get("bits")
+    if bits and str(bits) != "0":
+        parts.append(f"{bits}bit")
+    return " ".join(parts)
 
 
 def build_report(result, att, card_info, media_info, dataset=None):
@@ -301,7 +387,7 @@ def build_report(result, att, card_info, media_info, dataset=None):
             key = (v["codec"], f'{v["width"]}x{v["height"]}', v["fps"])
         elif p.get("audio"):
             a = p["audio"]
-            key = (a["codec"], f'{a["channels"]}ch {a["sample_rate"]}Hz {a["bits"]}bit', "")
+            key = (a["codec"], _audio_spec(a), "")
         else:
             continue
         formats[key] = formats.get(key, 0) + 1
@@ -323,7 +409,7 @@ def build_report(result, att, card_info, media_info, dataset=None):
             if a:
                 tech += f' + {a["channels"]}ch audio'
         elif a:
-            tech = f'{a["codec"]} {a["channels"]}ch {a["sample_rate"]}Hz {a["bits"]}bit'
+            tech = f'{a["codec"]} {_audio_spec(a)}'
         outcome = f.outcome()
         if outcome == "skipped":
             st = '<span class="warn">skipped (already offloaded)</span>'
@@ -377,9 +463,18 @@ def build_report(result, att, card_info, media_info, dataset=None):
         f"<tr><td>{_esc(c)}</td><td>{_esc(r)}</td><td>{_esc(fps) if fps else ''}</td><td>{n}</td></tr>"
         for (c, r, fps), n in sorted(formats.items(), key=lambda kv: -kv[1]))
 
-    dest_rows = "".join(
-        f'<tr><td class="mono">{_esc(os.path.join(d, result.label))}</td></tr>'
-        for d in result.destinations)
+    def _dest_row(d):
+        # Per-drive file counts so a reader can tell which drive holds a
+        # good copy. Display only; the verdict comes from the attestation.
+        cr = os.path.join(d, result.label)
+        counts = {}
+        for f in files:
+            k = "skipped" if f.skipped else f.dest_status.get(cr, "not attempted")
+            counts[k] = counts.get(k, 0) + 1
+        parts = ", ".join(f"{n} {k}" for k, n in sorted(counts.items()))
+        return (f'<tr><td class="mono">{_esc(cr)}</td>'
+                f'<td>{_esc(parts or "no files this run")}</td></tr>')
+    dest_rows = "".join(_dest_row(d) for d in result.destinations)
 
     seen = ""
     if dataset:
@@ -413,21 +508,26 @@ def build_report(result, att, card_info, media_info, dataset=None):
                        + " · ".join(manifest_bits)) if manifest_bits else \
         "manifests: NONE — not written (see errors)"
 
+    # Picked files are not a card, and "on card" would overstate the set.
+    loose = getattr(card_info, "format_id", None) == "loose"
+    sub_kind = _esc(card_info.format_name) + ("" if loose else " card")
+    on_what = "picked" if loose else "on card"
+
     doc = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <title>{_esc(result.label)} offload report</title><style>{_CSS}</style></head><body>
 <h1>{_esc(result.label)} — offload report
  <span class="badge {vclass}">{verdict}</span></h1>
-<div class="sub">{_esc(card_info.format_name)} card · {now.strftime('%Y-%m-%d %H:%M %Z')}
+<div class="sub">{sub_kind} · {now.strftime('%Y-%m-%d %H:%M %Z')}
  · {TOOL_NAME} {__version__}{seen}</div>
 
 <h2>Summary</h2>
 <table class="kv">
-<tr><td>Files on card / copied this run</td><td>{len(files)} / {len(copied)}
+<tr><td>Files {on_what} / copied this run</td><td>{len(files)} / {len(copied)}
  ({len(skipped)} previously offloaded)</td></tr>
-<tr><td>Bytes on card / copied this run</td><td>{_human(total_bytes)} / {_human(copied_bytes)}</td></tr>
+<tr><td>Bytes {on_what} / copied this run</td><td>{_human(total_bytes)} / {_human(copied_bytes)}</td></tr>
 <tr><td>Video / audio clips analyzed</td><td>{n_video} / {n_audio}</td></tr>
 <tr><td>Total media duration</td><td>{_dur(total_dur)}</td></tr>
-<tr><td>Job duration</td><td>{result.finished_at - result.started_at:.1f}s</td></tr>
+<tr><td>Job duration</td><td>{_dur(result.finished_at - result.started_at) or "00:00:00"}</td></tr>
 </table>
 
 <h2>Verification attestation</h2>
@@ -435,14 +535,16 @@ def build_report(result, att, card_info, media_info, dataset=None):
 <tr><td>Verification mode</td><td>{'full destination readback' if result.verify_mode == 'full'
  else '<span class="warn">FAST — size check only, DESTINATION NOT VERIFIED</span>'}</td></tr>
 <tr><td>Source read passes</td><td>{att['source_read_count']}
- {'(re-read consistent)' if att['source_reread_consistent'] else
-   ('(second card read off in Settings)' if att.get('source_reread_requested') is False else '')}</td></tr>
+ {'(re-read consistent)' if att['source_reread_consistent'] is True else
+   ('<span class="bad">(second read did not match the first; the card or reader may be failing)</span>'
+    if att['source_reread_consistent'] is False else
+    ('(second read of the card turned off in Settings)' if att.get('source_reread_requested') is False else ''))}</td></tr>
 <tr><td>Cache-bypass policy</td><td>{'F_NOCACHE succeeded on all destination writes and verify reads (data never entered the buffer cache)'
  if att['write_fd_nocache'] and att['verify_fd_nocache']
  else '<span class="warn">DEGRADED — F_NOCACHE failed on at least one descriptor; some verify reads may have been cache-served</span>'}</td></tr>
 <tr><td>Durability</td><td>{_durability_html(result, att)}</td></tr>
 <tr><td>Verified copies / physical devices</td><td>{_copies_devices_text(att)}{_share_note(result)}</td></tr>
-{'' if att['safe_to_wipe_source'] else '<tr><td>Why not safe to clear</td><td>' + '<br>'.join(_esc(b) for b in att.get('safe_to_wipe_blockers', [])) + '</td></tr>'}
+{'' if att['safe_to_wipe_source'] else '<tr><td>Why not safe to clear</td><td>' + '<br>'.join(_blocker_html(b.replace('SAFE TO WIPE needs', 'Clearing a card needs')) for b in att.get('safe_to_wipe_blockers', [])) + '</td></tr>'}
 <tr><td>Codec/media validation</td><td class="warn">NOT PERFORMED — copy integrity only</td></tr>
 </table>
 
@@ -491,7 +593,7 @@ def build_report(result, att, card_info, media_info, dataset=None):
         "files_total": len(files),
         "files_copied": len(copied),
         "bytes_copied": copied_bytes,
-        "errors": result.errors,
+        "errors": _receipt_errors(result.errors),
         # Why full_flush_before_close is false, in words a wrap report can
         # show beside a verdict that may still be SAFE (network shares).
         "durability_notes": sorted(set(getattr(result, "flush_failures", {}).values())),
@@ -531,10 +633,13 @@ def html_to_pdf_detail(html_path, pdf_path):
     if size > MAX_PDF_HTML_BYTES:
         return False, (f"HTML report is {size // (1024 * 1024)} MB, above the "
                        f"{MAX_PDF_HTML_BYTES // (1024 * 1024)} MB PDF limit; open the HTML")
+    # A plain f"file://" URL breaks on '#', '?' or '%' in a drive or card
+    # name; as_uri() percent-encodes them.
+    import pathlib
     try:
         r = subprocess.run(
             [chrome, "--headless=new", "--disable-gpu", "--no-pdf-header-footer",
-             f"--print-to-pdf={pdf_path}", f"file://{os.path.abspath(html_path)}"],
+             f"--print-to-pdf={pdf_path}", pathlib.Path(os.path.abspath(html_path)).as_uri()],
             capture_output=True, timeout=120,
         )
     except subprocess.TimeoutExpired:
@@ -543,6 +648,9 @@ def html_to_pdf_detail(html_path, pdf_path):
         return False, f"Chrome could not be run: {e}"
     if r.returncode == 0 and os.path.exists(pdf_path):
         return True, ""
+    if r.returncode == 0:
+        # Chrome's stderr on a clean exit is unrelated noise, not the reason.
+        return False, "Chrome finished but wrote no PDF"
     tail = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()
     return False, (f"Chrome exited {r.returncode}"
                    + (f": {tail[-1][:200]}" if tail else ""))
@@ -580,9 +688,21 @@ def write_receipts_and_report(result, att, card_info, media_info, dataset=None,
         or os.path.expanduser("~/Library/Application Support/Dumptruck"),
         "reports", result.label)
     receipts = []
+    target_dests = {os.path.join(d, "Reports", result.label): d
+                    for d in result.destinations}
     for tdir in targets + [local]:
         try:
             os.makedirs(tdir, exist_ok=True)
+            # A linked Reports folder may be deliberate (a shared review
+            # folder), so keep writing but say where the files really went.
+            # Compare against the resolved drive so /tmp-style links above
+            # the destination do not count.
+            real = os.path.realpath(tdir)
+            if tdir in target_dests and real != os.path.join(
+                    os.path.realpath(target_dests[tdir]), "Reports", result.label):
+                result.warnings.append(
+                    f"Report folder {tdir} is a link; the receipt and report "
+                    f"were written to {real}")
             rpath = os.path.join(tdir, f"{result.label}_offload_{stamp}.receipt.json")
             with open(rpath, "x") as f:
                 json.dump(receipt, f, indent=2)
@@ -592,8 +712,12 @@ def write_receipts_and_report(result, att, card_info, media_info, dataset=None,
                 with open(hpath, "x") as f:
                     f.write(doc)
                 written.append(hpath)
-        except OSError:
-            continue  # report failure never affects copy state
+        except OSError as e:
+            # Report failure never affects copy state, but say where it is missing.
+            result.warnings.append(
+                f"Report not written to {tdir} ({e.strerror or e}); the copy and "
+                "its verification are unaffected")
+            continue
     if written:
         base, _ext = os.path.splitext(written[0])
         pdf = base + ".pdf"
@@ -944,14 +1068,22 @@ def build_wrap_report(receipts, title=None):
 
     # Verification Attestations Breakdown Table
     att_rows = []
+
+    def _recorded(att, field, yes, no):
+        # Plain words for a recorded true/false; "Not recorded" passes through.
+        t = _attestation_text(att, field)
+        return yes if t == "true" else no if t == "false" else t
+
     for r in receipts:
         label = r.get("label", "")
         att = r.get("attestation", {})
-        vmode = _attestation_text(att, "destination_readback")
-        nocache = ("write=" + _attestation_text(att, "write_fd_nocache")
-                   + ", verify=" + _attestation_text(att, "verify_fd_nocache"))
-        flush = _attestation_text(att, "full_flush_before_close")
-        if flush == "false" and r.get("durability_notes"):
+        vmode = _recorded(att, "destination_readback", "Full destination readback",
+                          "Fast: size check only, destination not verified")
+        nocache = ("write: " + _recorded(att, "write_fd_nocache", "bypassed cache", "cached")
+                   + ", verify: " + _recorded(att, "verify_fd_nocache", "bypassed cache", "cached"))
+        flush = _recorded(att, "full_flush_before_close", "Flushed to media per file",
+                          "Flush not confirmed")
+        if att.get("full_flush_before_close") is False and r.get("durability_notes"):
             flush += ": " + "; ".join(r["durability_notes"])
         copies_devs = _copies_devices_text(att, labeled=True)
         shares = r.get("network_shares") or {}
@@ -959,13 +1091,14 @@ def build_wrap_report(receipts, title=None):
             copies_devs += " (network share, counts as one drive: " + ", ".join(shares["counted"]) + ")"
         if shares.get("not_counted"):
             copies_devs += " (network share, not counted: " + ", ".join(shares["not_counted"]) + ")"
-        reread = (f"passes={_attestation_text(att, 'source_read_count')}, "
-                  f"consistent={_attestation_text(att, 'source_reread_consistent')}")
+        reread = (f"{_attestation_text(att, 'source_read_count')} read(s), "
+                  + _recorded(att, "source_reread_consistent", "reads agree",
+                              "second read did not match"))
         blockers_value = att.get("safe_to_wipe_blockers")
         if blockers_value is None:
             blocker_str = "Not recorded"
         elif blockers_value:
-            blocker_str = "; ".join(blockers_value)
+            blocker_str = "; ".join(_plain_blocker(b) for b in blockers_value)
         else:
             blocker_str = "Recorded empty blocker list"
 
@@ -1148,6 +1281,11 @@ def write_wrap_report(receipt_paths, out_dir=None, title=None, no_pdf=False):
                 if not _destination_holds_receipt_evidence(d, r):
                     continue
                 cand = os.path.join(d, "Reports", "Wrap")
+                # Only auto-target a folder that really sits on the
+                # destination; an explicit --out still goes anywhere.
+                if os.path.realpath(cand) != os.path.join(
+                        os.path.realpath(d), "Reports", "Wrap"):
+                    continue
                 try:
                     os.makedirs(cand, exist_ok=True)
                     target_dir = cand
@@ -1187,10 +1325,12 @@ def write_wrap_report(receipt_paths, out_dir=None, title=None, no_pdf=False):
     if not no_pdf:
         candidate_pdf = os.path.splitext(html_path)[0] + ".pdf"
         if os.path.lexists(candidate_pdf):
-            raise OSError(f"refusing to overwrite existing PDF output: {candidate_pdf}")
+            raise WrapReportPDFUnavailable(
+                html_path, reason=f"refusing to overwrite existing PDF output: {candidate_pdf}")
         # Chrome writes to its target path.  Give it a fresh throwaway name,
-        # then reserve the final name with an exclusive hard-link so a race
-        # cannot overwrite another operator's report.
+        # then publish it with the engine's no-replace rename so a race
+        # cannot overwrite another operator's report. A hard link would be
+        # simpler but exFAT cannot make one.
         temporary_pdf = candidate_pdf + ".tmp-" + uuid_mod.uuid4().hex
         try:
             pdf_ok, pdf_reason = html_to_pdf_detail(html_path, temporary_pdf)
@@ -1199,17 +1339,30 @@ def write_wrap_report(receipt_paths, out_dir=None, title=None, no_pdf=False):
                 # to the operator; "renderer unavailable" was wrong for a
                 # 12 MB wrap that simply exceeded the PDF limit (round 6, R6-02).
                 raise WrapReportPDFUnavailable(html_path, reason=pdf_reason)
-            os.link(temporary_pdf, candidate_pdf)
+            from .engine import _commit_noreplace
+            dir_fd = os.open(target_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                _commit_noreplace(dir_fd, os.path.basename(temporary_pdf),
+                                  os.path.basename(candidate_pdf))
+            finally:
+                os.close(dir_fd)
             pdf_path = candidate_pdf
             pdf_generated = True
             written.append(pdf_path)
         except FileExistsError as e:
-            raise OSError(f"refusing to overwrite existing PDF output: {candidate_pdf}") from e
+            raise WrapReportPDFUnavailable(
+                html_path, reason=f"refusing to overwrite existing PDF output: {candidate_pdf}") from e
+        except WrapReportPDFUnavailable:
+            raise
+        except OSError as e:
+            # The HTML is complete on disk; keep its path for the app.
+            raise WrapReportPDFUnavailable(
+                html_path, reason=f"PDF was rendered but could not be saved: {e.strerror or e}") from e
         finally:
             try:
                 os.unlink(temporary_pdf)
-            except FileNotFoundError:
-                pass
+            except OSError:
+                pass  # a drive that just went away must not hide the HTML path
 
     total_bytes = sum(r.get("bytes_copied", sum(f.get("size", 0) for f in r.get("files", []))) for r in receipts)
     total_files = sum(r.get("files_copied", len(r.get("files", []))) for r in receipts)

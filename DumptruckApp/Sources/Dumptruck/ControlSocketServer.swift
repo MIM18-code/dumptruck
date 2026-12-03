@@ -188,7 +188,7 @@ final class ControlSocketServer: @unchecked Sendable {
         var uid: uid_t = 0
         var gid: gid_t = 0
         guard getpeereid(client, &uid, &gid) == 0, uid == getuid() else {
-            Self.write(client, Data(#"{"ok":false,"error":"Refused: another user."}"#.utf8))
+            Self.write(client, Data(#"{"ok":false,"error":"Another user's process cannot use this socket."}"#.utf8))
             finish(client)
             return
         }
@@ -215,7 +215,10 @@ final class ControlSocketServer: @unchecked Sendable {
         while data.count <= maxRequestBytes {
             let count = read(client, &buffer, buffer.count)
             if count < 0, errno == EINTR { continue }
-            if count <= 0 { break }
+            // A timeout or read error is a refusal; only a clean EOF (0) may
+            // stand in for the newline.
+            if count < 0 { return nil }
+            if count == 0 { break }
             data.append(buffer, count: count)
             if let newline = data.firstIndex(of: 0x0A) {
                 return data.prefix(upTo: newline)

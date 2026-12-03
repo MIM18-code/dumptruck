@@ -6,9 +6,13 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import urllib.request
+
+if sys.version_info < (3, 11):
+    raise SystemExit('Dumptruck packaging needs Python 3.11 or later (hashlib.file_digest); put a newer python3 first on PATH.')
 
 ROOT = Path(__file__).resolve().parent.parent
 VENDOR = ROOT / 'packaging/vendor'

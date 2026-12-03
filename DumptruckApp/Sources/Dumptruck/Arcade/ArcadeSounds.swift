@@ -1,8 +1,16 @@
 import AppKit
 
+/// Game announcements go out at low priority so a game never talks over a
+/// real safety announcement (AppModel.announce posts those at high).
+func arcadeAnnounce(_ text: String) {
+    var spoken = AttributedString(text)
+    spoken.accessibilitySpeechAnnouncementPriority = .low
+    AccessibilityNotification.Announcement(spoken).post()
+}
+
 /// Tiny arcade sound kit for the Dump Yard games. Entirely opt-in twice
 /// over: the games only exist behind the toolbar button, and the master
-/// sound toggle (Settings > Cards > Truck sound effects) silences these too.
+/// sound toggle (Settings > General > Truck sound effects) silences these too.
 /// NSSound instances are held until they finish so playback never cuts off.
 enum ArcadeSounds {
     case catchGood, bad, jump, flip, match, gameOver

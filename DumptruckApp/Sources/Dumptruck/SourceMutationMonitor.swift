@@ -245,6 +245,14 @@ final class SourceMutationMonitor: @unchecked Sendable {
 
     var isReady: Bool { (judge?.isReady ?? true) && !callbackBox.hasSeenMutation }
 
+    /// Delivers events still held in the stream's latency window, so an
+    /// `isReady` read right after also counts a change already on disk.
+    /// Source watchers only: a destination judge reads in the background.
+    func flush() {
+        guard let stream, judge == nil else { return }
+        FSEventStreamFlushSync(stream)
+    }
+
     /// Flush before teardown so a file change already committed by the kernel
     /// cannot hide in the stream's latency window while a terminal verdict is
     /// being published. The callback box records the event synchronously even
@@ -327,6 +335,8 @@ final class DestinationChangeJudge: @unchecked Sendable {
         let mtimeNs: Int64
         let dev: UInt64
         let ino: UInt64
+        /// File type only. Permission bits do not move the bytes, and a DIT
+        /// may lock verified copies with chmod.
         let mode: UInt16
         var digest: UInt64?
         var isDir: Bool { mode & UInt16(S_IFMT) == UInt16(S_IFDIR) }
@@ -375,7 +385,8 @@ final class DestinationChangeJudge: @unchecked Sendable {
         return Entry(size: Int64(st.st_size),
                      mtimeNs: Int64(st.st_mtimespec.tv_sec) * 1_000_000_000
                          + Int64(st.st_mtimespec.tv_nsec),
-                     dev: UInt64(st.st_dev), ino: UInt64(st.st_ino), mode: st.st_mode)
+                     dev: UInt64(st.st_dev), ino: UInt64(st.st_ino),
+                     mode: st.st_mode & UInt16(S_IFMT))
     }
 
     private func digest(_ path: String, matching entry: Entry) -> UInt64? {

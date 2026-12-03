@@ -10,6 +10,14 @@ source material, or every form of data loss. Review the evidence and your
 backup requirements before erasing original media. The software is provided
 without warranty under the terms of [Apache-2.0](LICENSE).
 
+## Install
+
+Download `Dumptruck-<version>-arm64.dmg` from the
+[GitHub releases](https://github.com/MIM18-code/dumptruck/releases) page and
+drag the app to Applications, or run
+`brew install --cask mim18-code/dumptruck/dumptruck`. To update a cask
+install, run `brew upgrade --cask dumptruck`. The cask installs the app only.
+
 ## Build from source
 
 Requires macOS 14 or later, Xcode Command Line Tools, Python 3.13, and Homebrew.
@@ -36,8 +44,9 @@ A source build uses a local signing identity when available and otherwise an
 ad-hoc signature, and is not notarized. The [public packaging recipe](packaging/PUBLIC_RELEASE.md)
 builds a self-contained DMG with Python, FFmpeg, and optional native camera
 helpers, and signs and notarizes it when a Developer ID identity is installed.
-Bundled camera helpers stay off until the user agrees to their terms in the app. ARRI bundling and public distribution still require the steps
-in the [release procedure](legal/PUBLIC_RELEASE.md).
+Bundled camera helpers stay off until the user agrees to their terms in the app.
+The public DMG bundles ARRI's runtime when it is built with
+`DUMPTRUCK_ARRI_APPROVED=1`; see the [release procedure](legal/PUBLIC_RELEASE.md).
 
 ## Scripting the running app
 
@@ -77,7 +86,8 @@ and none failed, and `wait --accept-copied` exits 0 for it. A verified job
 the window shows amber (a file left behind, the card changed mid-copy, a
 failed flush, damage found later) exits 1, Fast or full.
 
-Homebrew installs `dumptruck-ctl`. From an app bundle, run
+The source Homebrew formula installs `dumptruck-ctl`; the cask and the DMG
+install only the app. From an app bundle, run
 `/Applications/Dumptruck.app/Contents/Resources/engine/.venv/bin/python /Applications/Dumptruck.app/Contents/Resources/engine/dumptruck/ctl.py`,
 and from a checkout, `python3 dumptruck/ctl.py`. `--json` prints the app's
 reply as is; `dumptruck-ctl --help` lists every command.

@@ -87,6 +87,19 @@ func finishClockString(finishDate: Date) -> String {
     finishClockFormatter.string(from: finishDate)
 }
 
+/// "Today, 4:18 PM" for receipt rows. Built once: rows rebuild on every job update.
+private let receiptDateFormatter: DateFormatter = {
+    let df = DateFormatter()
+    df.dateStyle = .short
+    df.timeStyle = .short
+    df.doesRelativeDateFormatting = true
+    return df
+}()
+
+func receiptDateString(_ d: Date) -> String {
+    receiptDateFormatter.string(from: d)
+}
+
 func elapsedString(_ interval: TimeInterval) -> String {
     let s = Int(interval)
     if s >= 3600 { return "\(s / 3600)h \((s % 3600) / 60)m" }
@@ -160,4 +173,4 @@ func pathIsAtOrInside(_ path: String, root: String) -> Bool {
 }
 
 /// "1 file", "12 files": a count of files that reads right at one.
-func fileCount(_ n: Int) -> String { n == 1 ? "1 file" : "\(n) files" }
+func fileCount(_ n: Int) -> String { n == 1 ? "1 file" : "\(n.formatted()) files" }

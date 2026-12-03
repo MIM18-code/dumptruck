@@ -11,6 +11,8 @@ fingerprint over the OLDEST files (appending new clips doesn't change it;
 formatting the card does — which is exactly the desired boundary).
 """
 
+import contextlib
+import fcntl
 import json
 import os
 import plistlib
@@ -19,6 +21,7 @@ import time
 import uuid
 
 from .engine import scan_source
+from .media import MEDIA_EXTS
 
 _HOME_ENV = "DUMPTRUCK_HOME"
 
@@ -34,24 +37,52 @@ def _db_path():
 def _load():
     path = _db_path()
     try:
-        with open(path) as f:
-            return json.load(f)
+        with open(path, encoding="utf-8") as f:
+            db = json.load(f)
+        # A registry of the wrong shape used to crash inspect and every job.
+        if (not isinstance(db, dict) or not isinstance(db.get("datasets"), list)
+                or not all(isinstance(r, dict) for r in db["datasets"])):
+            raise ValueError("the registry has the wrong shape")
+        return db
     except FileNotFoundError:
         return {"datasets": []}
-    except (OSError, json.JSONDecodeError) as e:
+    except (OSError, ValueError) as e:  # bad JSON and bad UTF-8 are ValueErrors
         # A corrupt registry must never be silently discarded and overwritten:
         # quarantine it loudly so history/collision guards can be recovered.
         import sys
-        import time as _t
-        quarantine = f"{path}.corrupt-{int(_t.time())}"
+        quarantine = f"{path}.corrupt-{time.time_ns()}"  # a second one must not overwrite the first
         try:
             os.replace(path, quarantine)
+            moved = True
         except OSError:
-            pass
+            moved = False
         print(f"WARNING: card registry was unreadable ({e}); moved to {quarantine}. "
               "Label memory and collision protection start fresh — review that file.",
               file=sys.stderr)
-        return {"datasets": [], "_recovered": True}
+        db = {"datasets": [], "recovered_from": quarantine}
+        if moved:
+            # Inspect usually reads first; the job that follows must still
+            # see the notice. Never write over a file that was not moved.
+            try:
+                _save(db)
+            except OSError:
+                pass
+        return db
+
+
+@contextlib.contextmanager
+def _registry_lock():
+    # Two jobs finishing together each loaded, changed and saved the
+    # registry; the last save dropped the other card's record.
+    fd = os.open(_db_path() + ".lock", os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)  # held only for a JSON load and one write
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def _save(db):
@@ -96,8 +127,13 @@ def _volatile(rel_path):
     return rel_path.replace("\\", "/").lower() in _VOLATILE_ANCHORS
 
 
+def _is_media(rel_path):
+    return os.path.splitext(rel_path)[1].lower() in MEDIA_EXTS
+
+
 def anchors(source_root, entries=None):
-    """The up-to-16 OLDEST files as [rel_path, size, mtime_s] tuples.
+    """The up-to-16 OLDEST media files as [rel_path, size, mtime_s] tuples,
+    or the oldest files of any kind when the card has no media.
 
     Identity is subset-based: a card matches a record when every recorded
     anchor is still present. Appending new clips never breaks identity
@@ -107,8 +143,12 @@ def anchors(source_root, entries=None):
     """
     if entries is None:
         entries, _dirs, _warn = scan_source(source_root)
-    oldest = sorted((e for e in entries if not _volatile(e.rel_path)),
-                    key=lambda e: (e.mtime_ns, e.rel_path))[:16]
+    stable = [e for e in entries if not _volatile(e.rel_path)]
+    # Cameras rewrite their index files (MEDIAPRO.XML, STATUS.BIN, LASTCLIP.TXT,
+    # INDEX.BDM...) after every clip; a recorded clip is never rewritten. Anchor
+    # on clips when the card has any, so a topped-up card stays itself.
+    media = [e for e in stable if _is_media(e.rel_path)]
+    oldest = sorted(media or stable, key=lambda e: (e.mtime_ns, e.rel_path))[:16]
     return [[e.rel_path, e.size, e.mtime_ns // 1_000_000_000] for e in oldest]
 
 
@@ -134,6 +174,11 @@ def identify(source_root, entries=None):
     for rec in _load()["datasets"]:
         # Records written before the volatile list still carry those files.
         rec_anchors = [a for a in rec.get("anchors") or [] if not _volatile(a[0])]
+        # Records written before media-first anchoring may hold index files the
+        # camera has since rewritten; when the record has clips, match on clips.
+        media_anchors = [a for a in rec_anchors if _is_media(a[0])]
+        if media_anchors:
+            rec_anchors = media_anchors
         if not rec_anchors:
             continue
         if not all(index.get(rel) == (size, mtime_s) for rel, size, mtime_s in rec_anchors):
@@ -197,12 +242,9 @@ def record_offload(source_root, label, card_info, result, known_id=None, vol=Non
     own retry was refused as "another card's footage" (soak pass,
     2026-11-12). Where the path was gone the scan raised and nothing was
     recorded at all. Both now keep the anchors the job started with."""
-    db = _load()
+    # The slow reads (diskutil, a card scan) run before the lock is taken.
     if vol is None:
         vol = volume_uuid(source_root)
-    rec = None
-    if known_id:
-        rec = next((r for r in db["datasets"] if r["id"] == known_id), None)
     try:
         current_anchors = anchors(source_root)
     except Exception:
@@ -210,6 +252,17 @@ def record_offload(source_root, label, card_info, result, known_id=None, vol=Non
             raise
         current_anchors = []
     now = time.time()
+    with _registry_lock():
+        return _record_locked(source_root, label, card_info, result, known_id, vol,
+                              fallback_anchors, current_anchors, now)
+
+
+def _record_locked(source_root, label, card_info, result, known_id, vol,
+                   fallback_anchors, current_anchors, now):
+    db = _load()
+    rec = None
+    if known_id:
+        rec = next((r for r in db["datasets"] if r["id"] == known_id), None)
     if rec is None:
         rec = {"id": str(uuid.uuid4()), "first_seen": now, "mounts": 0,
                "destinations": []}
@@ -237,9 +290,20 @@ def record_offload(source_root, label, card_info, result, known_id=None, vol=Non
         "bytes_copied": sum(f.size for f in copied),
         "fully_verified": result.fully_verified,
     }
+    db.pop("recovered_from", None)  # the first job after a reset has shown the notice
     _save(db)
     return rec
 
 
 def all_datasets():
     return _load()["datasets"]
+
+
+def recovery_notice():
+    """Plain words for the operator when the registry was reset, else None."""
+    q = _load().get("recovered_from")
+    if not q:
+        return None
+    return (f"Dumptruck's list of known cards could not be read, so it starts empty. "
+            f"The old file is at {q}. Card names and which card wrote each folder "
+            "are not remembered from before.")

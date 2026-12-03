@@ -25,12 +25,12 @@ struct FlowColumn: View {
                         .foregroundStyle(Semantics.dangerText)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if model.canQuarantineJournal {
-                        Button("Quarantine & start fresh…") {
+                        Button("Set Aside and Start Fresh…") {
                             confirmJournalQuarantine = true
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .help("Preserve the unusable journal as a sibling file and create an empty ledger")
+                        .help("Keep the unreadable job history as a separate file and start an empty one")
                     }
                 }
                 .padding(.horizontal, 14).padding(.vertical, 6)
@@ -98,15 +98,15 @@ struct FlowColumn: View {
             ConnectedShelf(forceEjectTarget: $forceEjectTarget)
             ReceiptStrip()
         }
-        .confirmationDialog("Preserve the unusable journal?",
+        .confirmationDialog("Set aside the unreadable job history?",
                             isPresented: $confirmJournalQuarantine,
                             titleVisibility: .visible) {
-            Button("Quarantine and create an empty ledger", role: .destructive) {
+            Button("Set Aside and Start Fresh", role: .destructive) {
                 model.quarantineInvalidJournal()
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("The current journal is corrupt or from a newer version. Dumptruck will atomically move it to a unique sibling path and retain it as evidence. Historical records will not be loaded, and no old record can authorize wipe or eject.")
+            Text("Dumptruck can't read its job history. It will move the file aside and keep it, then start an empty history. Old jobs won't appear and can't be used to eject or clear a card.")
         }
     }
 
@@ -133,24 +133,26 @@ struct FlowColumn: View {
 
     private func allDoneStrip(_ done: AllDoneSummary) -> some View {
         let tint: Color
+        let fill: Color
         let symbol: String
         switch done.tone {
-        case .good: tint = Semantics.successText; symbol = "checkmark.seal.fill"
-        case .attention: tint = Semantics.warningText; symbol = "exclamationmark.triangle.fill"
-        case .failed: tint = Semantics.dangerText; symbol = "xmark.octagon.fill"
+        case .good: tint = Semantics.successText; fill = Semantics.success; symbol = "checkmark.seal.fill"
+        case .attention: tint = Semantics.warningText; fill = Semantics.warning; symbol = "exclamationmark.triangle.fill"
+        case .failed: tint = Semantics.dangerText; fill = Semantics.danger; symbol = "xmark.octagon.fill"
         }
         return HStack(spacing: 8) {
             Label(done.line, systemImage: symbol)
                 .font(.callout.weight(.semibold))
                 .foregroundStyle(tint)
             Spacer()
-            Button { model.dismissAllDone() } label: { Image(systemName: "xmark") }
+            Button { model.dismissAllDone() } label: { Image(systemName: "xmark").imageScale(.small).frame(width: 18, height: 18).contentShape(Rectangle()) }
                 .buttonStyle(HoverHighlightButtonStyle())
                 .foregroundStyle(.secondary)
+                .help("Dismiss this summary")
                 .accessibilityLabel("Dismiss summary")
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
-        .background(tint.opacity(Semantics.wash), in: .rect(cornerRadius: 8))
+        .background(fill.opacity(Semantics.wash), in: .rect(cornerRadius: 8))
         .padding(.horizontal, 14).padding(.top, 10)
     }
 
@@ -169,9 +171,10 @@ struct FlowColumn: View {
             }
             .buttonStyle(.link)
             .font(.caption)
-            Button { notificationsHintDismissed = true } label: { Image(systemName: "xmark") }
+            Button { notificationsHintDismissed = true } label: { Image(systemName: "xmark").imageScale(.small).frame(width: 18, height: 18).contentShape(Rectangle()) }
                 .buttonStyle(HoverHighlightButtonStyle())
                 .foregroundStyle(.tertiary)
+                .help("Don't show this again")
                 .accessibilityLabel("Don't show this again")
         }
         .padding(.horizontal, 14).padding(.top, 8)
@@ -303,9 +306,14 @@ struct BatchBenchCard: View {
                     .font(Typo.safety)
                     .foregroundStyle(.secondary)
             } else {
-                Label(reason, systemImage: "exclamationmark.triangle.fill")
-                    .font(Typo.safety)
-                    .foregroundStyle(Semantics.warningText)
+                HStack(spacing: 10) {
+                    Label(reason, systemImage: "exclamationmark.triangle.fill")
+                        .font(Typo.safety)
+                        .foregroundStyle(Semantics.warningText)
+                    if reason == model.orphanRecoveryBlockedReason {
+                        RecoveryCheckAgainButton()
+                    }
+                }
             }
         } else {
             Label(readyLine, systemImage: "checkmark.circle")
@@ -332,7 +340,7 @@ private struct BatchBenchRow: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: candidate.path.hasPrefix("/Volumes/") ? "sdcard.fill" : "folder.fill")
+            Image(systemName: LooseSourceStaging.sourceLocationForDisplay(candidate.path).hasPrefix("/Volumes/") ? "sdcard.fill" : "folder.fill")
                 .imageScale(.small)
                 .foregroundStyle(Semantics.sourceText)
                 .frame(width: 14)
@@ -437,7 +445,7 @@ struct EmptyFlowState: View {
             .frame(maxWidth: 320, alignment: .leading)
             .padding(.top, 4)
         } actions: {
-            Button("Choose Folder as Source…") { model.chooseFolder(as: "source") }
+            Button("Choose Source Folder…") { model.chooseFolder(as: "source") }
                 .buttonStyle(BrandProminentButtonStyle())
                 .help("Copy from any folder, not just a whole card")
         }
@@ -595,8 +603,9 @@ struct ReceiptStrip: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("Earlier")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.tertiary)
+                        .font(Typo.hint)
+                        .foregroundStyle(.secondary)
+                        .accessibilityAddTraits(.isHeader)
                     Spacer()
                     Button("Clear") {
                         // Record the receipts ON SCREEN NOW (all of them,
@@ -667,6 +676,7 @@ struct ReceiptStrip: View {
 /// The small X that closes a finished card or an earlier receipt. Quiet
 /// until hovered; never red, so it reads as a control, not a verdict.
 struct CloseCardButton: View {
+    let name: String
     let help: String
     let action: () -> Void
 
@@ -680,7 +690,36 @@ struct CloseCardButton: View {
         .buttonStyle(HoverHighlightButtonStyle())
         .foregroundStyle(.secondary)
         .help(help)
-        .accessibilityLabel("Close")
+        .accessibilityLabel("Close \(name)")
+    }
+}
+
+/// One-line progress stats that fall back to two lines when the card is
+/// narrow, so no phrase breaks in the middle.
+struct ProgressStatsRow<Lead: View, ETA: View, Pct: View>: View {
+    @ViewBuilder let lead: () -> Lead
+    @ViewBuilder let eta: () -> ETA
+    @ViewBuilder let pct: () -> Pct
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                lead()
+                Spacer(minLength: 0)
+                eta()
+                pct()
+            }
+            .lineLimit(1)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 10) { lead() }
+                HStack(spacing: 10) {
+                    eta()
+                    Spacer(minLength: 0)
+                    pct()
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
 
@@ -694,44 +733,62 @@ struct ReceiptRow: View {
         VStack(alignment: .leading, spacing: 8) {
           HStack(spacing: 4) {
             Button(action: toggle) {
-                HStack(spacing: 10) {
-                    Image(systemName: "chevron.right")
-                        .imageScale(.small)
-                        .foregroundStyle(.tertiary)
-                        .rotationEffect(.degrees(expanded ? 90 : 0))
-                    Text(dateText)
-                        .font(Typo.evidenceQuiet.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    Text(job.label)
-                        .font(Typo.safety)
-                        .lineLimit(1).truncationMode(.middle)
-                    Text("\(fileCount(job.filesCopied + job.filesSkipped)) · \(bytesString(job.bytesTotal))")
-                        .font(Typo.evidenceQuiet.monospacedDigit())
-                        .foregroundStyle(.tertiary)
-                    Spacer()
-                    if let later = job.laterVerification, !later.isClean {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(Semantics.dangerText)
-                            .help(later.line)
-                    }
-                    VerdictBadge(verdict: job.verdict, phaseText: job.phase.rawValue,
-                             authorityWithdrawn: job.destinationAuthorityWithdrawn != nil,
-                             needsAttention: job.verifiedNeedsAttention,
-                         stopped: job.stoppedByOperator)
+                // The counts drop first at narrow widths so the card name and
+                // the verdict stay readable.
+                ViewThatFits(in: .horizontal) {
+                    rowContent(showCounts: true)
+                    rowContent(showCounts: false)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(HoverHighlightButtonStyle())
-            .accessibilityLabel("\(job.label), \(job.stoppedByOperator ? VerdictBadge.stoppedLine : job.verdictLine)"
+            .accessibilityLabel("\(job.label), \(job.displayVerdictLine)"
                 + (job.laterVerification.map { ", \($0.line)" } ?? "")
                 + ", \(expanded ? "expanded" : "collapsed")")
             .accessibilityHint(expanded ? "Collapses this prior job"
                                         : "Expands this prior job's full card")
-            CloseCardButton(help: "Hide this from the list. It stays in History.", action: close)
+            CloseCardButton(name: job.label, help: "Hide this from the list. It stays in History.", action: close)
           }
             if expanded {
                 JobCard(job: job)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func rowContent(showCounts: Bool) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "chevron.right")
+                .imageScale(.small)
+                .foregroundStyle(.tertiary)
+                .rotationEffect(.degrees(expanded ? 90 : 0))
+            Text(dateText)
+                .font(Typo.evidenceQuiet.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1).fixedSize()
+            Text(job.label)
+                .font(Typo.safety)
+                .lineLimit(1).truncationMode(.middle)
+                .layoutPriority(1)
+            if showCounts {
+                Text("\(fileCount(job.filesCopied + job.filesSkipped)) · \(bytesString(job.bytesTotal))")
+                    .font(Typo.evidenceQuiet.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1).fixedSize()
+            }
+            Spacer(minLength: 0)
+            if let later = job.laterVerification, !later.isClean {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(Semantics.dangerText)
+                    .help(later.line)
+            }
+            VerdictBadge(verdict: job.verdict, phaseText: job.phase.displayName,
+                         authorityWithdrawn: job.destinationAuthorityWithdrawn != nil,
+                         copyChanged: job.safeWithdrawnByCopyChange,
+                         needsAttention: job.verifiedNeedsAttention,
+                         stopped: job.stoppedByOperator, compact: true)
+                .lineLimit(1).fixedSize()
+                .layoutPriority(2)
         }
     }
 
@@ -741,10 +798,7 @@ struct ReceiptRow: View {
         let d = job.restoredInterrupted
             ? (job.startedDate ?? job.createdDate)
             : (job.finishedDate ?? job.startedDate ?? job.createdDate)
-        let df = DateFormatter()
-        df.dateStyle = .short; df.timeStyle = .short
-        df.doesRelativeDateFormatting = true
-        return df.string(from: d)
+        return receiptDateString(d)
     }
 }
 
@@ -781,12 +835,18 @@ struct BenchCard: View {
         .onChange(of: model.sourcePath) { _, _ in proposalDismissed = false }
     }
 
+    /// Card glyph for a card, folder glyph for a folder or a picked file set.
+    private var sourceGlyph: String {
+        let origin = model.sourcePath.map(LooseSourceStaging.sourceLocationForDisplay) ?? ""
+        return origin.hasPrefix("/Volumes/") ? "sdcard" : "folder"
+    }
+
     private var collapsed: some View {
         Button {
             model.benchCollapsed = false
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: "sdcard.fill").foregroundStyle(Semantics.sourceText)
+                Image(systemName: sourceGlyph + ".fill").foregroundStyle(Semantics.sourceText)
                 // Volume and card name are usually identical (a card named
                 // for its label); saying it twice read as a stutter.
                 let sourceName = model.sourcePath.map(model.endpointDisplayName) ?? ""
@@ -840,15 +900,16 @@ struct BenchCard: View {
                 // Stated, never silently dropped: the proposal stages fewer
                 // copies than this card has had before. "Location", not
                 // "drive": an off-volume folder prior is skipped too, and it
-                // was never "unmounted" (facelift review).
-                Label("^[\(proposal.unreachablePriors) earlier location](inflect: true) for this card \(proposal.unreachablePriors == 1 ? "isn't" : "aren't") reachable right now and won't be staged",
+                // was never "unmounted" (facelift review). The wording must be
+                // true for both an unmounted drive and a folder on this Mac.
+                Label("^[\(proposal.unreachablePriors) earlier location](inflect: true) for this card \(proposal.unreachablePriors == 1 ? "isn't" : "aren't") on a connected drive, so Continue won't stage \(proposal.unreachablePriors == 1 ? "it" : "them"). Add \(proposal.unreachablePriors == 1 ? "it" : "them") by hand if you want \(proposal.unreachablePriors == 1 ? "that copy" : "those copies").",
                       systemImage: "exclamationmark.triangle.fill")
                     .font(Typo.safety)
                     .foregroundStyle(Semantics.warningText)
             }
             HStack(spacing: 10) {
                 Button("Continue \(model.label)") {
-                    model.continueKnownCard()
+                    model.anchoringSetupRefusal(at: .continueCard) { model.continueKnownCard() }
                 }
                 .buttonStyle(BrandProminentButtonStyle())
                 .help("Stage this card's previous drives and start. The same checks as a manual Start run first.")
@@ -856,6 +917,15 @@ struct BenchCard: View {
                     .buttonStyle(.bordered)
                     .help("Open the full bench to pick drives, folders, and the card name yourself.")
                 Spacer()
+            }
+            SetupRefusalLine(place: .continueCard)
+            // The Continue-specific reason (for example a missing card folder)
+            // stays visible after the banner moves on; shown once only.
+            if let refusal = model.continuationRefusal,
+               refusal != model.setupRefusal(at: .continueCard) {
+                Label(refusal, systemImage: "exclamationmark.triangle.fill")
+                    .font(Typo.safety)
+                    .foregroundStyle(Semantics.warningText)
             }
         }
         .padding(14)
@@ -875,7 +945,8 @@ struct BenchCard: View {
     private var benchForm: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                Image(systemName: "sdcard").font(.title2)
+                Image(systemName: sourceGlyph).font(.title2)
+                    .foregroundStyle(Semantics.sourceText)
                 VStack(alignment: .leading, spacing: 3) {
                     if model.inspecting {
                         Text("Reading card…").font(.headline)
@@ -896,7 +967,7 @@ struct BenchCard: View {
                 if model.jobs.contains(where: { $0.isRunning }) {
                     Button {
                         model.benchCollapsed = true
-                    } label: { Image(systemName: "chevron.up") }
+                    } label: { Image(systemName: "chevron.up").imageScale(.small).frame(width: 18, height: 18).contentShape(Rectangle()) }
                         .buttonStyle(HoverHighlightButtonStyle())
                         .foregroundStyle(.secondary)
                         .help("Collapse the bench")
@@ -904,23 +975,45 @@ struct BenchCard: View {
                 }
             }
             if let ins = model.inspection {
+                ForEach(ins.notes, id: \.self) { note in
+                    Text(note)
+                        .font(.caption)
+                        .foregroundStyle(Semantics.warningText)
+                }
                 if ins.known {
                     // No TopUpPourView here: it rendered a green "previously
                     // verified" stratum from a fraction the engine never
                     // attested (agy feature-round audit, CRITICAL 1). The
                     // banner text carries the continuation fact; verified
                     // quantities appear only in lanes, from engine events.
-                    HStack(spacing: 8) {
-                        Label("Seen \(ins.mounts)× before. Continuing into its existing card folder.",
-                              systemImage: "arrow.triangle.2.circlepath")
-                            .font(.callout.weight(.medium))
-                        Spacer()
+                    // Say continuing only when a staged lane really is the
+                    // card's earlier folder; otherwise Start makes a new
+                    // full copy, and the operator should know (warn only).
+                    let continues = model.stagedLanesContinueCard
+                    if continues == false {
+                        Label("Seen \(ins.mounts)× before, but no staged drive holds its earlier card folder. Start makes a new full copy.",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(Typo.safety)
+                            .foregroundStyle(Semantics.warningText)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .help(ins.previousDestinations.joined(separator: "\n"))
+                    } else {
+                        HStack(spacing: 8) {
+                            Label(continues == true
+                                  ? "Seen \(ins.mounts)× before. Continuing into its existing card folder."
+                                  : model.destinationPaths.isEmpty
+                                  ? "Seen \(ins.mounts)× before. Stage the drive it was copied to before and it continues into its card folder."
+                                  : "Seen \(ins.mounts)× before.",
+                                  systemImage: "arrow.triangle.2.circlepath")
+                                .font(.callout.weight(.medium))
+                            Spacer()
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(Semantics.source.opacity(Semantics.chip), in: .rect(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(Semantics.source.opacity(0.35)))
+                        .foregroundStyle(Semantics.sourceText)
                     }
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(Semantics.source.opacity(Semantics.chip), in: .rect(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8)
-                        .strokeBorder(Semantics.source.opacity(0.35)))
-                    .foregroundStyle(Semantics.sourceText)
                 } else if !simpleView {
                     Label("New card", systemImage: "sparkles")
                         .font(.caption).foregroundStyle(.secondary)
@@ -935,10 +1028,15 @@ struct BenchCard: View {
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(Semantics.warning.opacity(Semantics.wash), in: .rect(cornerRadius: 8))
                 Toggle("Use current verification and report settings", isOn: $model.retryUsesCurrentSettings)
+                    .font(Typo.safetyBody)
                 Text(model.retryUsesCurrentSettings ? "Current settings apply. Original destination folders are retained." : "Saved job settings override Settings for this retry.")
-                    .font(.caption)
-                Text(model.retrySettingsSummary).font(Typo.safety)
+                    .font(Typo.evidenceQuiet).foregroundStyle(.secondary)
+                Text(model.retrySettingsSummary).font(Typo.safetyBody)
                 }
+            } else if let note = model.retryClearedNote {
+                Label(note, systemImage: "arrow.uturn.backward.circle")
+                    .font(Typo.safety)
+                    .foregroundStyle(Semantics.warningText)
             }
             HStack(spacing: 8) {
                 // LabeledContent sacrifices its label first under pressure;
@@ -948,14 +1046,18 @@ struct BenchCard: View {
                 Text("Card name")
                     .font(.callout)
                     .fixedSize()
+                    .accessibilityHidden(true)
                 // Writes go through operatorEditedLabel so a card read that
                 // lands after typing keeps the typed name (Joshua, 2026-09-28).
-                TextField("CARD_A", text: Binding(
+                // The title is what VoiceOver reads; CARD_A is only the grey hint.
+                TextField("Card name", text: Binding(
                     get: { model.label },
-                    set: { model.operatorEditedLabel($0) }))
+                    set: { model.operatorEditedLabel($0) }),
+                    prompt: Text("CARD_A"))
                     .textFieldStyle(.roundedBorder)
                     .monospaced()
                     .frame(minWidth: 130, idealWidth: 220, maxWidth: 220)
+                    .accessibilityHint("Folder name on every destination. Used to find this card's earlier copies.")
                 if !simpleView {
                     Text("← folder name for top-ups")
                         .font(.caption2)
@@ -968,6 +1070,9 @@ struct BenchCard: View {
             PlannedLaneGroup()
             if let reason = model.startBlockedReason {
                 startBlockedFooter(reason)
+            } else if let refusal = model.postGateStartRefusal {
+                // Refused after the gate: say so instead of Ready.
+                startBlockedFooter(refusal)
             } else if !model.startRunsBatch {
                 // The footer named every reason Start would refuse and went
                 // silent once nothing was wrong; now it says so. With a
@@ -988,7 +1093,7 @@ struct BenchCard: View {
         return "Ready. Start Offload copies this card to \(to)."
     }
 
-    /// Ordinary next steps ("Add at least one destination" right after a
+    /// Ordinary next steps ("Add at least one destination." right after a
     /// card lands, "Reading card…") read as instructions, not alarms; only a
     /// real problem keeps the warning color (Joshua, 2026-09-28).
     @ViewBuilder
@@ -1010,10 +1115,26 @@ struct BenchCard: View {
                         .controlSize(.small)
                         .help("Read the card again so Start can run on what is on it now")
                 }
+                if reason == model.orphanRecoveryBlockedReason {
+                    RecoveryCheckAgainButton()
+                }
             }
         }
     }
 
+}
+
+/// Re-runs the launch-time check for copies left running when Dumptruck
+/// closed, shown beside each place Start says it is blocked on one.
+private struct RecoveryCheckAgainButton: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        Button("Check Again") { model.retryOrphanRecovery() }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help(model.orphanRecoveryError ?? "Check again for copies left running")
+    }
 }
 
 /// The staged plan as dashed, unfilled lanes — one per destination, each
@@ -1035,7 +1156,7 @@ struct PlannedLaneGroup: View {
                     // statfs in body (Ox review, F3: a wedged mount would
                     // block the MAIN thread mid-render).
                     let cap: (free: Int64, total: Int64)? = model.volumes
-                        .first(where: { pathIsAtOrInside(path, root: $0.path) })
+                        .first(where: { pathIsAtOrInsideLexically(path, root: $0.path) })
                         .flatMap { v in
                             guard let f = v.freeBytes, let t = v.totalBytes else { return nil }
                             return (free: f, total: t)
@@ -1055,13 +1176,28 @@ struct PlannedLaneGroup: View {
                                 .lineLimit(1).truncationMode(.middle)
                                 .foregroundStyle(.secondary)
                             if let cap {
-                                Text("\(bytesString(cap.free)) free")
-                                    .font(shortfall(cap)
-                                          ? Typo.safety.monospacedDigit()
-                                          : Typo.evidenceQuiet.monospacedDigit())
-                                    .foregroundStyle(shortfall(cap)
-                                        ? AnyShapeStyle(Semantics.warningText)
-                                        : AnyShapeStyle(.tertiary))
+                                // Words and a glyph, not only colour, when the
+                                // drive has less free than the card holds.
+                                HStack(spacing: 4) {
+                                    if shortfall(cap) {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .imageScale(.small)
+                                    }
+                                    Text(shortfall(cap)
+                                         ? "\(bytesString(cap.free)) free · full card is \(bytesString(model.inspection?.bytes ?? 0))"
+                                         : "\(bytesString(cap.free)) free")
+                                        .multilineTextAlignment(.trailing)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .font(shortfall(cap)
+                                      ? Typo.safety.monospacedDigit()
+                                      : Typo.evidenceQuiet.monospacedDigit())
+                                .foregroundStyle(shortfall(cap)
+                                    ? AnyShapeStyle(Semantics.warningText)
+                                    : AnyShapeStyle(.tertiary))
+                                .help(shortfall(cap)
+                                      ? "Free space is below the card's full size. This is not an exact requirement: continuations may need far less, and the engine checks the exact absent bytes at Start."
+                                      : "")
                             }
                         }
                         .frame(width: 190, alignment: .trailing)
@@ -1147,7 +1283,7 @@ struct JobCard: View {
                     ProgressView()
                         .controlSize(.mini)
                         .accessibilityHidden(true)
-                    Text("Checking copied files. Keep the card until this check finishes.")
+                    Text(VerdictBadge.checkingLine)
                         .font(Typo.safetyBody)
                         .foregroundStyle(Semantics.runningText)
                 }
@@ -1172,7 +1308,7 @@ struct JobCard: View {
         Button {
             evidenceSheetShown = true
         } label: {
-            Label("Inspect Evidence & Checksums…", systemImage: "doc.text.magnifyingglass")
+            Label("Inspect Checksums & Evidence…", systemImage: "doc.text.magnifyingglass")
         }
 
         let reports = JobEvidenceParser.validatedReportPaths(for: job) ?? []
@@ -1181,13 +1317,19 @@ struct JobCard: View {
                 let ext = (report as NSString).pathExtension.uppercased()
                 let name = ext.isEmpty ? "Report" : "\(ext) Report"
                 Button("Open \(name)") {
-                    FinderEvidenceActions.openFileOrFolder(report)
+                    model.withExistingEvidence(job.id, [report], noun: name) {
+                        FinderEvidenceActions.openFileOrFolder($0)
+                    }
                 }
                 Button("Quick Look \(name)") {
-                    quickLookURL = URL(fileURLWithPath: report)
+                    model.withExistingEvidence(job.id, [report], noun: name) {
+                        quickLookURL = URL(fileURLWithPath: $0)
+                    }
                 }
                 Button("Reveal \(name) in Finder") {
-                    FinderEvidenceActions.revealInFinder(report)
+                    model.withExistingEvidence(job.id, [report], noun: name) {
+                        FinderEvidenceActions.revealInFinder($0)
+                    }
                 }
             }
             if let primary = job.reportPath {
@@ -1200,10 +1342,14 @@ struct JobCard: View {
             ForEach(manifests, id: \.self) { manifest in
                 let filename = (manifest as NSString).lastPathComponent
                 Button("Quick Look Manifest (\(filename))") {
-                    quickLookURL = URL(fileURLWithPath: manifest)
+                    model.withExistingEvidence(job.id, [manifest], noun: "Manifest") {
+                        quickLookURL = URL(fileURLWithPath: $0)
+                    }
                 }
                 Button("Reveal Manifest in Finder (\(filename))") {
-                    FinderEvidenceActions.revealInFinder(manifest)
+                    model.withExistingEvidence(job.id, [manifest], noun: "Manifest") {
+                        FinderEvidenceActions.revealInFinder($0)
+                    }
                 }
             }
         }
@@ -1212,15 +1358,19 @@ struct JobCard: View {
         ForEach(dests, id: \.self) { dest in
             let name = (dest as NSString).lastPathComponent
             Button("Reveal '\(name)' in Finder") {
-                FinderEvidenceActions.revealInFinder(dest)
+                model.withExistingEvidence(job.id, [dest], noun: "Folder") {
+                    FinderEvidenceActions.revealInFinder($0)
+                }
             }
             Button("Open '\(name)'") {
-                FinderEvidenceActions.openFileOrFolder(dest)
+                model.withExistingEvidence(job.id, [dest], noun: "Folder") {
+                    FinderEvidenceActions.openFileOrFolder($0)
+                }
             }
         }
 
         Divider()
-        Button("Copy Card Label") { FinderEvidenceActions.copyToPasteboard(job.label) }
+        Button("Copy Card Name") { FinderEvidenceActions.copyToPasteboard(job.label) }
         if !job.restoredFromJournal {
             Button("Dismiss Card") { model.dismissJob(job) }
         }
@@ -1254,13 +1404,17 @@ private struct JobMessagesView: View {
             DisclosureGroup {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Button("Previous messages") { page = max(0, page - 1) }
-                            .disabled(page == 0)
-                        Text("Page \(page + 1) of \(max(1, (job.messages.count + Job.messagePageSize - 1) / Job.messagePageSize))")
-                        Button("Next messages") { page += 1 }
-                            .disabled((page + 1) * Job.messagePageSize >= job.messages.count)
+                        // One page needs no pager; Export below still covers everything.
+                        if job.messages.count > Job.messagePageSize {
+                            Button("Previous Messages") { page = max(0, page - 1) }
+                                .disabled(page == 0)
+                            Text("Page \(page + 1) of \(max(1, (job.messages.count + Job.messagePageSize - 1) / Job.messagePageSize))")
+                                .monospacedDigit()
+                            Button("Next Messages") { page += 1 }
+                                .disabled((page + 1) * Job.messagePageSize >= job.messages.count)
+                        }
                         Spacer()
-                        Button(exporting ? "Exporting…" : "Export all messages…", action: exportMessages)
+                        Button(exporting ? "Exporting…" : "Export All Messages…", action: exportMessages)
                             .disabled(exporting)
                     }
                     .font(.caption)
@@ -1278,7 +1432,7 @@ private struct JobMessagesView: View {
                     }
                     .id(page)
                     .frame(maxHeight: 180)
-                    if let exportError { Text(exportError).foregroundStyle(Semantics.dangerText) }
+                    if let exportError { Text(exportError).font(Typo.safety).foregroundStyle(Semantics.dangerText) }
                 }
             } label: {
                 Text(simpleView && job.errorCount == 0
@@ -1339,6 +1493,8 @@ struct JobHeaderBand: View {
     @State private var stopConfirmation = false
     @State private var evidenceSheetShown = false
     @State private var quickLookURL: URL?
+    /// This card's Eject Source button, so its refusal shows here.
+    @State private var receiptEjectControl = UUID()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(Pref.simpleView) private var simpleView = true
 
@@ -1363,6 +1519,7 @@ struct JobHeaderBand: View {
                 VerdictBadge(verdict: job.verdict, phaseText: job.activityText,
                              paused: job.isPaused,
                              authorityWithdrawn: job.destinationAuthorityWithdrawn != nil,
+                             copyChanged: job.safeWithdrawnByCopyChange,
                              needsAttention: job.verifiedNeedsAttention,
                          stopped: job.stoppedByOperator)
                     .layoutPriority(1)
@@ -1370,24 +1527,33 @@ struct JobHeaderBand: View {
                 // 2026-11-03: the X's on a failed card looked clickable and
                 // weren't). Earlier receipts close from their own row.
                 if !job.isRunning, !job.restoredFromJournal {
-                    CloseCardButton(help: "Hide this card. It stays in History.") {
+                    CloseCardButton(name: job.label, help: "Hide this card. It stays in History.") {
                         model.dismissJob(job)
                     }
                 }
             }
             if job.hasCustodyFailure {
-                Label("Custody check failed. Keep the card. " + job.custodyFailures.keys.sorted().joined(separator: ", "),
+                Label("A later check found a damaged copy. Keep the card.\n"
+                      + job.custodyFailures.keys.sorted()
+                          .map { path -> String in
+                              // Mirrored folders share one name on every
+                              // drive, so the drive is what tells them apart.
+                              let parts = (path as NSString).pathComponents
+                              let name = (path as NSString).lastPathComponent
+                              if parts.count > 3, parts[1] == "Volumes" { return "\(name) on \(parts[2])" }
+                              return name
+                          }.joined(separator: ", "),
                       systemImage: "xmark.octagon.fill")
                     .font(Typo.safety).foregroundStyle(Semantics.dangerText)
-                Text("The verdict above records the earlier offload.").font(.caption)
+                Text("The verdict above records the earlier offload.").font(Typo.safetyBody)
             }
             if let drive = job.ejectedDestinationName {
                 // A backup drive ejected after SAFE is routine at wrap: the
                 // copies are fine as far as anyone knows, they are just no
                 // longer watched. Amber and plain, not the red damage line
                 // below (Joshua, 2026-09-28). Authority is withdrawn the same.
-                let line = "\(drive) was ejected, so \(Job.Verdict.safeToWipe.displayLine) "
-                    + "is no longer being watched. Verify again before wiping."
+                let line = "\(drive) was ejected, so its copy is no longer watched. "
+                    + "Verify again before clearing the card."
                 Label(line, systemImage: "eject.circle.fill")
                     .font(Typo.safety).foregroundStyle(Semantics.warningText)
                     .accessibilityLabel(line)
@@ -1396,12 +1562,12 @@ struct JobHeaderBand: View {
                 // visible: a green SAFE headline with the reason hidden in a
                 // collapsed warning list misled the operator (desktop QA
                 // round 5, R5-01).
-                Label("Wipe permission withdrawn. Keep the card. " + reason,
+                Label("Clearing is no longer safe. Keep the card. " + reason,
                       systemImage: "xmark.octagon.fill")
                     .font(Typo.safety).foregroundStyle(Semantics.dangerText)
-                    .accessibilityLabel("Wipe permission withdrawn: \(reason)")
-                Text("The verdict above is historical; verify the copies again before wiping.")
-                    .font(.caption)
+                    .accessibilityLabel("Clearing is no longer safe: \(reason)")
+                Text("The verdict above is historical; verify the copies again before clearing the card.")
+                    .font(Typo.safetyBody)
             }
             if let later = job.laterVerification {
                 // The newest fact about the copy sits right under the verdict
@@ -1437,9 +1603,10 @@ struct JobHeaderBand: View {
             // completion the lanes have not shown (agy audit, MEDIUM 7).
             // Amber = copying; the verify re-read below keeps indigo — the
             // phase distinction the chrome carries (2026-08-26 facelift).
-            PhaseBar(fraction: job.fraction, tint: Brand.amber)
+            PhaseBar(fraction: job.fraction, tint: Brand.amber,
+                     accessibilityName: "Copy progress, \(job.label)")
                 .opacity(job.isPaused ? 0.45 : 1)
-            HStack(spacing: 10) {
+            ProgressStatsRow {
                 // No rolling digits on any copy counter: at copy speed a
                 // roll never finishes, and screenshots caught "5_ / 129" and
                 // "4_%" mid-roll beside 57 verified files and 45% of bytes
@@ -1458,54 +1625,67 @@ struct JobHeaderBand: View {
                     // once-per-second re-read counter below does roll.
                     Text("\(bytesString(job.displayedBytesDone)) of \(bytesString(job.bytesTotal))")
                 }
-                Spacer()
+            } eta: {
                 // No ETA while paused: nothing is moving toward it.
                 if !job.isPaused, let secs = copyETASeconds {
                     ETAReadout(secondsRemaining: secs)
                         .id(job.phase)
                 }
+            } pct: {
                 if !job.onlyCheckingCopies {
                     Text("\(Int(job.fraction * 100))%")
                 }
             }
             .font(Typo.evidenceQuiet.monospacedDigit()).foregroundStyle(.secondary)
-            if showsSpeedRow { speedometerRow }
+            if showsSpeedRow { speedometerRow } else { simpleViewAlerts }
         } else if job.phase == .sourceVerify, job.rereadTotal > 0 {
             let frac = Double(job.rereadDone) / Double(job.rereadTotal)
-            PhaseBar(fraction: frac, tint: Semantics.running)
+            PhaseBar(fraction: frac, tint: Semantics.running,
+                     accessibilityName: "Card re-read progress, \(job.label)")
                 .overlay {
                     MilestoneTicksOverlay(fraction: frac)
                 }
                 .opacity(job.isPaused ? 0.45 : 1)
-            HStack(spacing: 10) {
+            ProgressStatsRow {
                 Text("confirming the card read cleanly")
                 Text("·")
                 Text("\(bytesString(job.rereadDone)) of \(bytesString(job.rereadTotal))")
                     .contentTransition(.numericText())
                     .animation(digitAnimation, value: job.rereadDone)
-                Spacer()
+            } eta: {
                 if !job.isPaused, let secs = rereadETASeconds {
                     ETAReadout(secondsRemaining: secs)
                         .id(job.phase)
                 }
+            } pct: {
                 Text("\(Int(frac * 100))%")
                     .contentTransition(.numericText(value: frac))
                     .animation(digitAnimation, value: Int(frac * 100))
             }
             .font(Typo.evidenceQuiet.monospacedDigit()).foregroundStyle(.secondary)
-            if showsSpeedRow { speedometerRow }
+            if showsSpeedRow { speedometerRow } else { simpleViewAlerts }
+        } else if job.phase == .reports && job.reportTotal > 0 && !job.reportFailed {
+            // Manifests are sealed before clip analysis starts, so a counted
+            // bar here measures report work only.
+            PhaseBar(fraction: Double(job.reportDone) / Double(max(job.reportTotal, 1)),
+                     tint: Semantics.running)
+            Text("Making report: clip \(job.reportDone) of \(job.reportTotal)")
+                .font(.caption).foregroundStyle(.secondary)
+            if !simpleView { sealingChecklist }
         } else if job.phase == .reports {
             // Manifest/report sealing is genuinely indeterminate — the bar
             // must never sit pinned at 100% while safety work is underway.
-            PhaseBar(fraction: nil, tint: Semantics.running)
+            PhaseBar(fraction: nil, tint: Semantics.running,
+                     accessibilityName: "Finishing progress, \(job.label)")
             if simpleView && !job.reportFailed {
                 Text("Finishing up…")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(Typo.evidenceQuiet).foregroundStyle(.secondary)
             } else {
                 sealingChecklist
             }
         } else {
-            PhaseBar(fraction: nil, tint: Semantics.running)
+            PhaseBar(fraction: nil, tint: Semantics.running,
+                     accessibilityName: "Progress, \(job.label)")
             Text(job.activityText)
                 .font(Typo.evidence).foregroundStyle(.secondary)
         }
@@ -1605,15 +1785,32 @@ struct JobHeaderBand: View {
             .controlSize(.small)
             .disabled(job.stopRequested)
             .confirmationDialog(
-                "Stop copying \(job.label)?",
+                reportStop ? "Stop making the report for \(job.label)?" : "Stop \(job.label)?",
                 isPresented: $stopConfirmation,
                 titleVisibility: .visible
             ) {
                 Button("Stop", role: .destructive) {
                     model.stop(job: job)
                 }
-                Button(job.isPaused ? "Keep Paused" : "Keep Copying", role: .cancel) {}
+                Button(job.isPaused && !reportStop ? "Keep Paused" : "Keep Going", role: .cancel) {}
+            } message: {
+                if reportStop {
+                    Text("The copy is finished and checked. Stopping now skips the report "
+                        + "and records this run as stopped. Keep the card.")
+                } else {
+                    // Same consequence dumptruck-ctl states before its stop.
+                    Text("It ends \(VerdictBadge.stoppedLine). Everything already verified stays "
+                         + "on the drives; the rest of the card needs another run."
+                         + (!job.isPaused && (job.phase == .copying || job.phase == .sourceVerify)
+                            ? " Pause holds the transfer without giving it up." : ""))
+                }
             }
+            }
+            if let refusal = model.pauseRefusals[job.id] {
+                Label(refusal, systemImage: "exclamationmark.triangle.fill")
+                    .font(Typo.safety)
+                    .foregroundStyle(Semantics.warningText)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         // A quiet, entirely optional nudge: the games exist and now is the
@@ -1640,14 +1837,14 @@ struct JobHeaderBand: View {
             .accessibilityLabel("Resume \(job.label)")
         } else if job.phase == .copying || job.phase == .sourceVerify {
             Button {
-                model.pause(job: job)
-                Haptics.alignment()
+                if model.pause(job: job) { Haptics.alignment() } else { Haptics.level() }
             } label: {
                 Label("Pause", systemImage: "pause.fill")
             }
             .controlSize(.small)
             .disabled(!model.canPause(job))
-            .help("Hold this transfer where it is. Nothing is lost; Resume carries on from the same place")
+            .help(model.pauseBlockedReason(job)
+                  ?? "Hold this transfer where it is. Nothing is lost; Resume carries on from the same place")
             .accessibilityLabel("Pause \(job.label)")
         }
     }
@@ -1656,6 +1853,19 @@ struct JobHeaderBand: View {
     /// transfer has stalled long enough that the operator should look.
     private var showsSpeedRow: Bool {
         !simpleView || job.stallSeconds >= 120
+    }
+
+    /// Simple view hides the speed row but never anything amber: a stall
+    /// from 20 s still says to check cables. Same conditions as the row.
+    @ViewBuilder
+    private var simpleViewAlerts: some View {
+        if !job.isPaused, job.currentSpeed <= 0, !job.verifyingCopies,
+           let stall = job.stallObservation {
+            Label(stall, systemImage: "exclamationmark.triangle.fill")
+                .font(Typo.safety)
+                .foregroundStyle(Semantics.warningText)
+                .accessibilityLabel(stall)
+        }
     }
 
     private var arcadeNudge: some View {
@@ -1667,8 +1877,12 @@ struct JobHeaderBand: View {
                 .foregroundStyle(.tertiary)
         }
         .buttonStyle(HoverHighlightButtonStyle())
-        .help("Four mini games while the card hauls. Optional, in a sheet, never over your job.")
+        .help("Four mini games while the card hauls. Optional. Opens in a sheet that shows your current job and any card that needs you at the top.")
     }
+
+    /// Stop after the copy is checked only skips the report, so the dialog
+    /// must not talk about copying.
+    private var reportStop: Bool { job.phase == .reports && job.sawAttestation }
 
     /// Sealing is the one wait where throughput is legitimately zero, and a
     /// bare spinner reads as a hang. Only two steps exist in the engine's
@@ -1678,7 +1892,7 @@ struct JobHeaderBand: View {
         let reportWritten = job.reportPath != nil
         let reportsEnabled = UserDefaults.standard.bool(forKey: Pref.makeReports)
         return VStack(alignment: .leading, spacing: 3) {
-            sealingStep("Sealing manifests", done: reportWritten, active: !reportWritten)
+            sealingStep("Writing checksums", done: reportWritten, active: !reportWritten)
             // A step for a report the operator disabled would dangle at
             // "not yet" forever — omit it entirely in that case. A report
             // the engine FAILED to write says so plainly (Kimi F4).
@@ -1804,6 +2018,24 @@ struct JobHeaderBand: View {
             : "flushed to media"
     }
 
+    /// The SAFE proof line. The read count comes from the engine, since the
+    /// default reads the card once; an unknown count makes no claim.
+    private var proofLine: String {
+        Self.proofLine(devices: job.physicalDevices, readCount: job.sourceReadCount,
+                       flush: flushProof)
+    }
+
+    static func proofLine(devices: Int, readCount: Int?, flush: String) -> String {
+        var parts = ["\(devices) physical \(devices == 1 ? "device" : "devices")"]
+        switch readCount {
+        case 2?: parts.append("card read twice")
+        case 1?: parts.append("card read once")
+        default: break
+        }
+        parts.append(flush)
+        return parts.joined(separator: " · ")
+    }
+
     /// Files picked off a drive or dropped from the Mac: there is no whole
     /// card behind the job, so it never carries "keep the card" advice.
     private var isPickedFiles: Bool { LooseSourceStaging.isStagedSet(job.sourcePath) }
@@ -1814,13 +2046,13 @@ struct JobHeaderBand: View {
         // run, so they are never part of a "verified" count.
         let trusted = job.trustedPrior
         let checked = max(0, job.filesCopied + job.filesSkipped - trusted)
-        let files = checked == 1 ? "1 file" : "\(checked) files"
+        let files = fileCount(checked)
         if trusted > 0 {
-            return "Verified \(files). \(trusted) from earlier offloads weren't re-read."
+            return "Verified \(files). \(trusted.formatted()) from earlier offloads weren't re-read."
         }
         if checked == 0 { return "Verified." }
         return checked == 1 ? "Verified. The file is on every drive."
-                            : "Verified. All \(checked) files are on every drive."
+                            : "Verified. All \(checked.formatted()) files are on every drive."
     }
 
     /// Why a verified card is not yet clearable, collapsed by default. The
@@ -1849,7 +2081,7 @@ struct JobHeaderBand: View {
         if job.verdict == .safeToWipe, job.destinationAuthorityWithdrawn != nil {
             // Historical proof, no mascot: the copies it describes are no
             // longer where the verdict left them.
-            Label("Historical: \(job.physicalDevices) physical \(job.physicalDevices == 1 ? "device" : "devices") · source read twice · \(flushProof)",
+            Label("Historical: \(proofLine)",
                   systemImage: "clock.arrow.circlepath")
                 .font(Typo.safetyBody)
                 .foregroundStyle(.secondary)
@@ -1875,7 +2107,7 @@ struct JobHeaderBand: View {
                         .font(Typo.safetyBody)
                         .foregroundStyle(Semantics.successText)
                     if job.verdict == .safeToWipe, !simpleView {
-                        Text("\(job.physicalDevices) physical \(job.physicalDevices == 1 ? "device" : "devices") · source read twice · \(flushProof)")
+                        Text(proofLine)
                             .font(Typo.evidenceQuiet)
                             .foregroundStyle(.secondary)
                     }
@@ -1915,10 +2147,10 @@ struct JobHeaderBand: View {
         // wrapped the counts into three lines beside "Eject Sour…" and
         // "Open Re…" at the 685pt center width (2026-09-04 UI audit).
         HStack(spacing: 8) {
-            Text("\(job.filesCopied) copied"
-                 + (job.filesSkipped > 0 ? " · \(job.filesSkipped) already offloaded" : "")
-                 + (job.trustedPrior > 0 ? " (\(job.trustedPrior) trusted, not re-read)" : "")
-                 + (job.filesFailed > 0 ? " · \(job.filesFailed) FAILED" : ""))
+            Text("\(job.filesCopied.formatted()) copied"
+                 + (job.filesSkipped > 0 ? " · \(job.filesSkipped.formatted()) already offloaded" : "")
+                 + (job.trustedPrior > 0 ? " (\(job.trustedPrior.formatted()) trusted, not re-read)" : "")
+                 + (job.filesFailed > 0 ? " · \(job.filesFailed.formatted()) FAILED" : ""))
                 .font(job.filesFailed > 0
                       ? Typo.safety.monospacedDigit()
                       : Typo.safetyBody.monospacedDigit())
@@ -1939,19 +2171,28 @@ struct JobHeaderBand: View {
         ReceiptActionRow(
             jobID: job.id,
             ejectLabel: ejectableSourceLabel,
-            reportPath: shownReportPath,
+            reportPaths: shownReportPaths,
             canRetry: job.launchPlanSnapshot != nil,
             retryRefusal: model.retryRefusals[job.id],
             dismissRetryRefusal: { [job, model] in model.dismissRetryRefusal(job.id) },
-            eject: { [job, model] in
-                // Re-validate at CLICK time: a continuation may have started
-                // since this row rendered (Ox review, F1 — the notification
-                // path already does this).
-                guard job.verdict == .safeToWipe,
-                      model.isCurrentSourceVerdict(job),
-                      let vol = model.volumes.first(where: { $0.path == job.sourcePath }),
-                      model.canEject(vol) else { return }
-                model.eject(vol)
+            ejectRefusal: model.volumes.first(where: { $0.path == job.sourcePath }).flatMap {
+                model.showsEjectRefusal($0, control: receiptEjectControl) ? model.ejectRefusal(for: $0) : nil
+            },
+            dismissEjectRefusal: { [job, model] in
+                if let vol = model.volumes.first(where: { $0.path == job.sourcePath }) {
+                    model.dismissEjectRefusal(vol)
+                }
+            },
+            evidenceNote: model.evidenceNotes[job.id],
+            dismissEvidenceNote: { [job, model] in model.dismissEvidenceNote(job.id) },
+            withReport: { [job, model, reports = shownReportPaths] act in
+                _ = model.withExistingEvidence(job.id, reports, act)
+            },
+            eject: { [job, model, receiptEjectControl] in
+                // Re-validated at CLICK time inside ejectSource: a
+                // continuation may have started since this row rendered
+                // (Ox review, F1).
+                model.ejectSource(of: job, from: receiptEjectControl)
             },
             showEvidence: { evidenceSheetShown = true },
             quickLook: { quickLookURL = URL(fileURLWithPath: $0) },
@@ -1970,9 +2211,11 @@ struct JobHeaderBand: View {
         return job.label
     }
 
-    private var shownReportPath: String? {
+    /// The validated reports, the primary one first. The others (the other
+    /// drives, the copy on this Mac) are the fallback when a drive is gone.
+    private var shownReportPaths: [String] {
         let safeReports = JobEvidenceParser.validatedReportPaths(for: job) ?? []
-        return safeReports.first(where: { $0 == job.reportPath }) ?? safeReports.first
+        return safeReports.filter { $0 == job.reportPath } + safeReports.filter { $0 != job.reportPath }
     }
 
     private var elapsedText: String? {
@@ -1983,8 +2226,7 @@ struct JobHeaderBand: View {
         // already states the interruption.
         guard !job.restoredInterrupted else { return nil }
         guard let start = job.startedDate, let end = job.finishedDate else { return nil }
-        let df = DateFormatter(); df.timeStyle = .short; df.dateStyle = .none
-        return "done \(df.string(from: end)) · took \(elapsedString(end.timeIntervalSince(start)))"
+        return "done \(finishClockString(finishDate: end)) · took \(elapsedString(end.timeIntervalSince(start)))"
     }
 }
 
@@ -2100,7 +2342,8 @@ struct DestinationLane: View {
         guard job.bytesTotal > 0 else { return 0 }
         // While running, bytes already read back move the bar too, so a long
         // clip's check shows motion. The running tint keeps it from reading
-        // as verified; the caption says what is settled.
+        // as verified, and LaneTrack hides its ticks while running; the
+        // caption says what is settled.
         let shown = job.isRunning ? job.readBackBytes(root) : progress.completionBytes
         return min(1, Double(shown) / Double(job.bytesTotal))
     }
@@ -2122,7 +2365,7 @@ struct DestinationLane: View {
     }
 
     private var caption: String {
-        if custodyFailed { return "custody check failed, keep the card" }
+        if custodyFailed { return "damaged copy found, keep the card" }
         if ejectedHere { return "ejected after verification, no longer watched" }
         if authorityWithdrawnHere { return "changed or missing after verification, keep the card" }
         var parts: [String]
@@ -2138,10 +2381,10 @@ struct DestinationLane: View {
                 parts.append("verified \(bytesString(progress.bytesVerified)) · \(fileCount(progress.filesVerified))")
             }
             if progress.filesTrusted > 0 {
-                parts.append("\(progress.filesTrusted) trusted, not re-read")
+                parts.append("\(progress.filesTrusted.formatted()) trusted, not re-read")
             }
-            if progress.sizeOnly > 0 { parts.append("\(progress.sizeOnly) copied, size-checked") }
-            if progress.filesFailed > 0 { parts.append("\(progress.filesFailed) FAILED") }
+            if progress.sizeOnly > 0 { parts.append("\(progress.sizeOnly.formatted()) copied, size-checked") }
+            if progress.filesFailed > 0 { parts.append("\(progress.filesFailed.formatted()) FAILED") }
             if job.isRunning, let checking = readBackLine { parts.append(checking) }
             if job.stopRequested, !job.isRunning {
                 parts.append("stopped")
@@ -2195,34 +2438,48 @@ struct DestinationLane: View {
         .accessibilityLabel("\(laneDisplayName): \(caption)")
         .contextMenu {
             Button("Reveal Destination in Finder") {
-                FinderEvidenceActions.revealInFinder(root)
+                model.withExistingEvidence(job.id, [root], noun: "Destination") {
+                    FinderEvidenceActions.revealInFinder($0)
+                }
             }
             Button("Open Destination in Finder") {
-                FinderEvidenceActions.openFileOrFolder(root)
+                model.withExistingEvidence(job.id, [root], noun: "Destination") {
+                    FinderEvidenceActions.openFileOrFolder($0)
+                }
             }
             let safeManifests = JobEvidenceParser.validatedManifestPaths(for: job) ?? []
-            let matchingManifests = safeManifests.filter { pathIsAtOrInside($0, root: root) }
+            let matchingManifests = safeManifests.filter { pathIsAtOrInsideLexically($0, root: root) }
             ForEach(matchingManifests, id: \.self) { m in
                 let name = (m as NSString).lastPathComponent
                 Button("Quick Look Manifest (\(name))") {
-                    quickLookURL = URL(fileURLWithPath: m)
+                    model.withExistingEvidence(job.id, [m], noun: "Manifest") {
+                        quickLookURL = URL(fileURLWithPath: $0)
+                    }
                 }
                 Button("Reveal Manifest in Finder (\(name))") {
-                    FinderEvidenceActions.revealInFinder(m)
+                    model.withExistingEvidence(job.id, [m], noun: "Manifest") {
+                        FinderEvidenceActions.revealInFinder($0)
+                    }
                 }
             }
             let safeReports = JobEvidenceParser.validatedReportPaths(for: job) ?? []
-            let matchingReports = safeReports.filter { pathIsAtOrInside($0, root: root) }
+            let matchingReports = safeReports.filter { pathIsAtOrInsideLexically($0, root: root) }
             ForEach(matchingReports, id: \.self) { r in
                 let name = (r as NSString).lastPathComponent
                 Button("Open Report (\(name))") {
-                    FinderEvidenceActions.openFileOrFolder(r)
+                    model.withExistingEvidence(job.id, [r]) {
+                        FinderEvidenceActions.openFileOrFolder($0)
+                    }
                 }
                 Button("Quick Look Report (\(name))") {
-                    quickLookURL = URL(fileURLWithPath: r)
+                    model.withExistingEvidence(job.id, [r]) {
+                        quickLookURL = URL(fileURLWithPath: $0)
+                    }
                 }
                 Button("Reveal Report in Finder (\(name))") {
-                    FinderEvidenceActions.revealInFinder(r)
+                    model.withExistingEvidence(job.id, [r]) {
+                        FinderEvidenceActions.revealInFinder($0)
+                    }
                 }
             }
             Divider()
@@ -2247,7 +2504,7 @@ struct DestinationLane: View {
             // need telling apart (Mirror vs Extra): fall back to the mount
             // folder spelled in the path (Codex GUI review of 0.5.10).
             if let volume = model.volumes.first(where: {
-                pathIsAtOrInside(root, root: $0.path)
+                pathIsAtOrInsideLexically(root, root: $0.path)
             }) {
                 return Self.laneDisplayName(root: root, laneRoots: job.laneRoots,
                                             volumePath: volume.path, volumeName: volume.name)
@@ -2327,7 +2584,7 @@ struct DestinationLane: View {
         // Copying phase only (re-read and sealing write nothing new), and the
         // model's 30s-refreshed volumes, not a per-render statfs (Kimi F18).
         guard job.phase == .copying,
-              let vol = model.volumes.first(where: { pathIsAtOrInside(root, root: $0.path) }),
+              let vol = model.volumes.first(where: { pathIsAtOrInsideLexically(root, root: $0.path) }),
               let free = vol.freeBytes else { return nil }
         let remaining = max(0, job.bytesTotal - progress.completionBytes)
         guard free < remaining else { return nil }
@@ -2345,6 +2602,7 @@ struct LaneTrack: View {
     enum LaneState { case planned, running, sealing, complete, unverified, failed, detached, stopped }
     let fraction: Double
     let state: LaneState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var fillColor: Color {
         switch state {
@@ -2374,9 +2632,16 @@ struct LaneTrack: View {
                     Capsule().fill(.quaternary)
                     Capsule()
                         .fill(fillColor)
-                        .frame(width: max(6, geo.size.width * fraction))
-                        .animation(.linear(duration: 0.4), value: fraction)
-                    MilestoneTicksOverlay(fraction: fraction)
+                        // No nub on an empty lane, but a failed or ejected
+                        // lane keeps a mark even at zero.
+                        .frame(width: fraction > 0 || state == .failed || state == .detached
+                               ? max(6, geo.size.width * fraction) : 0)
+                        .animation(reduceMotion ? nil : .linear(duration: 0.4), value: fraction)
+                    // Ticks mean verified. A running lane's fraction counts
+                    // read-back bytes still being checked, so no ticks then.
+                    if state != .running {
+                        MilestoneTicksOverlay(fraction: fraction)
+                    }
                 }
             }
         }
@@ -2391,6 +2656,8 @@ struct LaneTrack: View {
 struct PhaseBar: View {
     let fraction: Double?
     let tint: Color
+    /// Names the card for VoiceOver when several bars are on screen.
+    var accessibilityName: String = ""
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var sweep = false
 
@@ -2403,7 +2670,7 @@ struct PhaseBar: View {
                     Capsule()
                         .fill(tint)
                         .frame(width: clamped > 0 ? max(6, geo.size.width * clamped) : 0)
-                        .animation(.linear(duration: 0.4), value: clamped)
+                        .animation(reduceMotion ? nil : .linear(duration: 0.4), value: clamped)
                 } else if reduceMotion {
                     // No sweep: a steady half-strength bar still says "busy".
                     Capsule().fill(tint.opacity(0.45))
@@ -2424,7 +2691,7 @@ struct PhaseBar: View {
         }
         .frame(height: 6)
         .accessibilityElement()
-        .accessibilityLabel("Progress")
+        .accessibilityLabel(accessibilityName.isEmpty ? "Progress" : accessibilityName)
         .accessibilityValue(fraction.map { "\(Int(min(1, max(0, $0)) * 100)) percent" } ?? "In progress")
     }
 }
@@ -2492,11 +2759,19 @@ struct QueueControlBar: View {
 private struct ReceiptActionRow: View, Equatable {
     let jobID: UUID
     let ejectLabel: String?
-    let reportPath: String?
+    let reportPaths: [String]
     let canRetry: Bool
     /// Why the last Stage Retry click here was refused, shown on this card.
     let retryRefusal: String?
     let dismissRetryRefusal: () -> Void
+    /// Why the last Eject Source click here was refused, shown on this card.
+    let ejectRefusal: String?
+    let dismissEjectRefusal: () -> Void
+    /// Why the last report click here found nothing, shown on this card.
+    let evidenceNote: String?
+    let dismissEvidenceNote: () -> Void
+    /// Runs the action on the first report that exists at click time.
+    let withReport: (_ act: (String) -> Void) -> Void
     let eject: () -> Void
     let showEvidence: () -> Void
     let quickLook: (String) -> Void
@@ -2504,13 +2779,31 @@ private struct ReceiptActionRow: View, Equatable {
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.jobID == rhs.jobID && lhs.ejectLabel == rhs.ejectLabel
-            && lhs.reportPath == rhs.reportPath && lhs.canRetry == rhs.canRetry
-            && lhs.retryRefusal == rhs.retryRefusal
+            && lhs.reportPaths == rhs.reportPaths && lhs.canRetry == rhs.canRetry
+            && lhs.retryRefusal == rhs.retryRefusal && lhs.evidenceNote == rhs.evidenceNote
+            && lhs.ejectRefusal == rhs.ejectRefusal
     }
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 6) {
             buttons
+            if let ejectRefusal {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Label("Not ejected: \(ejectRefusal)", systemImage: "exclamationmark.triangle.fill")
+                        .font(Typo.safety)
+                        .foregroundStyle(Semantics.warningText)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(action: dismissEjectRefusal) {
+                        Image(systemName: "xmark")
+                    }
+                    .buttonStyle(HoverHighlightButtonStyle())
+                    .foregroundStyle(.secondary)
+                    .help("Dismiss this message")
+                    .accessibilityLabel("Dismiss eject message")
+                }
+                .accessibilityElement(children: .contain)
+            }
             if let retryRefusal {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Label(retryRefusal, systemImage: "exclamationmark.triangle.fill")
@@ -2520,11 +2813,29 @@ private struct ReceiptActionRow: View, Equatable {
                         .fixedSize(horizontal: false, vertical: true)
                     Button(action: dismissRetryRefusal) {
                         Image(systemName: "xmark")
+                            .imageScale(.small).frame(width: 18, height: 18).contentShape(Rectangle())
                     }
                     .buttonStyle(HoverHighlightButtonStyle())
                     .foregroundStyle(.secondary)
                     .help("Dismiss this message")
                     .accessibilityLabel("Dismiss retry message")
+                }
+                .accessibilityElement(children: .contain)
+            }
+            if let evidenceNote {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Label(evidenceNote, systemImage: "exclamationmark.triangle.fill")
+                        .font(Typo.safety)
+                        .foregroundStyle(Semantics.warningText)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(action: dismissEvidenceNote) {
+                        Image(systemName: "xmark")
+                    }
+                    .buttonStyle(HoverHighlightButtonStyle())
+                    .foregroundStyle(.secondary)
+                    .help("Dismiss this message")
+                    .accessibilityLabel("Dismiss report message")
                 }
                 .accessibilityElement(children: .contain)
             }
@@ -2586,16 +2897,16 @@ private struct ReceiptActionRow: View, Equatable {
 
     @ViewBuilder
     private var openReportMenu: some View {
-        if let report = reportPath {
+        if let report = reportPaths.first {
             Menu {
                 Button("Open Report") {
-                    FinderEvidenceActions.openFileOrFolder(report)
+                    withReport { FinderEvidenceActions.openFileOrFolder($0) }
                 }
                 Button("Quick Look Report") {
-                    quickLook(report)
+                    withReport { quickLook($0) }
                 }
                 Button("Reveal in Finder") {
-                    FinderEvidenceActions.revealInFinder(report)
+                    withReport { FinderEvidenceActions.revealInFinder($0) }
                 }
                 Button("Copy Report Path") {
                     FinderEvidenceActions.copyToPasteboard(report)
@@ -2603,7 +2914,7 @@ private struct ReceiptActionRow: View, Equatable {
             } label: {
                 Label("Open Report", systemImage: "doc.text")
             } primaryAction: {
-                FinderEvidenceActions.openFileOrFolder(report)
+                withReport { FinderEvidenceActions.openFileOrFolder($0) }
             }
             .menuStyle(.button)
             .controlSize(.small)

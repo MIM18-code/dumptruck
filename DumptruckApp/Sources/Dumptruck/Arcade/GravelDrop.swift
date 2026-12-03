@@ -106,7 +106,9 @@ private enum GravelDropTuning {
     static let maxMultiplier = 4
 
     static let goodSymbols = ["film", "waveform", "photo", "video", "music.note"]
-    static let corruptSymbol = "exclamationmark.triangle.fill"
+    // Must not match any verdict badge glyph: the sheet shows the real
+    // COPIED · NOT VERIFIED triangle right above this field.
+    static let corruptSymbol = "burst.fill"
 }
 
 // MARK: - Truck sprite
@@ -446,7 +448,7 @@ struct GravelDropView: View {
             Text("BED FULL OF JUNK")
                 .font(.system(size: 15, weight: .bold, design: .rounded))
                 .foregroundStyle(Semantics.dangerText)
-            Text("\(score) clips offloaded" + (score > bestAtStart ? "  ·  new best" : ""))
+            Text("\(score) clips caught" + (score > bestAtStart ? "  ·  new best" : ""))
                 .font(.system(size: 12, design: .rounded))
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
@@ -596,10 +598,10 @@ struct GravelDropView: View {
                 // Announced alongside the cue so the end of a run is not
                 // gated on Pref.soundEffects. `bestAtStart` is read, not
                 // `best` — the record was already raised on the way here.
-                AccessibilityNotification.Announcement(
-                    "Game over. \(score) clips offloaded."
+                arcadeAnnounce(
+                    "Game over. \(score) clips caught."
                         + (score > bestAtStart ? " New best." : "")
-                ).post()
+                )
             }
         }
     }

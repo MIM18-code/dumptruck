@@ -28,6 +28,7 @@ import os
 import re
 import socket
 import stat as stat_mod
+import threading
 import uuid as uuid_mod
 import warnings as warnings_mod
 import xml.etree.ElementTree as ET
@@ -202,6 +203,21 @@ def _fdopen_read(name, dir_fd):
         raise
 
 
+# (name, full-flush errno, fsync errno or None) for each manifest write whose full flush did not reach the
+# drive while its plain fsync passed. The engine reads this after sealing a root and
+# treats it like the same failure on footage: the seal stands, the flush claim
+# does not.
+_flush_tls = threading.local()
+
+
+def flush_degraded():
+    """This thread's list: sealing runs on the thread that ran the offload, so
+    two offloads in one process never see each other's entries."""
+    if not hasattr(_flush_tls, "notes"):
+        _flush_tls.notes = []
+    return _flush_tls.notes
+
+
 def _write_atomic(root, name, dir_fd):
     """Durable transactional commit relative to dir_fd: unique O_EXCL temp,
     full-fsync, atomic replace, directory full-fsync. A crash never leaves a
@@ -214,11 +230,28 @@ def _write_atomic(root, name, dir_fd):
             with os.fdopen(wfd, "wb", closefd=False) as f:
                 ET.ElementTree(root).write(f, encoding="UTF-8", xml_declaration=True)
                 f.flush()
-            macio.full_fsync(wfd)
+            # A refused F_FULLFSYNC alone is a share and passes, as in the
+            # engine; a failed plain fsync means the seal is not on the drive.
+            _full, sync_err = macio.flush_to_media(wfd)
+            if _full is not None:
+                flush_degraded().append((name, _full, sync_err))
+            if sync_err is not None:
+                raise OSError(sync_err, f"the drive reported an error saving {name} "
+                                        f"(fsync: {os.strerror(sync_err)}); the "
+                                        "manifest is not known to be on the drive")
         finally:
             os.close(wfd)
         os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        macio.full_fsync(dir_fd)
+        _full, sync_err = macio.flush_to_media(dir_fd)
+        if _full is not None:
+            # The rename is not provably on the drive, as for a footage commit.
+            flush_degraded().append((name, _full, sync_err if sync_err not in (
+                None, errno.EINVAL, errno.ENOTSUP, errno.ENOTTY) else None))
+        # Some filesystems refuse fsync on a directory; that is not a failure.
+        if sync_err is not None and sync_err not in (errno.EINVAL, errno.ENOTSUP,
+                                                     errno.ENOTTY):
+            raise OSError(sync_err, f"the drive reported an error saving the {name} "
+                                    f"rename (fsync: {os.strerror(sync_err)})")
     finally:
         try:
             os.remove(tmp, dir_fd=dir_fd)
@@ -739,7 +772,8 @@ def write_mhl_v11(card_root, file_results, started_at, finished_at, root_fd=None
         return None
     folder_name = os.path.basename(os.path.normpath(card_root))
     now = _utc_now()
-    stem = f"{folder_name}_{now:%Y-%m-%d_%H%M%S}"
+    # The time is UTC; the Z says so, as in the ASC generation name.
+    stem = f"{folder_name}_{now:%Y-%m-%d_%H%M%S}Z"
 
     with _root_ctx(card_root, root_fd) as rfd:
         suffix = 0

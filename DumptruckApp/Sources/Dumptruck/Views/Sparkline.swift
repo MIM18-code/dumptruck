@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Dependency-free throughput sparkline: a filled area + line over the last
-/// ~60 one-second samples, scaled to the session's own peak.
+/// ~60 one-second samples, scaled to the peak of the visible window.
 struct Sparkline: View {
     let samples: [Double]
 
@@ -10,9 +10,13 @@ struct Sparkline: View {
             let peak = max(samples.max() ?? 1, 1)
             let w = geo.size.width
             let h = geo.size.height
-            let step = samples.count > 1 ? w / CGFloat(samples.count - 1) : w
+            // Fixed 60 s window (the cap in Models.swift) so the time axis
+            // does not stretch while samples accumulate; new ones enter from the right.
+            let window = 60
+            let step = w / CGFloat(window - 1)
+            let n = samples.count
             let points: [CGPoint] = samples.enumerated().map { i, s in
-                CGPoint(x: CGFloat(i) * step,
+                CGPoint(x: w - CGFloat(n - 1 - i) * step,
                         y: h * (1 - CGFloat(min(s / peak, 1))))
             }
             if points.count > 1 {

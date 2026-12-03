@@ -17,6 +17,9 @@ enum Pref {
     static let notifyOnCompletion = "notifyOnCompletion" // Bool, default true
     static let webhookEnabled = "webhookEnabled"         // Bool, default false
     static let webhookURL = "webhookURL"                 // String, default ""
+    /// The server the bearer secret was saved for ("https://host:443").
+    /// Not secret; the secret itself stays in Keychain.
+    static let webhookSecretOrigin = "webhookSecretOrigin" // String, default ""
     static let soundEffects = "soundEffects"             // Bool, default true — truck SFX
     static let haptics = "haptics"                       // Bool, default true — trackpad taps
     static let menuBarHUD = "menuBarHUD"                 // Bool, default true
@@ -72,7 +75,7 @@ struct SettingsView: View {
             ReportSettings()
                 .tabItem { Label("Reports", systemImage: "doc.text.image") }
             CardSettings()
-                .tabItem { Label("Cards", systemImage: "sdcard") }
+                .tabItem { Label("General", systemImage: "gearshape") }
             DisplaySettings()
                 .tabItem { Label("Display", systemImage: "textformat.size") }
             EngineSettings()
@@ -94,7 +97,7 @@ private struct IngestPresetSettingsView: View {
 
     var body: some View {
         Form {
-            Text("Named presets save destination drives and the transfer settings that travel with them. Applying one checks that those drives are mounted first; it never creates folders, starts a transfer, or marks a card safe.")
+            Text("Named presets save destination drives, the project name, and the transfer settings that travel with them. Applying one checks that those drives are mounted first; it never creates folders, starts a transfer, or marks a card safe.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -141,7 +144,7 @@ private struct IngestPresetSettingsView: View {
                             .help("Delete preset \(preset.name)")
                             .accessibilityLabel("Delete preset \(preset.name)")
                         }
-                        Text("\(preset.destinationAnchors.count) destination\(preset.destinationAnchors.count == 1 ? "" : "s") · \(preset.settings.verifyMode == "fast" ? "fast" : "full") verification · \(preset.settings.queueMode == "single" ? "single queue" : "parallel queue")")
+                        Text("\(preset.settings.projectName.isEmpty ? "" : "\(preset.settings.projectName) · ")\(preset.destinationAnchors.count) destination\(preset.destinationAnchors.count == 1 ? "" : "s") · \(preset.settings.verifyMode == "fast" ? "Fast (size check only, not verified)" : "Full verification") · \(preset.settings.queueMode == "single" ? "one at a time" : "all at once")")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         if !preset.mirroredDestinationFolder.isEmpty {
@@ -225,6 +228,10 @@ private struct TransferSettings: View {
     @AppStorage(Pref.reverifyExisting) private var reverifyExisting = false
     @AppStorage(Pref.extraHashes) private var extraHashes = ""
     @AppStorage(Pref.autoEjectWhenSafe) private var autoEjectWhenSafe = false
+    // Custom picked while the controls still match Standard or Maximum.
+    // Shown as Custom with a caption, so the click is never silent; the
+    // stored settings do not change until a control below does.
+    @State private var customPicked = false
 
     private let hashOptions = ["md5", "sha1", "sha256", "c4"]
 
@@ -268,7 +275,7 @@ private struct TransferSettings: View {
                     Toggle("Read the card a second time",
                            isOn: $sourceReread)
                 }
-                settingRow(caption: "Slower on big continuation cards; use when a destination drive is suspect.") {
+                settingRow(caption: "Needed for a topped-up card to be called safe to clear. Slower on big continuation cards; also use when a destination drive is suspect.") {
                     Toggle("Re-verify previously offloaded files instead of trusting sealed history",
                            isOn: $reverifyExisting)
                 }
@@ -295,17 +302,26 @@ private struct TransferSettings: View {
             }
         }
         .formStyle(.grouped)
+        // A control edit that lands back on Standard or Maximum ends the
+        // pending Custom pick.
+        .onChange(of: classifiedLevel) { _, _ in customPicked = false }
+    }
+
+    private var classifiedLevel: VerificationLevel {
+        VerificationLevel.classify(.init(
+            verifyMode: verifyMode, sourceReread: sourceReread,
+            reverifyExisting: reverifyExisting, extraHashes: extraHashes))
     }
 
     private var verificationLevel: Binding<VerificationLevel> {
         Binding(
-            get: {
-                VerificationLevel.classify(.init(
-                    verifyMode: verifyMode, sourceReread: sourceReread,
-                    reverifyExisting: reverifyExisting, extraHashes: extraHashes))
-            },
+            get: { customPicked ? .custom : classifiedLevel },
             set: { level in
-                guard let v = level.values else { return }  // Custom: keep the toggles
+                guard let v = level.values else {  // Custom: keep the toggles
+                    customPicked = true
+                    return
+                }
+                customPicked = false
                 verifyMode = v.verifyMode
                 sourceReread = v.sourceReread
                 reverifyExisting = v.reverifyExisting
@@ -321,9 +337,12 @@ private struct TransferSettings: View {
         case .maximum:
             return "Also reads the card a second time, re-reads files offloaded "
                 + "earlier and adds MD5, SHA-1, "
-                + "SHA-256 and C4 to the receipt. Lets a topped-up card be "
-                + "called safe to clear."
+                + "SHA-256 and C4 to the receipt. The re-verify part is what "
+                + "lets a topped-up card be called safe to clear."
         case .custom:
+            if classifiedLevel != .custom {
+                return "Nothing changed yet. Change any control below to build a custom mix."
+            }
             return "Your own mix. Set the individual controls below."
         }
     }
@@ -445,8 +464,10 @@ private struct OrganizeSettings: View {
     }
 
     private var previewError: String? {
+        // The pointer to this tab is redundant here; Start's message keeps it.
         TemplateRenderer.validate(folderTemplate,
-                                  context: TemplateContext.organizePreview(project: projectName))
+                                  context: TemplateContext.organizePreview(project: projectName))?
+            .replacingOccurrences(of: " Fix it in Settings > Organize.", with: "")
     }
 
     /// A blank project name is allowed; the preview still has to say the
@@ -458,9 +479,11 @@ private struct OrganizeSettings: View {
     }
 
     private func rememberProject() {
-        guard !projectName.isEmpty else { return }
-        var r = recents.filter { $0 != projectName }
-        r.insert(projectName, at: 0)
+        let c = CardLabelRules.cleanedProject(projectName)
+        if c != projectName { projectName = c }
+        guard !c.isEmpty else { return }
+        var r = recents.filter { $0 != c }
+        r.insert(c, at: 0)
         projectRecents = r.prefix(8).joined(separator: "|")
     }
 }
@@ -475,7 +498,7 @@ private struct ReportSettings: View {
 
     var body: some View {
         Form {
-            settingRow(caption: "Written to Reports/ at each destination plus a local library copy, never inside the sealed card folder.") {
+            settingRow(caption: "Written to Reports/ at each destination plus a local library copy, never inside the sealed card folder. The PDF needs Google Chrome or Chromium in Applications; without one, or for a very large card, you get HTML only.") {
                 Toggle("Generate an HTML + PDF report after every offload", isOn: $makeReports)
             }
 
@@ -497,39 +520,58 @@ private struct CardSettings: View {
     @AppStorage(Pref.notifyOnCompletion) private var notifyOnCompletion = true
     @AppStorage(Pref.webhookEnabled) private var webhookEnabled = false
     @AppStorage(Pref.webhookURL) private var webhookURL = ""
+    @AppStorage(Pref.webhookSecretOrigin) private var webhookSecretOrigin = ""
     @AppStorage(Pref.soundEffects) private var soundEffects = true
     @AppStorage(Pref.haptics) private var haptics = true
+    // The URL field edits a draft, saved on Return, on leaving the field or
+    // on closing Settings, so a job finishing mid-typing never posts to a
+    // half-typed host.
+    @State private var webhookURLDraft = ""
+    @FocusState private var urlFocused: Bool
+    // The secret is saved once, when editing ends, not per keystroke:
+    // trimming each keystroke ate inner spaces, and a half-typed token
+    // was live if a job finished mid-edit.
     @State private var bearerSecret = ""
     @State private var savedBearerSecret = ""
+    @State private var secretEdited = false
+    @FocusState private var secretFocused: Bool
     @State private var webhookSecretError: String?
+    @State private var webhookTestResult: String?
+    @State private var webhookTesting = false
 
     var body: some View {
         Form {
             Section {
-                settingRow(caption: "When no source is selected, a freshly inserted card is picked up and inspected automatically. Transfers still require pressing Start.") {
+                settingRow(caption: "The first drive that mounts while no source is selected, card or not, becomes the source and is inspected automatically. Transfers still require pressing Start.") {
                     Toggle("Auto-select a newly mounted volume as the source", isOn: $autoSourceOnMount)
                 }
             }
 
             Section {
                 Toggle("Notify when a transfer finishes", isOn: $notifyOnCompletion)
-                Toggle("Truck sound effects (start / done / failed)", isOn: $soundEffects)
+                Toggle("Truck sound effects (start / done / failed) and game sounds", isOn: $soundEffects)
                 settingRow(caption: "Force Touch trackpads only. A plain mouse or an external trackpad without haptics feels nothing either way.") {
                     Toggle("Trackpad haptics (drops, blocked actions, milestones, verdicts)", isOn: $haptics)
                 }
             }
 
             Section {
-                settingRow(caption: "Sends a JSON payload when a transfer finishes. Local paths and file names are never included.") {
+                settingRow(caption: "Sends a JSON payload when a transfer finishes: job name (usually the card name), verdict, phase and counts. Local paths and file names are never included.") {
                     Toggle("Remote HTTPS webhook notification", isOn: $webhookEnabled)
                 }
 
                 if webhookEnabled {
                     LabeledContent("Webhook URL") {
-                        TextField("https://example.com/webhook", text: $webhookURL)
+                        TextField("https://example.com/webhook", text: $webhookURLDraft)
                             .textFieldStyle(.roundedBorder)
                             .monospaced()
                             .frame(minWidth: 320)
+                            .focused($urlFocused)
+                            .onSubmit { commitWebhookURL() }
+                            .onChange(of: urlFocused) { _, focused in
+                                if !focused { commitWebhookURL() }
+                            }
+                            .onDisappear { commitWebhookURL() }
                     }
                     if let err = webhookValidationError {
                         Text("⚠︎ \(err)")
@@ -542,24 +584,24 @@ private struct CardSettings: View {
                                 .textFieldStyle(.roundedBorder)
                                 .monospaced()
                                 .frame(minWidth: 320)
+                                .focused($secretFocused)
                                 .onChange(of: bearerSecret) { _, newValue in
-                                    guard newValue != savedBearerSecret else { return }
-                                    do {
-                                        try KeychainWebhookSecretStore.shared.saveSecret(newValue)
-                                        savedBearerSecret = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                                        if savedBearerSecret.isEmpty {
-                                            savedBearerSecret = ""
-                                        }
-                                        bearerSecret = savedBearerSecret
-                                        webhookSecretError = nil
-                                    } catch {
-                                        // Do not leave an unsaved token in the field:
-                                        // delivery reads Keychain, so displaying the
-                                        // failed edit would falsely imply it is active.
-                                        bearerSecret = savedBearerSecret
-                                        webhookSecretError = "Could not save the bearer secret to the macOS Keychain. The previous saved secret remains active."
+                                    // A secret held back for another host shows as
+                                    // empty, so anything typed there, the same token
+                                    // included, is a fresh entry for the new host.
+                                    if secretSavedForOtherHost != nil {
+                                        if !newValue.isEmpty { secretEdited = true }
+                                    } else if newValue != savedBearerSecret {
+                                        secretEdited = true
                                     }
                                 }
+                                .onSubmit { commitBearerSecret() }
+                                .onChange(of: secretFocused) { _, focused in
+                                    if !focused { commitBearerSecret() }
+                                }
+                                // Also covers the webhook toggle turning off,
+                                // which removes this field.
+                                .onDisappear { commitBearerSecret() }
                         }
                     }
                     if let webhookSecretError {
@@ -567,23 +609,142 @@ private struct CardSettings: View {
                             .font(.caption)
                             .foregroundStyle(Semantics.warningText)
                     }
+                    if let host = secretSavedForOtherHost {
+                        Text("⚠︎ This secret was saved for \(host), so it is not sent to the new URL. Enter it again to use it here.")
+                            .font(.caption)
+                            .foregroundStyle(Semantics.warningText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    LabeledContent("") {
+                        HStack {
+                            Button("Send Test") { sendWebhookTest() }
+                                .disabled(webhookTesting)
+                            if let result = webhookTestResult {
+                                Text(result)
+                                    .font(.caption)
+                                    .foregroundStyle(result.hasPrefix("Delivered") ? Semantics.successText : Semantics.warningText)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
                 }
             }
         }
         .formStyle(.grouped)
         .onAppear {
+            webhookURLDraft = webhookURL
             savedBearerSecret = KeychainWebhookSecretStore.shared.loadSecret() ?? ""
-            bearerSecret = savedBearerSecret
+            showSavedSecret()
             webhookSecretError = nil
         }
     }
 
+    /// Post a sample payload marked TEST and show the answer next to the
+    /// button. Uses the same rules as a real delivery, secret binding
+    /// included.
+    private func sendWebhookTest() {
+        commitWebhookURL()
+        commitBearerSecret()
+        let endpoint = webhookURL
+        guard !endpoint.isEmpty else {
+            webhookTestResult = "Enter a webhook URL first."
+            return
+        }
+        let withheld = !savedBearerSecret.isEmpty
+            && !WebhookEndpointValidator.secretAllowed(savedOrigin: webhookSecretOrigin, endpoint: endpoint)
+        let secret = savedBearerSecret.isEmpty || withheld ? nil : savedBearerSecret
+        webhookTesting = true
+        webhookTestResult = "Sending…"
+        Task { @MainActor in
+            let result = await WebhookNotificationService.shared.deliver(
+                payload: .test, endpointURLString: endpoint, bearerSecret: secret)
+            switch result {
+            case .delivered(let code):
+                webhookTestResult = "Delivered (HTTP \(code))" + (withheld ? ", without the bearer secret." : ".")
+            case .failed(let warning):
+                webhookTestResult = warning
+            }
+            webhookTesting = false
+        }
+    }
+
+    /// What the secret field shows when nobody is typing in it: the saved
+    /// secret, or nothing while that secret is held back for another host.
+    /// An empty field is what makes "enter it again" possible: retyping the
+    /// same token into a prefilled field would change nothing.
+    private func showSavedSecret() {
+        guard !secretEdited else { return }
+        bearerSecret = secretSavedForOtherHost == nil ? savedBearerSecret : ""
+    }
+
+    private func commitBearerSecret() {
+        guard secretEdited else { return }
+        secretEdited = false
+        let trimmed = bearerSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Typing in the empty field and erasing it again is a change of
+        // mind, not a request to delete the other host's saved secret.
+        if trimmed.isEmpty, secretSavedForOtherHost != nil {
+            showSavedSecret()
+            return
+        }
+        do {
+            try KeychainWebhookSecretStore.shared.saveSecret(trimmed)
+            savedBearerSecret = trimmed
+            bearerSecret = trimmed
+            webhookSecretError = nil
+            bindSecretToURL()
+        } catch {
+            // Do not leave an unsaved token in the field: delivery reads
+            // Keychain, so showing the failed edit would imply it is active.
+            showSavedSecret()
+            let reason = (error as? WebhookKeychainError)?.description ?? "macOS Keychain error"
+            webhookSecretError = "Could not save the bearer secret. \(reason). The previous saved secret remains active."
+        }
+    }
+
+    private func commitWebhookURL() {
+        let trimmed = webhookURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        // An unbound secret (saved by 0.6.6) belongs to the URL it was used
+        // with, so bind it before that URL changes. Binding only after would
+        // hand the old token to the new host on an upgraded install.
+        if webhookSecretOrigin.isEmpty, !savedBearerSecret.isEmpty {
+            bindSecretToURL()
+        }
+        if trimmed != webhookURL {
+            webhookURL = trimmed
+            webhookTestResult = nil  // the last test was for the old URL
+        }
+        // A secret saved before any URL binds to the first one entered.
+        if webhookSecretOrigin.isEmpty, !savedBearerSecret.isEmpty {
+            bindSecretToURL()
+        }
+        showSavedSecret()
+    }
+
+    /// Record which server the saved secret belongs to; delivery sends it
+    /// only there. Cleared along with the secret.
+    private func bindSecretToURL() {
+        webhookSecretOrigin = savedBearerSecret.isEmpty
+            ? "" : (WebhookEndpointValidator.origin(of: webhookURL) ?? "")
+    }
+
+    /// The host the saved secret belongs to, when the saved URL points
+    /// somewhere else. Delivery withholds the secret in that case.
+    private var secretSavedForOtherHost: String? {
+        guard !savedBearerSecret.isEmpty, !webhookSecretOrigin.isEmpty,
+              WebhookEndpointValidator.origin(of: webhookURL) != nil,
+              !WebhookEndpointValidator.secretAllowed(savedOrigin: webhookSecretOrigin, endpoint: webhookURL)
+        else { return nil }
+        return URLComponents(string: webhookSecretOrigin)?.host ?? webhookSecretOrigin
+    }
+
     private var webhookValidationError: String? {
-        let trimmed = webhookURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        let trimmed = webhookURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         switch WebhookEndpointValidator.validate(urlString: trimmed) {
         case .success:
             return nil
+        case .failure(.emptyURL):
+            return "Enter an https:// URL, or turn the webhook off."
         case .failure(let err):
             return err.description
         }
@@ -631,15 +792,17 @@ private struct DisplaySettings: View {
 // MARK: - Engine
 
 private struct EngineSettings: View {
-    @AppStorage("engineRoot") private var engineRoot =
-        EngineRootResolver.resolve()
+    // Blank means automatic. The field used to be pre-filled with the
+    // resolved path, so any keystroke pinned that path as an override that
+    // outlived the next upgrade.
+    @AppStorage("engineRoot") private var engineRoot = ""
     @State private var testResult: String?
 
     var body: some View {
         Form {
             LabeledContent("Engine folder") {
                 HStack {
-                    TextField("", text: $engineRoot)
+                    TextField("Automatic (engine packaged with the app)", text: $engineRoot)
                         .textFieldStyle(.roundedBorder)
                         .monospaced()
                         .frame(minWidth: 320)
@@ -654,6 +817,21 @@ private struct EngineSettings: View {
                 }
             }
             LabeledContent("") {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("In use: \(EngineRootResolver.resolve())")
+                        .font(.caption.monospaced()).foregroundStyle(.secondary)
+                        .lineLimit(2).truncationMode(.middle)
+                    if !engineRoot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        HStack {
+                            Text("Overriding the packaged engine. Clear the field or press Use Packaged Engine to go back.")
+                                .font(.caption).foregroundStyle(Semantics.warningText)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button("Use Packaged Engine") { engineRoot = ""; testResult = nil }
+                        }
+                    }
+                }
+            }
+            LabeledContent("") {
                 HStack {
                     Button("Test Engine") { testEngine() }
                     if let r = testResult {
@@ -662,12 +840,24 @@ private struct EngineSettings: View {
                     }
                 }
             }
+            // Set once at launch, before Settings can open, so a plain read is
+            // enough. Warning, not danger: it is about automation, not footage.
+            if let socketError = ControlChannel.startError {
+                LabeledContent("Agent control") {
+                    Text("Off. dumptruck-ctl cannot reach this window (\(socketError)).")
+                        .font(.caption)
+                        .foregroundStyle(Semantics.warningText)
+                        .textSelection(.enabled)
+                }
+            }
         }
         .formStyle(.grouped)
     }
 
     private func testEngine() {
-        let engineRoot = self.engineRoot
+        // The engine the app actually runs: the override, or the packaged
+        // one when the field is blank.
+        let engineRoot = EngineRootResolver.resolve()
         let python = "\(engineRoot)/.venv/bin/python"
         guard FileManager.default.fileExists(atPath: python) else {
             testResult = "No engine at \(python)"

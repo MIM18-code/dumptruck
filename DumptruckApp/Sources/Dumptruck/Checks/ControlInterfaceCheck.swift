@@ -48,7 +48,7 @@ enum ControlInterfaceCheck {
         // Staging goes through assign(_:as:) and its gates.
         reply = await send(["command": "stage-source", "path": root.appendingPathComponent("NOPE").path])
         require(reply["ok"] as? Bool == false, "a missing source was staged")
-        require(reply["error"] as? String == "Only an existing folder or mounted volume can be assigned",
+        require(reply["error"] as? String == "Only an existing folder or mounted volume can be assigned.",
                 "missing source refusal was not assignmentBlockedReason: \(reply)")
         reply = await send(["command": "stage-source", "path": "NoSuchVolumeName"])
         require((reply["error"] as? String)?.contains("No mounted volume is named") == true,
@@ -98,6 +98,26 @@ enum ControlInterfaceCheck {
         require(AppControl.repeatedFolder("/Volumes/X9/Raws/11232026/Raws/Raws/MixPre") == "Raws"
                     && AppControl.repeatedFolder("/Volumes/X9/Raws/11232026/Raws/MixPre") == nil,
                 "a doubled folder was not found, or a single one was")
+
+        // `start --wait` pins the destinations it first saw, not the label.
+        // A bad verify value shows a press got past the pins without starting.
+        let session = bench?["session"] as? String ?? ""
+        reply = await send(["command": "start", "expectSession": session, "expectDestinations": ["/elsewhere"],
+                            "expectMirrorFolder": model.destinationFolderRelativePath])
+        require((reply["error"] as? String)?.contains("destinations changed") == true
+                    && reply["retryable"] == nil && model.jobs.isEmpty,
+                "a start for other destinations was not refused: \(reply)")
+        reply = await send(["command": "start", "expectSession": session, "expectDestinations": [destStd],
+                            "expectMirrorFolder": model.destinationFolderRelativePath + "/other"])
+        require((reply["error"] as? String)?.contains("destinations changed") == true && model.jobs.isEmpty,
+                "a start for another mirrored folder was not refused: \(reply)")
+        let pinnedLabel = model.label
+        model.label = pinnedLabel + "X"
+        reply = await send(["command": "start", "expectSession": session, "expectDestinations": [destStd],
+                            "expectMirrorFolder": model.destinationFolderRelativePath, "verify": "quick"])
+        model.label = pinnedLabel
+        require((reply["error"] as? String)?.contains("\"fast\" or \"full\"") == true && model.jobs.isEmpty,
+                "a start with the same destinations and a new label was refused: \(reply)")
 
         // `start --verify` reaches the plan for that press only.
         let savedVerify = UserDefaults.standard.string(forKey: Pref.verifyMode)
@@ -212,9 +232,16 @@ enum ControlInterfaceCheck {
         let historical = control.job(model, twinA)
         require(historical["verdict"] as? String == "safe_to_clear" && historical["safeToClear"] as? Bool == false,
                 "a SAFE verdict without a current session read as safe to clear: \(historical)")
+        // A copy that changed after SAFE: the words must stop saying clear (K084).
+        twinA.withdrawDestinationAuthority("destination TWIN changed after verification")
+        let changed = control.job(model, twinA)
+        require(changed["verdict"] as? String == "verified_attention"
+                    && changed["verdictLine"] as? String == VerdictBadge.attentionLine
+                    && changed["needsAttention"] as? Bool == true,
+                "a withdrawn SAFE still read as safe to clear: \(changed)")
         reply = await send(["command": "stage-retry", "job": twinB.id.uuidString])
         require(reply["ok"] as? Bool == false, "retry of a job with no plan was staged")
-        require((reply["error"] as? String)?.contains("no frozen plan") == true,
+        require((reply["error"] as? String)?.contains("too old to retry") == true,
                 "retry of a job with no plan did not say why: \(reply)")
         require(model.retryRefusals[twinB.id] == nil, "an unoffered retry still reached the model")
 
@@ -235,6 +262,25 @@ enum ControlInterfaceCheck {
                 "the mid-copy refusal was not the sheet's title: \(String(describing: running))")
         require(control.ejectRefusal(model, cardVolume, ["force": true]) == nil,
                 "force did not clear the mid-copy gate")
+        // A live engine keeps the card open and macOS refuses the eject, so
+        // the sheet must not promise that ejecting stops the read, and a
+        // refusal names the transfer instead of diskutil's raw text.
+        let midCopy = EjectSheetText.plain(.transferRunning(copying, asSource: true), volumeName: "CARD")
+        require(!midCopy.contains("Ejecting stops the read") && midCopy.contains("stop the transfer"),
+                "the mid-copy sheet still promised an eject that macOS refuses: \(midCopy)")
+        let busy = AppModel.ejectFailureText(diskutilOutput: "Volume CARD on disk4s1 failed to unmount: dissented by PID 123",
+                                             hold: .transferRunning(copying, asSource: true),
+                                             volumeName: "CARD")
+        require(busy.contains("Stop the transfer first") && !busy.contains("dissented"),
+                "a refused mid-copy eject showed diskutil's text: \(busy)")
+        let notStarted = makeJob("Q001", .queued)
+        require(AppModel.ejectFailureText(diskutilOutput: "in use by Finder",
+                                          hold: .transferRunning(notStarted, asSource: true),
+                                          volumeName: "CARD") == "in use by Finder",
+                "a refused eject blamed a queued transfer that has opened nothing")
+        require(AppModel.ejectFailureText(diskutilOutput: " raw refusal\n", hold: nil, volumeName: "CARD")
+                    == "raw refusal",
+                "an eject refused for another reason lost diskutil's text")
         let details = control.ejectDetails(model, cardVolume)
         let hold = details["hold"] as? [String: Any]
         require(hold?["kind"] as? String == "transfer_running" && hold?["risky"] as? Bool == true,
@@ -331,6 +377,28 @@ enum ControlInterfaceCheck {
                 "a volume on the startup disk's device was ejected disk-wide")
         require(!AppModel.diskMounts(excluding: "/nonexistent").contains { $0.on == "/" },
                 "the startup disk was offered as an eject sibling")
+        // A volume refresh asks DiskArbitration once per mount. Dropping the
+        // entry, as mount and unmount events do, makes a card replugged at
+        // the same path and device name get its own appearance time.
+        var appearanceCache: [String: (source: String, appeared: Date?)] = [:]
+        var probes = 0
+        var probeAnswer = Date(timeIntervalSince1970: 10_000)
+        let probe: (String) -> Date? = { _ in probes += 1; return probeAnswer }
+        let firstSeen = Volume.cachedAppearanceDate(path: card, source: "/dev/disk9s1",
+                                                    cache: &appearanceCache, probe: probe)
+        let againSeen = Volume.cachedAppearanceDate(path: card, source: "/dev/disk9s1",
+                                                    cache: &appearanceCache, probe: probe)
+        require(probes == 1 && firstSeen == againSeen,
+                "a refresh asked DiskArbitration again for a mount it had already read")
+        appearanceCache.removeValue(forKey: card)
+        probeAnswer = Date(timeIntervalSince1970: 20_000)
+        let replugSeen = Volume.cachedAppearanceDate(path: card, source: "/dev/disk9s1",
+                                                     cache: &appearanceCache, probe: probe)
+        require(probes == 2 && replugSeen == probeAnswer,
+                "a replugged card inherited the old card's appearance time")
+        _ = Volume.cachedAppearanceDate(path: card, source: "/dev/disk10s1",
+                                        cache: &appearanceCache, probe: probe)
+        require(probes == 3, "a different device at the same path reused the cached time")
         // A queued eject rechecks the mount and any new transfer first.
         var queuedCard = Volume(path: card, name: "CARD", isEjectable: true, isExternal: true,
                                 isLocal: true, totalBytes: nil, freeBytes: nil)
@@ -358,6 +426,16 @@ enum ControlInterfaceCheck {
                 "a forced eject of the transfer it was approved for was refused")
         require(model.queuedEjectRefusal(queuedCard, identity: identity, approvedTransfer: UUID()) != nil,
                 "force approved for one transfer covered a different one")
+        // Sleep during a copy adds one warning and leaves the verdict alone.
+        let warningsBeforeSleep = started.warningCount
+        let verdictBeforeSleep = started.verdict
+        model.noteSystemWillSleep()
+        model.noteSystemDidWake()
+        require(started.warningCount == warningsBeforeSleep + 1,
+                "a copy running through system sleep did not say the Mac slept")
+        require(started.verdict == verdictBeforeSleep, "system sleep changed a copy's verdict")
+        model.noteSystemDidWake()
+        require(started.warningCount == warningsBeforeSleep + 1, "one sleep was reported twice")
         // A refused eject leaves its reason for that volume's eject control,
         // only while that mount is still there.
         var ghost = Volume(path: card + "/GHOST", name: "GHOST", isEjectable: true, isExternal: true,
@@ -390,6 +468,27 @@ enum ControlInterfaceCheck {
                 "a refused eject left no reason for its control: \(model.ejectRefusals)")
         require(model.ejectRefusal(for: replaced) == nil,
                 "another mount at the same path inherited the eject reason")
+        // A diskutil failure names the program holding the card, not a PID.
+        require(AppModel.ejectFailureReason("Volume CARD on disk4s1 failed to unmount: dissented by PID 412 (/usr/sbin/mds)")
+                    .hasPrefix("Spotlight"), "an mds holder was not called Spotlight")
+        let finderHold = AppModel.ejectFailureReason("""
+            Unmount was dissented by PID 77 (/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder)
+            Dissenter parent PPID 1 (/sbin/launchd)
+            """)
+        require(finderHold.contains("Finder") && !finderHold.contains("launchd"),
+                "the holder was not named, or launchd was named instead: \(finderHold)")
+        require(AppModel.ejectFailureReason("").contains("no reason"), "empty output had no fallback")
+        // The real Spotlight refusal is longer than 200 characters; the name
+        // of what holds the drive sits at the front and must still be read.
+        let longHold = AppModel.ejectFailureText(diskutilOutput: """
+            Volume CARD_A001_2026 on disk4s1 failed to unmount: dissented by PID 4821 (/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mdworker_shared)
+            Dissenter parent PPID 1 (/sbin/launchd)
+            """, hold: nil, volumeName: "CARD_A001_2026")
+        require(longHold.contains("Spotlight") && !longHold.contains("launchd"),
+                "a long Spotlight refusal lost its reason: \(longHold)")
+        require(AppModel.ejectFailureReason("first\nUnrelated error").hasSuffix("Unrelated error")
+                    && !AppModel.ejectFailureReason("first\nUnrelated error").contains("first"),
+                "an unrelated failure did not keep its last line")
         // Only the control that asked shows the reason.
         require(model.showsEjectRefusal(ghost, control: shelfControl)
                     && !model.showsEjectRefusal(ghost, control: railControl),
@@ -409,6 +508,19 @@ enum ControlInterfaceCheck {
                 "a CLI eject's reason showed on a button")
         model.dismissEjectRefusal(ghost)
         require(model.ejectRefusal(for: ghost) == nil, "dismissing the eject reason did not clear it")
+        // A card row's Eject Source that is refused at the click says why on
+        // that row, and the eject-all button can list it by its control.
+        model.jobs = []
+        let receiptControl = UUID()
+        let notSafe = Job(label: "Q004", sourcePath: ghost.path, destinations: [])
+        model.ejectSource(of: notSafe, from: receiptControl)
+        require(model.showsEjectRefusal(ghost, control: receiptControl)
+                    && !model.showsEjectRefusal(ghost, control: railControl),
+                "a refused Eject Source left no reason on its row")
+        require(model.ejectRefusals(initiatedBy: receiptControl).map(\.volume.name) == ["GHOST"]
+                    && model.ejectRefusals(initiatedBy: railControl).isEmpty,
+                "the per-control refusal list named the wrong cards")
+        model.dismissEjectRefusal(ghost)
         model.volumes = queuedSavedVolumes
         model.jobs = queuedSavedJobs
 
@@ -478,6 +590,23 @@ enum ControlInterfaceCheck {
         result = await ctl(["wait", "E001", "--accept-copied"])
         require(result.status == 1, "wait --accept-copied passed a run with failed files")
         model.jobs.first?.filesFailed = 0
+
+        // A request with no newline is answered only after a clean EOF; one
+        // that stalls until the read timeout is refused, never run.
+        let unterminated = """
+            import socket, sys
+            s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b'{"command":"status"}')
+            if sys.argv[2] == "eof": s.shutdown(socket.SHUT_WR)
+            print(s.makefile().readline())
+            """
+        result = await runProcess("/usr/bin/env", ["python3", "-c", unterminated, socketPath, "eof"],
+                                  cwd: engineRoot)
+        require(result.out.contains(#""ok":true"#),
+                "a request ended by EOF lost its answer: \(result.out) \(result.err)")
+        result = await runProcess("/usr/bin/env", ["python3", "-c", unterminated, socketPath, "stall"],
+                                  cwd: engineRoot)
+        require(result.out.contains("never ended with a newline") && result.out.contains(#""ok":false"#),
+                "a stalled request without a newline was run: \(result.out) \(result.err)")
 
         server.stop()
         require(lstat(socketPath, &info) != 0, "stop left the socket file")

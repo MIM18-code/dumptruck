@@ -29,19 +29,18 @@ extension AppModel {
     /// Save the current destination set and ingest settings.  Saving performs
     /// the same live endpoint checks as applying; a missing drive is an
     /// explicit refusal rather than a stale path silently entering a preset.
+    /// A refusal is returned for the Save sheet to show beside its button. It
+    /// is not copied into the main banner, which would outlive a Cancel.
     @discardableResult
     func saveCurrentIngestPreset(named name: String,
                                  confirmOverwrite: Bool = false) -> String? {
         refreshVolumes()
         let anchors = destinationAnchorsWithoutExtraFolders
         guard !anchors.isEmpty else {
-            let message = "Add at least one destination before saving an ingest preset."
-            lastSetupError = message
-            return message
+            return "Add at least one destination before saving an ingest preset."
         }
         if let error = validatePresetEndpoints(destinationAnchors: anchors,
                                                mirroredFolder: destinationFolderRelativePath) {
-            lastSetupError = error
             return error
         }
         let settings = currentIngestPresetSettings
@@ -58,7 +57,6 @@ extension AppModel {
         if let templateError = TemplateRenderer.validate(
             settings.folderTemplate,
             context: context) {
-            lastSetupError = templateError
             return templateError
         }
         if let error = ingestPresetStore.upsert(
@@ -71,7 +69,6 @@ extension AppModel {
                     .compactMap { extra in Self.volumeUUID(extra).map { (extra, $0) } }),
             settings: settings,
             confirmOverwrite: confirmOverwrite) {
-            lastSetupError = error
             return error
         }
         rememberCurrentIngestDestinations()
@@ -143,18 +140,50 @@ extension AppModel {
                 && !folderEndpoints.contains(where: { $0.path == anchor }) {
             folderEndpoints.append(Endpoint(path: anchor, kind: .folder))
         }
+        let defaults = UserDefaults.standard
+        let oldProject = defaults.string(forKey: Pref.projectName) ?? ""
+        let oldTemplate = defaults.string(forKey: Pref.folderTemplate) ?? ""
+        let oldVerify = defaults.string(forKey: Pref.verifyMode) ?? "full"
         applyIngestPresetSettings(settings)
         let skipped = restorePresetExtraFolders(preset.extraFolders ?? [],
                                                 anchors: preset.destinationAnchors,
                                                 volumeUUIDs: preset.extraFolderVolumeUUIDs ?? [:])
         rememberCurrentIngestDestinations()
-        // A skipped extra folder is a note, not a refusal: the preset applied.
-        lastSetupError = skipped.isEmpty ? nil
+        // These are notes, not refusals: the preset applied. Saying what it
+        // changed keeps a swapped project or Fast mode from being a surprise.
+        let changeNote = Self.presetChangeNote(
+            presetName: preset.name, settings: settings,
+            oldProject: oldProject, oldTemplate: oldTemplate, oldVerify: oldVerify)
+        let skippedNote = skipped.isEmpty ? nil
             : "Preset \(preset.name) applied without "
               + (skipped.count == 1 ? "an extra folder: " : "\(skipped.count) extra folders: ")
               + skipped.joined(separator: "; ")
+        let notes = [changeNote, skippedNote].compactMap { $0 }
+        lastSetupError = notes.isEmpty ? nil : notes.joined(separator: " ")
         objectWillChange.send()
         return nil
+    }
+
+    /// One line naming the project, folder template and verification changes a
+    /// preset made, or nil when none of the three changed.
+    static func presetChangeNote(presetName: String, settings: IngestPresetSettings,
+                                 oldProject: String, oldTemplate: String,
+                                 oldVerify: String) -> String? {
+        var changes: [String] = []
+        if settings.projectName != oldProject {
+            changes.append("project is now \""
+                + (settings.projectName.isEmpty ? "(none)" : settings.projectName) + "\"")
+        }
+        if settings.folderTemplate != oldTemplate {
+            changes.append("folder template changed")
+        }
+        if settings.verifyMode != oldVerify {
+            changes.append(settings.verifyMode == "fast"
+                ? "verification is now Fast (size check only)"
+                : "verification is now Full")
+        }
+        guard !changes.isEmpty else { return nil }
+        return "Preset \(presetName) applied: " + changes.joined(separator: ", ") + "."
     }
 
     /// Re-adds each saved extra folder whose drive is mounted and whose
@@ -271,6 +300,15 @@ extension AppModel {
             sourcePath: source,
             mountedRoots: mountedRoots) {
             return error
+        }
+        // A card waiting in the batch is a source too, same as when a
+        // destination is picked by hand.
+        for card in batchStagingModel.candidates.map(\.path) {
+            if let anchor = destinationAnchors.first(where: {
+                IngestPresetEndpointValidator.overlaps($0, card)
+            }) {
+                return "Preset destination \(endpointDisplayName(anchor)) overlaps the batch card \(endpointDisplayName(card)). Remove that card from the batch first."
+            }
         }
         for job in jobs where job.isRunning {
             let occupied = [job.sourcePath] + job.destinations

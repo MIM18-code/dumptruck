@@ -71,6 +71,8 @@ struct JobJournalRecord: Codable, Identifiable, Hashable {
     let physicalDevices: Int
     /// Optional and additive: journals written before it decode unchanged.
     let mediaFlushConfirmed: Bool?
+    /// Optional and additive: journals written before it decode unchanged.
+    let sourceReadCount: Int?
     let wipeBlockers: [String]
     let messages: [JournalMessage]
     let reportPath: String?
@@ -157,6 +159,7 @@ struct JobJournalRecord: Codable, Identifiable, Hashable {
         safeToWipe = job.safeToWipe
         physicalDevices = job.physicalDevices
         mediaFlushConfirmed = job.mediaFlushConfirmed
+        sourceReadCount = job.sourceReadCount
         wipeBlockers = job.wipeBlockers
         messages = Self.boundedMessages(job.messages, errorTotal: job.errorCount,
                                         warningTotal: job.warningCount)
@@ -279,15 +282,15 @@ final class JobJournal {
             withIntermediateDirectories: true)
         let fd = open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
         guard fd >= 0 else {
-            _ = invalidate("job journal lock could not be created at "
-                           + "\(lockURL.path); refusing shared writes")
+            _ = invalidate("Dumptruck couldn't lock its job history at "
+                           + "\(lockURL.path), so it won't save to it. Quit and reopen Dumptruck.")
             return false
         }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             close(fd)
-            _ = invalidate("Another Dumptruck instance owns the job journal. "
-                           + "Quit the other instance first; this window is "
-                           + "read-only to protect its verdict records.")
+            _ = invalidate("Another copy of Dumptruck is using the job history. "
+                           + "Quit the other copy first; this window only reads "
+                           + "the history, to protect its verdict records.")
             return false
         }
         instanceLockFD = fd
@@ -307,8 +310,8 @@ final class JobJournal {
         guard lstat(url.path, &initialStat) == 0 else {
             guard errno == ENOENT else {
                 invalidIdentity = nil
-                return invalidate("job journal could not be inspected safely; "
-                                  + "the journal was preserved and no history was loaded")
+                return invalidate("Dumptruck couldn't check its job history file safely, "
+                                  + "so it was kept and no history was loaded.")
             }
             invalidIdentity = nil
             return .empty
@@ -316,67 +319,68 @@ final class JobJournal {
         do {
             guard let identity = Self.identity(from: initialStat) else {
                 invalidIdentity = nil
-                return invalidate("job journal identity could not be read; "
-                                  + "the journal was preserved and no history was loaded")
+                return invalidate("Dumptruck couldn't read its job history file's details, "
+                                  + "so it was kept and no history was loaded.")
             }
             invalidIdentity = identity
             guard identity.isRegular else {
-                return invalidate("job journal is not a regular file; it was preserved and must be inspected manually")
+                return invalidate("The job history is not a plain file. It was kept as it is; look at it in Finder before going on.")
             }
             let fd = open(url.path, O_RDONLY | O_NOFOLLOW)
             guard fd >= 0 else {
-                return invalidate("job journal could not be opened without following a symlink; "
-                                  + "the journal was preserved and no history was loaded")
+                return invalidate("The job history file is a link to somewhere else, "
+                                  + "so it was kept and no history was loaded.")
             }
             defer { _ = close(fd) }
             let openedIdentity = try Self.identity(fileDescriptor: fd)
             guard openedIdentity == identity else {
                 invalidIdentity = nil
-                return invalidate("job journal changed while it was being opened; "
-                                  + "the journal was preserved and no history was loaded")
+                return invalidate("The job history changed while Dumptruck opened it, "
+                                  + "so it was kept and no history was loaded. Quit and reopen Dumptruck.")
             }
             guard identity.size <= Int64(JobJournalSchema.maximumDiskBytes) else {
-                return invalidate("job journal exceeds its on-disk safety bound; "
-                                  + "the journal was preserved and no history was loaded")
+                return invalidate("The job history file is too large for Dumptruck to read safely, "
+                                  + "so it was kept and no history was loaded. Set it aside to start fresh.")
             }
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
             let data = try handle.read(upToCount: JobJournalSchema.maximumDiskBytes + 1) ?? Data()
             guard data.count <= JobJournalSchema.maximumDiskBytes else {
-                return invalidate("job journal exceeds its on-disk safety bound; "
-                                  + "the journal was preserved and no history was loaded")
+                return invalidate("The job history file is too large for Dumptruck to read safely, "
+                                  + "so it was kept and no history was loaded. Set it aside to start fresh.")
             }
             let finalIdentity = try Self.identity(fileDescriptor: fd)
             guard finalIdentity == openedIdentity else {
                 invalidIdentity = nil
-                return invalidate("job journal changed while it was being read; "
-                                  + "the journal was preserved and no history was loaded")
+                return invalidate("The job history changed while Dumptruck read it, "
+                                  + "so it was kept and no history was loaded. Quit and reopen Dumptruck.")
             }
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             let document = try decoder.decode(JobJournalDocument.self, from: data)
             guard document.schema == JobJournalSchema.current else {
-                return invalidate("job journal schema \(document.schema) is not supported; "
-                                  + "the journal was preserved and no history was loaded")
+                return invalidate("This job history was written by a different version of Dumptruck "
+                                  + "(\(document.schema)), so it was kept and not loaded. "
+                                  + "Update Dumptruck, or set it aside to start fresh.")
             }
             let liveCount = document.records.filter(Self.isLive).count
             guard liveCount <= JobJournalSchema.maximumLiveRecords,
-                  document.records.count <= max(historyLimit, liveCount) else {
-                return invalidate("job journal exceeds its history bound; "
-                                  + "the journal was preserved and no history was loaded")
+                  document.records.count <= max(historyLimit, liveCount + 1) else {
+                return invalidate("The job history holds more jobs than Dumptruck can load safely, "
+                                  + "so it was kept and no history was loaded. Set it aside to start fresh.")
             }
             let ids = document.records.map(\.id)
             let runIDs = document.records.map(\.runID)
             guard Set(ids).count == ids.count, Set(runIDs).count == runIDs.count,
                   document.records.allSatisfy(Self.recordShapeIsValid) else {
-                return invalidate("job journal contains duplicate or incomplete records; "
-                                  + "the journal was preserved and no history was loaded")
+                return invalidate("The job history has duplicate or incomplete jobs, "
+                                  + "so it was kept and no history was loaded. Set it aside to start fresh.")
             }
             generation = document.generation
             invalidIdentity = nil
             return .loaded(document)
         } catch {
-            return invalidate("job journal is corrupt or unreadable: \(error.localizedDescription); "
-                              + "the journal was preserved and no history was loaded")
+            return invalidate("The job history is damaged (\(error.localizedDescription)), "
+                              + "so it was kept and no history was loaded. Set it aside to start fresh.")
         }
     }
 
@@ -449,7 +453,7 @@ final class JobJournal {
         // The rename itself is atomic, but it is not durable until the
         // containing directory is flushed.  Leave health blocked if this
         // fails; the evidence remains at the reported sibling path.
-        guard fsync(dirFD) == 0 else {
+        guard fcntl(dirFD, F_FULLFSYNC) == 0 || fsync(dirFD) == 0 else {
             let message = "journal was moved to \(directory.appendingPathComponent(quarantineName).path), "
                 + "but the directory could not be flushed; recovery remains blocked"
             return .failure(JournalError.quarantineFailed(message))
@@ -485,8 +489,8 @@ final class JobJournal {
             return .success(quarantineURL)
         } catch {
             writable = false
-            failure = "journal evidence was preserved at \(quarantineURL.path), "
-                + "but the new empty ledger could not be persisted: \(error.localizedDescription)"
+            failure = "Dumptruck set the old job history aside at \(quarantineURL.path) "
+                + "but couldn't create a new one (\(error.localizedDescription))."
             return .failure(error)
         }
     }
@@ -497,7 +501,7 @@ final class JobJournal {
     @discardableResult
     func save(records: [JobJournalRecord]) -> Result<Void, Error> {
         guard isHealthy else {
-            return .failure(JournalError.unavailable(failure ?? "job journal unavailable"))
+            return .failure(JournalError.unavailable(failure ?? "Job history unavailable"))
         }
         // A snapshot this journal refuses to write is the caller's mistake,
         // not a broken disk: report it and keep the journal usable, so the
@@ -508,11 +512,11 @@ final class JobJournal {
         guard Set(ids).count == ids.count,
               Set(runIDs).count == runIDs.count,
               records.allSatisfy(Self.recordShapeIsValid) else {
-            return reject("job journal snapshot contains duplicate or unsafe records")
+            return reject("The job history to save has duplicate or unsafe jobs")
         }
         let liveCount = records.filter(Self.isLive).count
         guard liveCount <= JobJournalSchema.maximumLiveRecords else {
-            return reject("too many live jobs to persist safely; stop or remove queued jobs")
+            return reject("Too many active jobs to save safely. Stop or remove queued jobs")
         }
         let limited = bounded(records)
         let document = JobJournalDocument(schema: JobJournalSchema.current,
@@ -525,11 +529,11 @@ final class JobJournal {
         do {
             data = try encoder.encode(document)
         } catch {
-            return reject("job journal snapshot could not be encoded: \(error.localizedDescription)")
+            return reject("Dumptruck couldn't write out its job history (\(error.localizedDescription))")
         }
         // load() refuses a file over this bound, so never write one.
         guard data.count <= JobJournalSchema.maximumDiskBytes else {
-            return reject("job journal snapshot exceeds its on-disk safety bound")
+            return reject("Dumptruck's job history is too large to save safely")
         }
         do {
             try ensureParentDirectory()
@@ -539,8 +543,8 @@ final class JobJournal {
             return .success(())
         } catch {
             writable = false
-            failure = "job journal could not be saved: \(error.localizedDescription); "
-                + "new transfers are blocked and the existing journal was preserved"
+            failure = "Dumptruck couldn't save its job history (\(error.localizedDescription)). "
+                + "New transfers can't start. Free some space on this Mac's disk, then quit and reopen Dumptruck."
             return .failure(error)
         }
     }
@@ -549,7 +553,7 @@ final class JobJournal {
     private(set) var rejection: String?
 
     private func reject(_ message: String) -> Result<Void, Error> {
-        rejection = message + "; new transfers are blocked until a valid snapshot saves"
+        rejection = message + ". New transfers can't start until it saves."
         return .failure(JournalError.unavailable(message))
     }
 
@@ -567,7 +571,9 @@ final class JobJournal {
             ($0.finishedDate ?? $0.recoveredAt ?? $0.startedDate ?? $0.createdDate)
                 > ($1.finishedDate ?? $1.recoveredAt ?? $1.startedDate ?? $1.createdDate)
         }
-        let terminalBudget = max(0, historyLimit - liveIDs.count)
+        // Always keep the newest terminal record: it is the job a terminal
+        // save just committed, and a full live queue must not drop it.
+        let terminalBudget = max(1, historyLimit - liveIDs.count)
         let allowedTerminalIDs = Set(terminalSorted.prefix(terminalBudget).map(\.id))
         return records.filter { liveIDs.contains($0.id) || allowedTerminalIDs.contains($0.id) }
     }
@@ -681,7 +687,17 @@ final class JobJournal {
         do {
             let handle = try FileHandle(forWritingTo: temp)
             try handle.write(contentsOf: data)
-            handle.synchronizeFile()
+            // Plain fsync stops at the drive's write cache on macOS, so a
+            // power cut could roll the ledger back. Fall back to fsync only
+            // on volumes that refuse F_FULLFSYNC, as the engine does.
+            let fd = handle.fileDescriptor
+            if fcntl(fd, F_FULLFSYNC) != 0 {
+                guard fsync(fd) == 0 else {
+                    let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+                    try? handle.close()
+                    throw POSIXError(code)
+                }
+            }
             try handle.close()
             let dirFD = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
             guard dirFD >= 0 else {
@@ -700,7 +716,7 @@ final class JobJournal {
                 _ = close(dirFD)
                 throw POSIXError(code)
             }
-            guard fsync(dirFD) == 0 else {
+            guard fcntl(dirFD, F_FULLFSYNC) == 0 || fsync(dirFD) == 0 else {
                 let code = POSIXErrorCode(rawValue: errno) ?? .EIO
                 _ = close(dirFD)
                 throw POSIXError(code)

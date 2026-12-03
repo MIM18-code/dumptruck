@@ -5,6 +5,9 @@ import json
 from pathlib import Path
 import sys
 
+if sys.version_info < (3, 11):
+    raise SystemExit('Dumptruck packaging needs Python 3.11 or later (hashlib.file_digest); put a newer python3 first on PATH.')
+
 
 def verify(root):
     root = root.resolve()
@@ -24,9 +27,15 @@ def verify(root):
                 digest = hashlib.file_digest(stream, 'sha256').hexdigest()
             if path.is_symlink() or digest != record['sha256']:
                 raise ValueError(f'Runtime file changed: {name}')
-    for name in ['.venv/bin/python', '.venv/bin/ffmpeg', '.venv/bin/ffprobe', 'legal/PYTHON.json', 'legal/python/LICENSE.zlib-ng.txt', 'legal/ffmpeg/ffmpeg-9.0.1.tar.xz', 'legal/ffmpeg/build_ffmpeg.sh']:
+    for name in ['.venv/bin/python', '.venv/bin/ffmpeg', '.venv/bin/ffprobe', 'legal/PYTHON.json', 'legal/python/LICENSE.zlib-ng.txt', 'legal/runtime-sources.json', 'legal/ffmpeg/build_ffmpeg.sh']:
         if name not in records:
             raise ValueError(f'Missing runtime component or notice: {name}')
+    # The FFmpeg source file name comes from the runtime's own copy of the pins,
+    # so bumping FFmpeg in runtime-sources.json does not leave a stale name here.
+    sources = json.loads((root / 'legal/runtime-sources.json').read_text())
+    notice = f"legal/ffmpeg/{sources['ffmpeg']['file']}"
+    if notice not in records:
+        raise ValueError(f'Missing runtime component or notice: {notice}')
     print('Prepared runtime inventory and hashes verified.')
 
 

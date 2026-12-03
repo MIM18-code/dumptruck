@@ -235,15 +235,31 @@ enum TemplateRenderer {
         string.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
     }
 
+    /// Card-supplied text (volume label, reel) loses C1 controls and invisible
+    /// format characters (bidi overrides, zero-width) before it names a folder,
+    /// so a crafted card cannot show a reversed or hidden name in Finder. It is
+    /// stripped, not refused: nothing here protects footage. ZWJ and ZWNJ stay
+    /// because emoji and Persian or Hindi names use them.
+    static func cardDerived(_ s: String) -> String {
+        String(String.UnicodeScalarView(s.unicodeScalars.filter { scalar in
+            if (0x80...0x9F).contains(scalar.value) { return false }
+            if scalar.value == 0x200C || scalar.value == 0x200D { return true }
+            return scalar.properties.generalCategory != .format
+        }))
+    }
+
     private static func tokenValue(_ token: String, context: TemplateContext) -> String? {
         let cal = Calendar(identifier: .gregorian)
         let now = context.date
         switch token {
         case "Project":
             // Blank means left out: spaces alone must not become a folder.
+            // Edge spaces are dropped so "Night Shoot " from a paste still starts.
+            // Only plain spaces: those were always refused, while a name ending
+            // in another space (a full-width one) already named a folder.
             return context.project.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? "" : context.project
-        case "VolumeName": return context.volumeName
+                ? "" : context.project.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+        case "VolumeName": return cardDerived(context.volumeName)
         case "CardLabel": return context.cardLabel
         case "Date":
             let y = cal.component(.year, from: now)
@@ -254,7 +270,7 @@ enum TemplateRenderer {
         case "MM": return String(format: "%02d", cal.component(.month, from: now))
         case "DD": return String(format: "%02d", cal.component(.day, from: now))
         case "CameraFormat": return context.cameraFormat
-        case "Reel": return context.reel
+        case "Reel": return cardDerived(context.reel)
         case "JobID": return context.jobID
         default: return nil
         }
@@ -290,7 +306,7 @@ enum TemplateRenderer {
             let formatted = String(format: "%02d", cal.component(.day, from: now))
             return TokenReport(token: token, status: .resolved, value: formatted, explanation: "Resolved from context date (\(formatted))")
         case "Project":
-            let val = context.project
+            let val = context.project.trimmingCharacters(in: CharacterSet(charactersIn: " "))
             if val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return TokenReport(token: token, status: .omitted, value: nil, explanation: Self.projectOmittedNote)
             } else if val == "PROJECT" {
@@ -301,7 +317,7 @@ enum TemplateRenderer {
                 return TokenReport(token: token, status: .resolved, value: val, explanation: "Resolved project: '\(val)'")
             }
         case "VolumeName":
-            let val = context.volumeName
+            let val = cardDerived(context.volumeName)
             if val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return TokenReport(token: token, status: .unavailable, value: nil, explanation: "Folder template uses {VolumeName} but no volume name is available")
             } else if val == "CARD_VOLUME" {
@@ -316,7 +332,7 @@ enum TemplateRenderer {
             if val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return TokenReport(token: token, status: .unavailable, value: nil, explanation: "Folder template uses {CardLabel} but no card label is set")
             } else if val == "CARD_LABEL" {
-                return TokenReport(token: token, status: .fallback, value: val, explanation: "Card label is using preview placeholder 'CARD_LABEL'")
+                return TokenReport(token: token, status: .fallback, value: val, explanation: "Card name is using preview placeholder 'CARD_LABEL'")
             } else if val.contains("/") || val.contains("\\") || containsControl(val) || val.count > maxTokenValueLength {
                 return TokenReport(token: token, status: .malformed, value: val, explanation: "Folder template value for {CardLabel} contains invalid characters or exceeds limit")
             } else {
@@ -334,7 +350,7 @@ enum TemplateRenderer {
                 return TokenReport(token: token, status: .resolved, value: val, explanation: "Resolved camera format: '\(val)'")
             }
         case "Reel":
-            let val = context.reel
+            let val = cardDerived(context.reel)
             if val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return TokenReport(token: token, status: .unavailable, value: nil, explanation: "Folder template uses {Reel} but reel name is unknown for this source")
             } else if val == "REEL" {

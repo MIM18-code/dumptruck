@@ -10,6 +10,7 @@ struct HelpGuideView: View {
                 Group {
                     Text("Dumptruck help")
                         .font(.largeTitle.bold())
+                        .accessibilityAddTraits(.isHeader)
 
                     section("What this app does", """
                     Dumptruck copies camera cards to your drives and proves the \
@@ -58,7 +59,7 @@ struct HelpGuideView: View {
                     the files on it, not by the name; after a match it reuses \
                     the stored name automatically.
 
-                    4.  Click Start Offload. The job card in the middle shows \
+                    4.  Click Start Offload (or press \u{2318}R). The job card in the middle shows \
                     per-drive progress, a live speed readout, and the time left.
 
                     Pause holds a transfer where it is, and Resume carries on \
@@ -66,7 +67,7 @@ struct HelpGuideView: View {
                     is lost. A paused transfer still holds its card and \
                     drives, so keep them connected. Stop Transfer is \
                     different: it gives the transfer up. File > Pause \
-                    Transfers pauses or resumes all of them at once.
+                    Transfers (\u{2325}\u{2318}P) pauses or resumes all of them at once.
                     """)
 
                     section("Reading the verdict", """
@@ -74,8 +75,9 @@ struct HelpGuideView: View {
                     every drive.
 
                     VERIFIED · SAFE TO CLEAR adds that the copies are on two or \
-                    more separate drives, the card was read twice and did not \
-                    change. You can format the card. When a verified card is \
+                    more separate drives and the card did not change during \
+                    the copy. With "Read the card a second time" on, the two \
+                    reads must also match. You can format the card. When a verified card is \
                     not yet clearable, "Keep the card for now" under the \
                     verdict opens to say why, usually one drive instead of two.
 
@@ -84,8 +86,10 @@ struct HelpGuideView: View {
                     changed mid-copy or a later check that found damage. The \
                     job card says what.
 
-                    COPIED · NOT VERIFIED (Fast mode) and FAILED · KEEP CARD \
-                    mean what they say. The job card keeps the reason.
+                    COPIED · NOT VERIFIED (Fast mode), FAILED · KEEP CARD and \
+                    STOPPED · KEEP CARD mean what they say. STOPPED means you \
+                    stopped the job, so keep the card. The job card keeps \
+                    the reason.
 
                     The verdict comes from the copy engine's own attestation, \
                     never from a progress bar reaching 100%.
@@ -98,6 +102,10 @@ struct HelpGuideView: View {
                     destination folders. Files it already verified in an earlier \
                     run are listed as "trusted" and skipped instead of copied \
                     twice.
+
+                    Nothing already on a destination is overwritten. If a \
+                    different file with the same name is there, the card's \
+                    file is saved beside it with _2 added (C0001_2).
 
                     A top-up finishes VERIFIED. SAFE TO CLEAR needs the older \
                     files read again too, which the re-verify option (Settings \
@@ -147,7 +155,7 @@ struct HelpGuideView: View {
                     section("Presets and folder templates", """
                     The Presets menu at the bottom of the destinations rail \
                     saves a set of destinations so tomorrow's setup is one \
-                    click. The folder template in Settings › Organize controls \
+                    click. The folder template in Settings > Organize controls \
                     where cards land on each drive, for example \
                     Project/Raws/CardName. To copy into an existing folder \
                     instead, click the folder button on a destination drive's \
@@ -189,7 +197,7 @@ struct HelpGuideView: View {
                     section("The fun layer", """
                     The game controller button opens the Dump Yard, four small \
                     games for waiting out a long copy. Trucks drive across job \
-                    cards while they run. Sounds can be turned off in Settings. \
+                    cards while they run. Sounds can be turned off in Settings > General. \
                     None of this touches the safety logic; the verdict vocabulary \
                     stays boring on purpose.
                     """)
@@ -201,8 +209,11 @@ struct HelpGuideView: View {
                     your browser. Nothing installs by itself, and nothing \
                     about your Mac or your jobs is sent. Turn it off in \
                     Settings > Display, or ask right away with Dumptruck > \
-                    Check for Updates…. If you installed with Homebrew, \
-                    `brew upgrade --cask dumptruck` does the same job.
+                    Check for Updates…. If you installed the public build \
+                    with Homebrew, `brew upgrade --cask dumptruck` does the \
+                    same job. On the private build the button opens the \
+                    release page instead; update from the private disk \
+                    image or tap.
                     """)
 
                     section("Menu bar and Dock", """
@@ -218,6 +229,7 @@ struct HelpGuideView: View {
                     Text("Settings, explained")
                         .font(.title.bold())
                         .padding(.top, 8)
+                        .accessibilityAddTraits(.isHeader)
 
                     section("Transfers", """
                     Verification level. Two curated bundles and a Custom \
@@ -229,11 +241,10 @@ struct HelpGuideView: View {
                     runtime check passing. Maximum turns everything on: \
                     a second card read, prior offloads are re-read instead of trusted, and MD5, \
                     SHA-1, SHA-256 and C4 ride along with xxHash64, recorded \
-                    in the receipt JSON as long as reports stay on. Maximum \
-                    is required before a continuation card can earn SAFE TO \
-                    CLEAR, and is the right level when a delivery spec asks \
-                    for specific checksums (keep reports enabled so they \
-                    persist). Touching any individual control below switches \
+                    in the receipt JSON. Maximum is the right level when a \
+                    delivery spec asks for specific checksums. Only its \
+                    re-verify option is needed for a continuation card to \
+                    earn SAFE TO CLEAR. Touching any individual control below switches \
                     the level to Custom; nothing is changed behind your back.
 
                     Queueing. "Off" runs every transfer at the same time. "One \
@@ -269,8 +280,8 @@ struct HelpGuideView: View {
                     manifests seal. MD5, SHA-1, SHA-256 and C4 can ride along \
                     at no extra disk reads, for post houses that ask for a \
                     specific format. They persist in the per-file table of \
-                    each offload's receipt JSON, so reports must be on for \
-                    them to outlive the job.
+                    each offload's receipt JSON in Reports/, which is saved \
+                    after every offload whether or not reports are on.
 
                     Auto-eject. Ejects the card by itself, but only after the \
                     full SAFE TO CLEAR bar: complete verification on two or more \
@@ -290,23 +301,29 @@ struct HelpGuideView: View {
                     """)
 
                     section("Presets", """
-                    A preset saves a set of destination drives plus the \
-                    transfer settings that travel with them. Applying one \
+                    A preset saves a set of destination drives, the project \
+                    name, and the transfer settings that travel with them. \
+                    Applying one \
                     validates that the drives are actually mounted first. It \
                     never creates folders, starts a transfer, or grants a \
-                    verdict. Manage them here; apply them from the Presets \
-                    menu under the destinations rail. Extra folders added \
-                    with "Also Copy to Another Folder on This Drive…" are \
-                    saved too and come back only when that folder is on a \
-                    mounted drive; a message names any that were skipped.
+                    verdict. Delete them here; apply them from the Presets \
+                    menu under the destinations rail. Use Last Destinations, \
+                    in the same menu, puts back the drives from your last \
+                    offload. Extra folders added \
+                    with "Also Copy to Another Folder on This Drive…" (in the \
+                    folder button's menu on the destination card, or \
+                    right-click the card) are saved too and come back only \
+                    when that folder is on a mounted drive; a message names \
+                    any that were skipped.
                     """)
 
                     section("Reports", """
-                    Generate report: writes the HTML report and receipt after \
-                    each offload, to Reports/ on each destination and a local \
+                    Generate report: writes the HTML and PDF report after \
+                    each offload (the checksum receipt JSON is always \
+                    written), to Reports/ on each destination and a local \
                     library copy, best effort per target and never inside the \
                     sealed card folder. The PDF requires Chrome or Chromium; \
-                    without one you get HTML only.
+                    without one, or for a very large card, you get HTML only.
 
                     Clip thumbnails: first, middle and last frame per clip \
                     when the toggle is on; clips the probe cannot decode get \
@@ -317,7 +334,7 @@ struct HelpGuideView: View {
                     what it says.
                     """)
 
-                    section("Cards", """
+                    section("General", """
                     Auto-select a newly mounted volume: any volume that mounts \
                     while nothing is staged gets staged and inspected \
                     automatically. Transfers still wait for you to press \
@@ -328,16 +345,24 @@ struct HelpGuideView: View {
                     trackpad; a mouse feels nothing either way.
 
                     The HTTPS webhook posts a JSON payload when a transfer \
-                    finishes, for a Slack bridge or a shop dashboard. Local \
-                    paths and file names are never included, and the secret \
-                    lives in the macOS Keychain, not in preferences.
+                    finishes, for a Slack bridge or a shop dashboard. It \
+                    carries the job name (usually the card name), verdict, \
+                    phase and counts. Local paths and file names are never \
+                    included, and the secret \
+                    lives in the macOS Keychain, not in preferences. Send \
+                    Test posts a sample payload marked TEST. Redirects are \
+                    never followed, so enter the final URL.
                     """)
 
                     section("Display", """
                     Text size enlarges every label in the workbench, verdicts \
                     included. Column widths stay put, so very long names \
                     truncate rather than reflow. The menu bar toggle controls \
-                    the truck in the menu bar.
+                    the truck in the menu bar. Simple view (also in the View \
+                    menu) hides speed graphs and step detail. "Tell me when a \
+                    newer version is out" checks GitHub once a day and shows \
+                    a line in the window; nothing about your Mac or jobs is \
+                    sent.
                     """)
 
                     section("Engine", """
@@ -345,7 +370,9 @@ struct HelpGuideView: View {
                     actual reading, writing and verifying. The app you \
                     downloaded carries its own engine inside; this tab mostly \
                     matters for development, where it can point at a source \
-                    checkout instead. "Test Engine" confirms the app and \
+                    checkout instead. Leave the folder blank to use the \
+                    packaged engine; Use Packaged Engine clears an override. \
+                    "Test Engine" confirms the app and \
                     engine speak the same protocol version. If a strip in the \
                     main window ever says the packaged engine was not used, \
                     this is where you look.
@@ -362,6 +389,7 @@ struct HelpGuideView: View {
     private func section(_ title: String, _ body: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title).font(.title3.bold())
+                .accessibilityAddTraits(.isHeader)
             Text(body).font(.body).foregroundStyle(.primary.opacity(0.85))
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -376,5 +404,18 @@ struct HelpMenuCommand: View {
     var body: some View {
         Button("Dumptruck Help") { openWindow(id: "help") }
             .keyboardShortcut("?", modifiers: [.command])
+        Divider()
+        // The notices live inside the bundle, where nobody browses; this
+        // opens Finder there. A dev build has no legal folder, so the item
+        // says why instead of doing nothing.
+        let legal = Bundle.main.resourceURL?.appendingPathComponent("legal")
+        let hasLegal = legal.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        Button("Licenses and Notices") {
+            guard let legal else { return }
+            NSWorkspace.shared.activateFileViewerSelecting(
+                [legal.appendingPathComponent("THIRD_PARTY_NOTICES.md")])
+        }
+        .disabled(!hasLegal)
+        .help(hasLegal ? "" : "Notices ship only in a packaged app.")
     }
 }

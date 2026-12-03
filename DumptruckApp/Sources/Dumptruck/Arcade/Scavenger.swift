@@ -1057,7 +1057,7 @@ struct ScavengerView: View {
         if load.count >= ScavengerTuning.capacity {
             ArcadeSounds.flip.play(volume: 0.35)
             addPop("BED FULL", at: CGPoint(x: truckPos.x, y: truckPos.y - 26), tone: .bank)
-            AccessibilityNotification.Announcement("Bed full. Head to the dump.").post()
+            arcadeAnnounce("Bed full. Head to the dump.")
         }
     }
 
@@ -1371,10 +1371,10 @@ struct ScavengerView: View {
         // Announced alongside the cue so the end of a run is not gated on
         // Pref.soundEffects. `bestAtStart`, not `best` — the record was
         // already raised on the way here.
-        AccessibilityNotification.Announcement(
+        arcadeAnnounce(
             "Out of fuel. \(score) points banked."
                 + (score > bestAtStart ? " New best." : "")
-        ).post()
+        )
     }
 
     /// Fresh salvage and mud. Needs a measured yard; a no-op before the

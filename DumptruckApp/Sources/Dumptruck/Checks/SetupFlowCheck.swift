@@ -36,6 +36,24 @@ enum SetupFlowCheck {
                                               retryLabel: "RETRY", suggested: "A001") == "RETRY",
                 "a staged retry keeps its frozen key")
 
+        // A drive macOS blocks reads as a fix, not a raw errno. Pure.
+        let denied = "source traversal failed at /Volumes/A001: [Errno 1] Operation not permitted: '/Volumes/A001'"
+        require(AppModel.permissionMessage(denied)?.contains("Removable Volumes") == true,
+                "a denied drive names the setting that fixes it")
+        require(AppModel.permissionMessage(denied)?.contains("the drive A001.") == true,
+                "a denied drive says which drive")
+        let deniedDest = "copy failed: [Errno 1] Operation not permitted: '/Volumes/SHUTTLE B/A001/C0001.MP4'"
+        let destText = AppModel.permissionMessage(deniedDest) ?? ""
+        require(destText.contains("the drive SHUTTLE B.") && !destText.contains("source"),
+                "a denied backup drive is named without calling it the source")
+        let apostrophe = "[Errno 1] Operation not permitted: \"/Volumes/Joe's SSD/A001/C0001.MP4\""
+        require(AppModel.permissionMessage(apostrophe)?.contains("the drive Joe's SSD.") == true,
+                "a drive name with an apostrophe is named in full")
+        require(AppModel.permissionMessage("[Errno 1] Operation not permitted: '/Users/x/Desktop'") == nil,
+                "a denial outside /Volumes keeps the engine's words")
+        require(AppModel.permissionMessage("source is not a readable directory: /Volumes/A001") == nil,
+                "an unmounted card keeps its own message")
+
         // 5. Next steps are quiet; problems keep the warning color. Pure.
         for step in [AppModel.pickSourceReason, AppModel.noDestinationReason,
                      AppModel.readingCardReason, AppModel.nameCardReason] {
@@ -43,7 +61,7 @@ enum SetupFlowCheck {
         }
         for problem in [AppModel.sourceChangedReason, AppModel.runningTransferReason,
                         AppModel.sourceOverlapReason,
-                        "Job journal unavailable. Resolve it before starting a transfer."] {
+                        "Job history unavailable. Fix it before starting a transfer."] {
             require(!AppModel.isNextStepReason(problem), "\(problem) is a problem")
         }
 
@@ -80,12 +98,67 @@ enum SetupFlowCheck {
             require(!model.inspecting, "the card read must settle (\(what))")
         }
 
+        // A Save Preset refusal is shown in the sheet only. Copying it into
+        // the main banner left a stale strip behind after Cancel.
+        require(model.destinationAnchorsWithoutExtraFolders.isEmpty,
+                "a new model starts with no destinations")
+        model.lastSetupError = nil
+        let presetRefusal = model.saveCurrentIngestPreset(named: "Check")
+        require(presetRefusal != nil, "saving a preset with no destination is refused")
+        require(model.lastSetupError == nil,
+                "a Save Preset refusal must not reach the main banner")
+
+        // A preset whose drive holds a card waiting in the batch is refused at
+        // Apply, as picking that drive by hand is. Nothing is staged.
+        let batchCard = dest + "/BATCH_CARD"
+        try fm.createDirectory(atPath: batchCard, withIntermediateDirectories: true)
+        model.batchStagingModel.candidates = [BatchSourceCandidate(path: batchCard)]
+        let overlapPreset = IngestPreset(
+            id: UUID(), name: "Overlap", destinationAnchors: [dest],
+            mirroredDestinationFolder: "",
+            settings: IngestPresetSettings(
+                folderTemplate: "{Project}/Raws", projectName: "SHOW",
+                verifyMode: "full", sourceReread: false, reverifyExisting: false,
+                extraHashes: "", makeReports: true, thumbnails: true,
+                slateFirst: false, openReportWhenDone: false, queueMode: "off"),
+            createdAt: Date(), updatedAt: Date())
+        let overlapRefusal = model.applyIngestPreset(overlapPreset)
+        require(overlapRefusal?.contains("overlaps the batch card") == true,
+                "a preset over a batch card must be refused, got \(String(describing: overlapRefusal))")
+        require(model.destinationPaths.isEmpty, "a refused preset stages nothing")
+        model.batchStagingModel.candidates = []
+        try fm.removeItem(atPath: batchCard)
+        model.lastSetupError = nil
+
+        // An applied preset says in the banner that it swapped the project
+        // and turned on Fast. The settings it writes are put back after.
+        let presetKeys = [Pref.folderTemplate, Pref.projectName, Pref.verifyMode,
+                          Pref.sourceReread, Pref.reverifyExisting, Pref.extraHashes,
+                          Pref.makeReports, Pref.thumbnails, Pref.slateFirst,
+                          Pref.openReportWhenDone, Pref.queueMode]
+        let savedPrefs = presetKeys.map { UserDefaults.standard.object(forKey: $0) }
+        UserDefaults.standard.set("OTHER_SHOW", forKey: Pref.projectName)
+        UserDefaults.standard.set("full", forKey: Pref.verifyMode)
+        var fastPreset = overlapPreset
+        fastPreset.settings.verifyMode = "fast"
+        require(model.applyIngestPreset(fastPreset) == nil, "the preset applies once the batch is empty")
+        let applyNote = model.lastSetupError ?? ""
+        require(applyNote.contains("project is now \"SHOW\"") && applyNote.contains("Fast"),
+                "applying a preset must say what it changed, got \(applyNote)")
+        model.unassignDestination(dest)
+        for (key, value) in zip(presetKeys, savedPrefs) {
+            if let value { UserDefaults.standard.set(value, forKey: key) }
+            else { UserDefaults.standard.removeObject(forKey: key) }
+        }
+        require(model.destinationPaths.isEmpty, "the applied preset's drive is cleared again")
+        model.lastSetupError = nil
+
         // 3. A newly staged card opens the bench, whatever state it was in.
         model.benchCollapsed = true
         require(model.assign(card, as: .source), "stage the card")
         require(!model.benchCollapsed, "staging a card must open the bench")
 
-        // 5. While the card is read, Start says so rather than "Name the card".
+        // 5. While the card is read, Start says so rather than the name-the-card reason.
         //    No await since staging, so the read cannot have landed yet.
         require(model.inspecting, "staging starts the card read")
         require(model.assignDroppedDestinations([dest]), "stage a destination")
@@ -143,6 +216,19 @@ enum SetupFlowCheck {
                     + String(describing: model.startBlockedReason))
             require(model.inspection?.files == 2, "the re-read counted the new clip")
             require(model.label == "MY_CARD", "the automatic re-read keeps the typed name")
+            // A Start refused after its gate keeps the refusal on the bench
+            // instead of Ready, until the bench changes.
+            let movedDest = dest + "-moved"
+            try fm.moveItem(atPath: dest, toPath: movedDest)
+            model.start()
+            require(model.jobs.isEmpty, "a Start with a missing destination created a job")
+            require(model.postGateStartRefusal != nil && model.postGateStartRefusal == model.lastSetupError,
+                    "a post-gate Start refusal did not reach the bench: "
+                    + String(describing: model.postGateStartRefusal))
+            model.operatorEditedLabel("OTHER_CARD")
+            require(model.postGateStartRefusal == nil, "a changed bench kept the old Start refusal")
+            model.operatorEditedLabel("MY_CARD")
+            try fm.moveItem(atPath: movedDest, toPath: dest)
             print("SetupFlowCheck: changed-card Start gate exercised against a real card read")
         } else {
             print("SetupFlowCheck: changed-card Start gate NOT exercised (no engine or no watcher)")
@@ -154,12 +240,98 @@ enum SetupFlowCheck {
         require(model.label == "11-09-26-A", "typed separators become dashes, got \(model.label)")
         require(CardLabelRules.validate(model.label) == nil, "the cleaned name is usable")
         require(CardLabelRules.cleaned("Day 2 – B cam") == "Day 2 – B cam", "ordinary names are untouched")
+        require(CardLabelRules.cleaned("Cam \"B\"?") == "Cam -B--" && CardLabelRules.cleaned("A*<>|") == "A----",
+                "characters exFAT drives refuse become dashes too")
+        require(CardLabelRules.cleaned("reel-01.v2") == "reel-01.v2", "dots stay as typed")
         model.operatorEditedLabel("MY_CARD")
 
         // 4. Removing a destination clears a refusal it caused.
         model.lastSetupError = "stale refusal"
         model.unassignDestination(dest)
         require(model.lastSetupError == nil, "unassigning a destination clears the stale refusal")
+
+        // A folder inside or around a staged destination is refused with a
+        // reason, not silently ignored while reporting success.
+        let dayTwo = dest + "/Day2"
+        try fm.createDirectory(atPath: dayTwo, withIntermediateDirectories: true)
+        require(model.assign(dest, as: .destination), "stage the parent folder")
+        let parentOnly = model.destinationPaths
+        require(!model.useChosenFolder(dayTwo, inside: nil, as: .destination),
+                "a folder inside a staged destination reported success")
+        require(model.destinationPaths == parentOnly, "an overlapping folder changed the destinations")
+        require(model.lastSetupError?.contains("overlaps a destination already staged") == true,
+                "an overlapping folder had no reason: \(String(describing: model.lastSetupError))")
+        for staged in model.destinationPaths { model.unassignDestination(staged) }
+        require(model.assign(dayTwo, as: .destination), "stage the child folder")
+        let childOnly = model.destinationPaths
+        require(!model.useChosenFolder(dest, inside: nil, as: .destination),
+                "a folder around a staged destination reported success")
+        require(model.destinationPaths == childOnly, "an enclosing folder changed the destinations")
+        require(model.lastSetupError?.contains("overlaps a destination already staged") == true,
+                "an enclosing folder had no reason")
+        // The refusal also shows beside the control that caused it, and only there.
+        model.lastSetupError = nil
+        model.anchoringSetupRefusal(at: .destinationsRail) {
+            _ = model.useChosenFolder(dest, inside: nil, as: .destination)
+        }
+        require(model.setupRefusal(at: .destinationsRail)?.contains("overlaps a destination") == true,
+                "a refused folder pick left no reason on the destinations rail")
+        require(model.setupRefusal(at: .sourcesRail) == nil && model.setupRefusal(at: .presets) == nil,
+                "a refusal showed beside a control that did not cause it")
+        model.anchoringSetupRefusal(at: .sourcesRail) {}
+        require(model.setupRefusal(at: .destinationsRail) != nil,
+                "an action that wrote nothing moved the anchored refusal")
+        // The same refusal from another control moves to that control.
+        model.anchoringSetupRefusal(at: .shelfTile(dest)) {
+            _ = model.useChosenFolder(dest, inside: nil, as: .destination)
+        }
+        require(model.setupRefusal(at: .shelfTile(dest)) != nil
+                    && model.setupRefusal(at: .destinationsRail) == nil,
+                "a repeated refusal stayed beside the control that raised it first")
+        model.lastSetupError = "another refusal"
+        require(model.setupRefusal(at: .destinationsRail) == nil,
+                "a new message kept the old control's anchor")
+        model.lastSetupError = nil
+        for staged in model.destinationPaths { model.unassignDestination(staged) }
+
+        // A folder on the drive that holds the source is refused when it is
+        // picked, naming the drive, not later at Start.
+        let volumesBeforeDriveCheck = model.volumes
+        model.volumes = [Volume(path: root.path, name: "SRC_DRIVE", isEjectable: true,
+                                isExternal: true, totalBytes: nil, freeBytes: nil)]
+        let driveReason = AppModel.sourceDriveReason(model.endpointDisplayName(root.path))
+        require(!model.assign(dest, as: .destination) && model.lastSetupError == driveReason,
+                "a folder on the source's drive was accepted: \(String(describing: model.lastSetupError))")
+        require(!model.assignDroppedDestinations([dest]) && model.lastSetupError == driveReason,
+                "a dropped folder on the source's drive was accepted")
+        require(model.destinationPaths.isEmpty, "a refused folder on the source's drive was staged")
+        // A folder refused for a symlink leaves no shelf tile behind.
+        let realFolder = root.appendingPathComponent("REAL").path
+        let linkFolder = root.appendingPathComponent("LINK").path
+        try fm.createDirectory(atPath: realFolder, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: linkFolder, withDestinationPath: realFolder)
+        require(!model.assign(linkFolder, as: .destination)
+                    && model.lastSetupError?.contains("symlink") == true,
+                "a symlinked destination folder was accepted: \(String(describing: model.lastSetupError))")
+        require(!model.folderEndpoints.contains { $0.path.hasSuffix("/LINK") },
+                "a refused symlinked folder got a shelf tile")
+        model.volumes = volumesBeforeDriveCheck
+        model.lastSetupError = nil
+
+        // A destination that goes missing leaves the plan with a reason, and
+        // adding a destination again clears it.
+        let gone = root.appendingPathComponent("GONE_DRIVE").path
+        try fm.createDirectory(atPath: gone, withIntermediateDirectories: true)
+        require(model.assignDroppedDestinations([dest, gone]), "stage two destinations")
+        try fm.removeItem(atPath: gone)
+        model.refreshVolumes()
+        require(model.destinationPaths.count == 1, "the missing destination stayed staged")
+        require(model.destinationsRemovedNotice?.contains("GONE_DRIVE") == true,
+                "a missing destination left without a reason: \(String(describing: model.destinationsRemovedNotice))")
+        try fm.createDirectory(atPath: gone, withIntermediateDirectories: true)
+        require(model.assignDroppedDestinations([gone]), "add the destination again")
+        require(model.destinationsRemovedNotice == nil, "adding a destination kept the went-offline notice")
+        for staged in model.destinationPaths { model.unassignDestination(staged) }
 
         // 1. A different card starts fresh, and a programmatic write (preset,
         //    retry) is not an operator edit, so the read may replace it.
@@ -177,6 +349,36 @@ enum SetupFlowCheck {
         model.clearSource()
         require(model.lastSetupError == nil, "clearing the bench clears the stale refusal")
         require(!model.labelEditedByUser && model.label.isEmpty, "clearing the bench forgets the typed name")
+
+        // K189: Continue needs the card's own folder on the drive, not just
+        //       a drive by that name. Another SHUTTLE has no A001 folder.
+        let savedContinueTemplate = UserDefaults.standard.object(forKey: Pref.folderTemplate)
+        UserDefaults.standard.set("", forKey: Pref.folderTemplate)
+        for path in model.destinationPaths { model.unassignDestination(path) }
+        let shuttle = root.appendingPathComponent("SHUTTLE").path
+        try fm.createDirectory(atPath: shuttle, withIntermediateDirectories: true)
+        let savedContinueVolumes = model.volumes
+        model.volumes = [Volume(path: shuttle, name: "SHUTTLE", isEjectable: true, isExternal: true,
+                                isLocal: true, totalBytes: nil, freeBytes: nil)]
+        model.inspection = CardInspection(known: true, previousDestinations: [shuttle + "/A001"])
+        model.label = "A001"
+        require(model.continuationProposal != nil, "a known card proposes its earlier drive")
+        model.continueKnownCard()
+        require(model.destinationPaths.isEmpty
+                    && model.continuationRefusal?.contains("no A001 folder") == true,
+                "a same-name drive without the card's folder is not staged: "
+                    + "\(model.destinationPaths) \(model.continuationRefusal ?? "nil")")
+        try fm.createDirectory(atPath: shuttle + "/A001", withIntermediateDirectories: true)
+        model.continueKnownCard()
+        require(model.continuationRefusal == nil && model.destinationPaths.count == 1,
+                "the drive holding the card's folder stages: \(model.destinationPaths)")
+        for path in model.destinationPaths { model.unassignDestination(path) }
+        model.inspection = nil
+        model.label = ""
+        model.lastSetupError = nil
+        model.volumes = savedContinueVolumes
+        if let savedContinueTemplate { UserDefaults.standard.set(savedContinueTemplate, forKey: Pref.folderTemplate) }
+        else { UserDefaults.standard.removeObject(forKey: Pref.folderTemplate) }
 
         // A second source drop promotes both cards into a pending batch.
         // Every card must leave the shelf, even though only one is focused.
@@ -203,7 +405,7 @@ enum SetupFlowCheck {
                 "canceling the batch restores its remaining card")
 
         // 9. With only a batch staged, Start Offload starts the batch. It
-        //    used to say "Pick a source disk or folder first" over three
+        //    used to say "Pick a source disk or folder first." over three
         //    Ready cards (Joshua, 2026-10-12).
         if model.sourcePath != nil { model.clearSource() }
         model.batchStagingModel.candidates = [BatchSourceCandidate(path: card),
@@ -286,6 +488,32 @@ enum SetupFlowCheck {
                     && model.destinationCandidatesSnapshot.contains { $0.path == dest },
                 "both cards are back on the shelf")
         require(!model.releaseStaged([card]), "releasing an unstaged card changes nothing")
+        // A card in a running transfer stays on its rail when dragged back
+        // to the shelf, and the shelf can name it to say why.
+        require(model.assign(card, as: .source), "stage the card a transfer will hold")
+        let holding = Job(label: "A001", sourcePath: card, destinations: [],
+                          sourceAssignmentID: UUID())
+        holding.phase = .queued
+        model.jobs = [holding]
+        require(model.pathsHeldByRunningTransfer([card]) == [card],
+                "the running transfer's card is reported as held")
+        require(model.pathsHeldByRunningTransfer([dest]).isEmpty,
+                "an idle card is not reported as held")
+        require(!model.releaseStaged([card]) && model.sourcePath == card,
+                "a held card keeps its role on a shelf drop")
+        // The refusal names what the transfer does: it reads a source and
+        // writes a destination.
+        let writing = Job(label: "A001", sourcePath: card, destinations: [dest],
+                          sourceAssignmentID: UUID())
+        writing.phase = .queued
+        model.jobs = [writing]
+        let readReason = model.assignmentBlockedReason(card, as: .destination) ?? ""
+        require(readReason.contains("being read") && !readReason.contains("written"),
+                "a running source is refused as being read, got \(readReason)")
+        require(model.assignmentBlockedReason(dest, as: .source)?.contains("being written") == true,
+                "a running destination is refused as being written")
+        model.jobs = []
+        model.clearSource()
         require(model.stageDroppedSources([card, card2]) == .batch([card, card2]),
                 "stage a batch for the role move")
         require(model.assignDroppedDestinations([card2]),

@@ -28,7 +28,15 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
                         "{\"protocol\":3,\"error\":false}"] {
             require(AppModel.inspectionResponse(Data(invalid.utf8), exitStatus: 1) == nil,
                     "Malformed or incompatible failure output must be rejected")
+            require(AppModel.inspectionRefusalReason(Data(invalid.utf8), exitStatus: 1) == nil,
+                    "Malformed failure output gives the batch no reason to show")
         }
+        // The batch row shows the engine's stated reason, as the bench does.
+        require(AppModel.inspectionRefusalReason(refusal, exitStatus: 1)
+                    == "source traversal failed at /CARD/LOCKED_FOOTAGE: Permission denied",
+                "A stated refusal reaches the batch as its reason")
+        require(AppModel.inspectionRefusalReason(healthyInspection, exitStatus: 0) == nil,
+                "A successful inspection is not a refusal")
 
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("dumptruck-evidence-check-\(UUID().uuidString)")
@@ -139,7 +147,7 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
         require(file0.outcome == "verified", "file outcome mismatch")
         require(file0.primaryChecksum?.algorithm == "xxh64", "xxh64 was not chosen as primary")
         require(file0.primaryChecksum?.hex == "e3b0c44298fc1c14", "primary checksum hex mismatch")
-        require(file0.formattedSize == "1.0 MB", "formatted size mismatch")
+        require(file0.formattedSize == bytesString(file0.size), "formatted size mismatch")
 
         // 2. Checksum does not imply source wipe safety
         let unsafeAttestationReceipt = """
@@ -353,11 +361,35 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
             fatalError("missing receipt unexpectedly succeeded")
         case let .failure(error):
             if case .fileNotFound = error {
-                // Expected
+                guard error.errorDescription == "No receipt file was found for this job." else {
+                    fatalError("missing receipt wording changed: \(error.errorDescription ?? "")")
+                }
             } else {
                 fatalError("unexpected error for missing receipt: \(error)")
             }
         }
+
+        // 10b. Reports off and destination 1 ejected: the persisted receipt
+        // path is gone, but the engine wrote the same file name into the
+        // local library. Evidence must find that copy.
+        let priorHome = ProcessInfo.processInfo.environment["DUMPTRUCK_HOME"]
+        let localHome = root.appendingPathComponent("HOME").path
+        setenv("DUMPTRUCK_HOME", localHome, 1)
+        let localReportDir = URL(fileURLWithPath: localHome)
+            .appendingPathComponent("reports/CARD_A")
+        try FileManager.default.createDirectory(at: localReportDir, withIntermediateDirectories: true)
+        let localReceipt = localReportDir.appendingPathComponent("CARD_A_offload_ejected.receipt.json")
+        try Data(validReceiptJSON.utf8).write(to: localReceipt)
+        let ejectedJob = Job(label: "CARD_A", sourcePath: "/Volumes/CARD_A", destinations: [dest1, dest2])
+        ejectedJob.receiptPath = URL(fileURLWithPath: reportDir)
+            .appendingPathComponent("CARD_A_offload_ejected.receipt.json").path
+        let ejectedFound = JobEvidenceParser.findReceiptURL(for: ejectedJob)
+        require(ejectedFound?.resolvingSymlinksInPath().path == localReceipt.resolvingSymlinksInPath().path,
+                "findReceiptURL did not fall back to the local library receipt")
+        if case let .failure(error) = JobEvidenceParser.loadEvidence(for: ejectedJob) {
+            fatalError("local library receipt did not load: \(error)")
+        }
+        if let priorHome { setenv("DUMPTRUCK_HOME", priorHome, 1) } else { unsetenv("DUMPTRUCK_HOME") }
 
         // 11. Destination equality is set equality, never a prefix/overlap
         // check. A receipt for one of two destinations is incomplete.
@@ -391,6 +423,24 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
                 fatalError("unexpected source mismatch error: \(err)")
             }
         }
+
+        // 12b. Clips picked from a drive run from the drive folder the set
+        // lists, so the receipt names that folder, not the "Picked" set.
+        let priorLooseRoot = LooseSourceStaging.root
+        LooseSourceStaging.root = root.appendingPathComponent("loose-sources", isDirectory: true)
+        let pickedJob = Job(label: "CARD_A",
+                            sourcePath: LooseSourceStaging.root
+                                .appendingPathComponent("Picked 2026-12-03 10.00.00").path,
+                            destinations: [dest1, dest2])
+        pickedJob.reportPath = job.reportPath
+        pickedJob.reportPaths = job.reportPaths
+        switch JobEvidenceParser.loadEvidence(for: pickedJob) {
+        case let .success(loaded):
+            require(loaded.source == "/Volumes/CARD_A", "picked-set evidence lost the drive folder")
+        case let .failure(error):
+            fatalError("picked-set receipt was rejected: \(error)")
+        }
+        LooseSourceStaging.root = priorLooseRoot
 
         // 13. Manifest paths must belong to a destination card root, not just
         // contain a matching label.
@@ -543,6 +593,56 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
         ], to: eventJob), "out-of-scope report path event was accepted")
         require(eventJob.reportPaths == [liveReport.path],
                 "invalid report event changed persisted paths")
+
+        // 19. A failed file is listed once: the plain line from its event,
+        // not also the engine's raw line from job_done. Another destination's
+        // failure for the same file, and job-level errors, stay.
+        let dupJob = Job(label: "CARD_DUP", sourcePath: "/Volumes/CARD_DUP",
+                         destinations: [base1, base2])
+        require(AppModel.apply(event: [
+            "event": "file_failed", "path": "DCIM/c.mp4",
+            "error": "[Errno 13] Permission denied: 'c.mp4'"
+        ], to: dupJob), "file_failed event was rejected")
+        require(AppModel.apply(event: [
+            "event": "name_collision", "path": "DCIM/d.mp4", "destination": "CARD_A"
+        ], to: dupJob), "name_collision event was rejected")
+        require(AppModel.apply(event: [
+            "event": "trusted_divergence", "path": "DCIM/e.mp4", "destination": "CARD_A"
+        ], to: dupJob), "trusted_divergence event was rejected")
+        require(AppModel.apply(event: [
+            "event": "job_done", "fully_verified": false,
+            "errors": [
+                "DCIM/c.mp4: source read failed: [Errno 13] Permission denied: 'c.mp4'",
+                "DCIM/c.mp4 -> CARD_A: source read failed: second read differed",
+                "DCIM/c.mp4 -> CARD_C: commit failed: busy",
+                "DCIM/d.mp4 -> CARD_A: commit failed: exists",
+                "DCIM/d.mp4 -> CARD_B: write failed: disk full",
+                "DCIM/e.mp4 -> CARD_A: TRUSTED COPY DIVERGES from current source",
+                "verify worker stopped: /x"
+            ]
+        ], to: dupJob), "job_done was rejected")
+        let dupTexts = dupJob.messages.map(\.text)
+        require(dupJob.errorCount == 6 && dupTexts.count == 6,
+                "each failure should show once, with other-lane and job-level lines kept: \(dupTexts)")
+        require(dupTexts.contains { $0.hasPrefix("DCIM/c.mp4 could not be copied (Permission denied)") },
+                "file_failed line should drop the system code and quoted name: \(dupTexts)")
+        require(dupTexts.contains("DCIM/d.mp4 -> CARD_B: write failed: disk full"),
+                "another destination's failure must stay listed")
+        require(dupTexts.contains("DCIM/c.mp4 -> CARD_C: commit failed: busy"),
+                "a source read failure hid another destination's commit failure")
+        require(dupTexts.contains("verify worker stopped: /x"), "job-level error must stay listed")
+        require(!dupTexts.contains { $0.contains("TRUSTED COPY DIVERGES") },
+                "trusted_divergence should show its plain line only")
+
+        // 20. A failed report reads in plain words, without Python's wording.
+        require(AppModel.reportFailureLine("[Errno 28] No space left on device: '/x'")
+                    == "The report couldn't be saved (No space left on device: '/x'). "
+                        + "The copies and their checksums are not affected.",
+                "report failure kept the system code")
+        require(AppModel.reportFailureLine("no receipt target was writable").hasPrefix("The report and receipts couldn't be saved (no destination had room"),
+                "receipt failure was worded as a report failure")
+        require(AppModel.reportFailureLine(nil).contains("no reason was given"),
+                "missing report failure reason was not handled")
 
         print("EvidenceParserCheck: all assertions passed")
     }

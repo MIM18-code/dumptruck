@@ -80,6 +80,23 @@ enum WebhookEndpointValidator {
         }
         return .success(url)
     }
+
+    /// "https://host:443" for an endpoint, host lowercased and the default
+    /// port filled in. The bearer secret is tied to this, not the full URL,
+    /// so a path change on the same server keeps working.
+    static func origin(of urlString: String) -> String? {
+        guard case .success(let url) = validate(urlString: urlString),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let host = components.host?.lowercased() else { return nil }
+        return "https://\(host):\(components.port ?? 443)"
+    }
+
+    /// Whether the saved secret may go to this endpoint. An empty saved
+    /// origin means the secret predates any URL (or an older version saved
+    /// it), so it still goes out and gets bound to this endpoint.
+    static func secretAllowed(savedOrigin: String, endpoint: String) -> Bool {
+        savedOrigin.isEmpty || origin(of: endpoint) == savedOrigin
+    }
 }
 
 // MARK: - Secret Store (Keychain & In-Memory)
@@ -342,8 +359,30 @@ struct WebhookPayload: Codable, Equatable, Sendable {
         case counts
     }
 
+    /// What Send Test in Settings posts. Never verified and never safe to
+    /// wipe, so a bridge cannot read a test as a cleared card.
+    static var test: WebhookPayload {
+        WebhookPayload(
+            jobID: "00000000-0000-0000-0000-000000000000",
+            label: "TEST",
+            verdict: "TEST",
+            phase: "test",
+            fullyVerified: false,
+            safeToWipe: false,
+            startedAt: nil,
+            finishedAt: nil,
+            counts: WebhookPayloadCounts(
+                filesTotal: 0, filesCopied: 0, filesSkipped: 0, filesFailed: 0,
+                bytesTotal: 0, bytesFinished: 0, bytesReread: 0,
+                errorCount: 0, warningCount: 0, destinationsCount: 0)
+        )
+    }
+
+    /// `withheldSafe` sends a SAFE job's completion as VERIFIED when its
+    /// SAFE claim is no longer current: the event goes out, the claim does not.
     static func from(
         job: Job,
+        withheldSafe: Bool = false,
         formatter: ISO8601DateFormatter = ISO8601DateFormatter()
     ) -> WebhookPayload {
         let label = String(job.label.prefix(WebhookConfig.maxLabelLength))
@@ -364,10 +403,16 @@ struct WebhookPayload: Codable, Equatable, Sendable {
         return WebhookPayload(
             jobID: job.id.uuidString,
             label: label,
-            verdict: job.verdictLine,
+            // The same line the window shows, so an operator Stop reads
+            // STOPPED remotely too, not FAILED. A withheld SAFE reads VERIFIED,
+            // and VERIFIED · KEEP CARD when a copy changed or went missing.
+            verdict: withheldSafe
+                ? (job.safeWithdrawnByCopyChange || job.verifiedNeedsAttention
+                    ? VerdictBadge.attentionLine : Job.Verdict.verifiedKeepCard.displayLine)
+                : (job.stoppedByOperator ? VerdictBadge.stoppedLine : job.verdictLine),
             phase: job.phase.rawValue,
             fullyVerified: job.fullyVerified,
-            safeToWipe: job.safeToWipe,
+            safeToWipe: withheldSafe ? false : job.safeToWipe,
             startedAt: started,
             finishedAt: finished,
             counts: counts
@@ -577,6 +622,11 @@ final class WebhookNotificationService: Sendable {
             guard (200...299).contains(statusCode) else {
                 let snippet = WebhookWarning.responseSnippet(data, secret: normalizedSecret)
                 var detail = "Server returned HTTP \(statusCode)"
+                // Redirects are refused on purpose (the secret stays with the
+                // URL the operator entered); say so rather than a bare code.
+                if (300...399).contains(statusCode) {
+                    detail += " (redirects are not followed; enter the final URL)"
+                }
                 if let snippet, !snippet.isEmpty {
                     detail += ": \(snippet)"
                 }

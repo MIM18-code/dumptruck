@@ -95,10 +95,12 @@ final class MockBatchSourceInspector: BatchSourceInspector, @unchecked Sendable 
     var defaultProtocolVersion: Int = 3
     var throwErrorForPath: [String: Error] = [:]
     var delaySeconds: TimeInterval = 0
+    var delayForPath: [String: TimeInterval] = [:]
 
     func inspect(sourcePath: String, pin: FileIdentityPin) async throws -> BatchInspectionResult {
-        if delaySeconds > 0 {
-            try await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+        let delay = delayForPath[sourcePath] ?? delaySeconds
+        if delay > 0 {
+            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
         }
 
         if let error = throwErrorForPath[sourcePath] {
@@ -442,30 +444,40 @@ static func testActiveSourceOverlapRejection() async {
 }
 
 @MainActor
-static func testEmptyOrInvalidLabelRejection() async {
+static func testIllegalLabelCharactersAreCleaned() async {
+    // A folder named 11/09/26 in Finder is "11:09:26" to the engine. Its
+    // name is cleaned the way the bench field cleans it, and the other
+    // card in the batch is untouched; it used to refuse the whole batch.
     let fs = MockBatchSourceFileSystem()
     fs.registerDirectory("/Volumes/CardA", devId: 1, fileId: 701)
+    fs.registerDirectory("/Volumes/CardB", devId: 2, fileId: 702)
+    fs.registerDirectory("/Volumes/CardC", devId: 3, fileId: 703)
     let inspector = MockBatchSourceInspector()
-
-    // Inspector returns label with path separator '/'
     inspector.inspectionMap["/Volumes/CardA"] = BatchInspectionResult(
+        protocolVersion: 3,
+        metadata: CardInspectionMetadata(label: "11:09:26", totalBytes: 100, fileCount: 1)
+    )
+    inspector.inspectionMap["/Volumes/CardB"] = BatchInspectionResult(
+        protocolVersion: 3,
+        metadata: CardInspectionMetadata(label: "A001", totalBytes: 100, fileCount: 1)
+    )
+    inspector.inspectionMap["/Volumes/CardC"] = BatchInspectionResult(
         protocolVersion: 3,
         metadata: CardInspectionMetadata(label: "Bad/Label", totalBytes: 100, fileCount: 1)
     )
     let core = BatchSourceStagingCore(fileSystem: fs, inspector: inspector)
 
     do {
-        _ = try await core.stageBatch(candidateSourcePaths: ["/Volumes/CardA"], destinationRoots: ["/Volumes/Backup"])
-        TestRecorder.shared.recordFail(message: "Expected invalidLabel error for bad character", line: #line)
-    } catch let error as BatchSourceStagingError {
-        switch error {
-        case let .invalidLabel(label, _):
-            assertEqual(label, "Bad/Label", "Invalid label error match")
-        default:
-            TestRecorder.shared.recordFail(message: "Expected invalidLabel, got \(error)", line: #line)
-        }
+        let staged = try await core.stageBatch(
+            candidateSourcePaths: ["/Volumes/CardA", "/Volumes/CardB", "/Volumes/CardC"],
+            destinationRoots: ["/Volumes/Backup"])
+        assertEqual(staged.map(\.label), ["11-09-26", "A001", "Bad-Label"], "Names are cleaned, not refused")
+        assertEqual(staged.map(\.suggestedLabel), ["11-09-26", "A001", "Bad-Label"], "The cleaned name is the suggestion")
+        assertEqual(staged.map(\.refusal), [nil, nil, nil], "No card is refused")
+        assertEqual(staged[0].destinationLanes.map(\.lanePath), ["/Volumes/Backup/11-09-26"],
+                    "The lane carries the cleaned name")
     } catch {
-        TestRecorder.shared.recordFail(message: "Unexpected error \(error)", line: #line)
+        TestRecorder.shared.recordFail(message: "Expected cleaned names, got \(error)", line: #line)
     }
 }
 
@@ -932,6 +944,19 @@ static func testLaneOwnershipMatchesEngineSpelling() async {
         previousDestinations: ["/Volumes/Real/A001"],
         resolve: { $0.replacingOccurrences(of: "/Link/", with: "/Real/") }),
         "Symlinks resolve before comparing")
+    // The bench says continuing only when a staged lane is the old folder (K188).
+    let known = CardInspection(known: true, mounts: 2, previousDestinations: ["/Volumes/A/Proj/CARD_A"])
+    assertTrue(AppModel.lanesContinueCard([], inspection: known) == nil,
+               "Nothing staged makes no continuation claim")
+    assertTrue(AppModel.lanesContinueCard(["/Volumes/A/Proj/CARD_A"], inspection: known) == true,
+               "The staged lane is the card's earlier folder")
+    assertTrue(AppModel.lanesContinueCard(["/Volumes/B/CARD_A"], inspection: known) == false,
+               "A lane on another drive is a new full copy")
+    assertTrue(AppModel.lanesContinueCard(["/Volumes/A/Proj/CARD_A"], inspection: CardInspection()) == nil,
+               "A new card makes no continuation claim")
+    assertTrue(AppModel.lanesContinueCard(["/Volumes/B/CARD_A"],
+                                          inspection: CardInspection(known: true, mounts: 2)) == nil,
+               "A known card with no recorded folders makes no claim")
 
     // The live parser carries the recorded folders through.
     let payload: [String: Any] = [
@@ -948,6 +973,19 @@ static func testLaneOwnershipMatchesEngineSpelling() async {
         assertEqual(parsed.metadata.previousDestinations, ["/Volumes/Backup/NO NAME_2"],
                     "previous_destinations reaches the batch")
         assertTrue(parsed.metadata.isKnownCard, "known reaches the batch")
+        assertEqual(parsed.metadata.customProperties["ambiguous"], "false", "ambiguous reaches the batch")
+        assertEqual(parsed.metadata.customProperties["skipped_items"], "0", "no warnings means no skipped items")
+        var flagged = payload
+        flagged["ambiguous"] = true
+        flagged["warnings"] = ["skipped symlink a", "skipped fifo b"]
+        let flaggedParsed = try StandardBatchSourceInspector.parseInspectionData(
+            try JSONSerialization.data(withJSONObject: flagged), sourcePath: "/Volumes/NO NAME")
+        assertEqual(flaggedParsed.metadata.customProperties["ambiguous"], "true", "ambiguous true reaches the batch")
+        assertEqual(flaggedParsed.metadata.customProperties["skipped_items"], "2", "the warning count reaches the batch")
+        var flaggedInspection = CardInspection()
+        flaggedInspection.ambiguous = true
+        flaggedInspection.skippedItems = 2
+        assertEqual(flaggedInspection.notes.count, 2, "an ambiguous card with skipped items shows two plain notes")
         assertEqual(parsed.metadata.datasetID, nil, "An engine without dataset_id reads as no record")
 
         var withID = payload
@@ -1167,6 +1205,32 @@ static func testTimeoutScalesWithCandidateCount() async {
     }
 }
 
+/// One card that reads past its own allowance is refused on its own row,
+/// and the other card stages; it used to time out the whole batch with no
+/// card named.
+@MainActor
+static func testSlowCardIsHeldOutAlone() async {
+    let fs = MockBatchSourceFileSystem()
+    fs.registerDirectory("/Volumes/FastA", devId: 1, fileId: 1501)
+    fs.registerDirectory("/Volumes/SlowB", devId: 2, fileId: 1502)
+    let inspector = MockBatchSourceInspector()
+    inspector.delayForPath["/Volumes/SlowB"] = 2.0
+    let options = BatchSourceStagingOptions(timeoutSeconds: 30, perCandidateTimeoutSeconds: 30,
+                                            cardInspectionTimeoutSeconds: 0.1)
+    let core = BatchSourceStagingCore(fileSystem: fs, inspector: inspector, options: options)
+    let outcome = await BatchSourceStagingModel.preflightHoldingOutRefusedCards(
+        paths: ["/Volumes/FastA", "/Volumes/SlowB"]) { remaining in
+        try await core.stageBatch(candidateSourcePaths: remaining, destinationRoots: ["/Volumes/Backup"])
+    }
+    if case let .checked(staged, heldOut) = outcome {
+        assertEqual(staged.map(\.normalizedSourcePath), ["/Volumes/FastA"], "The fast card stages")
+        assertEqual(heldOut["/Volumes/SlowB"]?.contains("took too long") ?? false, true,
+                    "The slow card is held out with its reason: \(heldOut)")
+    } else {
+        TestRecorder.shared.recordFail(message: "A slow card must not fail the batch: \(outcome)", line: #line)
+    }
+}
+
 @MainActor
 static func testPreservesInputOrderAndMultipleDestinationsSuccess() async {
     let fs = MockBatchSourceFileSystem()
@@ -1274,7 +1338,7 @@ static func testAllOrNothingGuarantee() async {
         await testMutualSourceOverlapRejection()
         await testSourceDestinationOverlapRejection()
         await testActiveSourceOverlapRejection()
-        await testEmptyOrInvalidLabelRejection()
+        await testIllegalLabelCharactersAreCleaned()
         await testLabelLengthExceededRejection()
         await testDuplicateLabelRejection()
         await testDestinationLaneCollisionRejection()
@@ -1292,6 +1356,7 @@ static func testAllOrNothingGuarantee() async {
         await testGenericSourceAcceptsNullableInspectionMetadata()
         await testTimeoutRejection()
         await testTimeoutScalesWithCandidateCount()
+        await testSlowCardIsHeldOutAlone()
         await testPreservesInputOrderAndMultipleDestinationsSuccess()
         await testAllOrNothingGuarantee()
 

@@ -31,6 +31,8 @@ static func requireThrows(_ body: () throws -> Void, _ message: String) {
         Self.testValidationEmptyAndUnsafeComponents()
         Self.testValidationSlashAndBackslashInjection()
         Self.testValidationControlCharacters()
+        Self.testCardDerivedFormatCharactersAreStripped()
+        Self.testProjectNameEdgesAreCleaned()
         Self.testMissingRequiredTokenValues()
         Self.testPreviewBehavior()
         Self.testOrganizePreviewMatchesStart()
@@ -300,6 +302,54 @@ static func requireThrows(_ body: () throws -> Void, _ message: String) {
         let errCtrlVal = TemplateRenderer.validate("{Project}/Raws", context: ctxWithControl)
         require(errCtrlVal != nil && errCtrlVal!.contains("control"),
                 "Control char in value should be rejected: \(String(describing: errCtrlVal))")
+    }
+
+    static func testCardDerivedFormatCharactersAreStripped() {
+        // Bidi override, zero-width space and a C1 control from the card are
+        // dropped, not refused (warn, don't gate).
+        let ctx = TemplateContext(volumeName: "A001\u{202E}4pm", reel: "R\u{200B}01\u{0085}")
+        require(TemplateRenderer.validate("{VolumeName}/{Reel}", context: ctx) == nil,
+                "Format characters from the card must not refuse Start")
+        require(TemplateRenderer.render("{VolumeName}/{Reel}", context: ctx) == "A0014pm/R01",
+                "Format characters are stripped from the rendered folder")
+        // ZWJ stays so emoji names keep their shape.
+        let zwj = TemplateContext(volumeName: "A\u{200D}B")
+        require(TemplateRenderer.render("{VolumeName}", context: zwj) == "A\u{200D}B",
+                "ZWJ is kept")
+        // Only format characters: treated as no volume name.
+        let blank = TemplateContext(volumeName: "\u{200B}")
+        let err = TemplateRenderer.validate("{VolumeName}", context: blank)
+        require(err != nil && err!.contains("no volume name"),
+                "Format-only volume name counts as unavailable: \(String(describing: err))")
+        // Operator-typed project names are not touched.
+        let proj = TemplateContext(project: "\u{200F}Show")
+        require(TemplateRenderer.render("{Project}", context: proj) == "\u{200F}Show",
+                "Project name is not stripped")
+    }
+
+    static func testProjectNameEdgesAreCleaned() {
+        let trailing = TemplateContext(project: "Night Shoot ")
+        require(TemplateRenderer.validate("{Project}/Raws", context: trailing) == nil,
+                "Trailing space in the project name must not refuse Start")
+        require(TemplateRenderer.render("{Project}/Raws", context: trailing) == "Night Shoot/Raws",
+                "Trailing space is trimmed")
+        require(TemplateRenderer.render("{Project}/Raws", context: TemplateContext(project: " Show")) == "Show/Raws",
+                "Leading space is trimmed")
+        require(TemplateRenderer.validate("{Project}/Raws", context: TemplateContext(project: "Proj/Name")) != nil,
+                "A slash in the project still refuses")
+        require(CardLabelRules.cleanedProject("Acme Inc.") == "Acme Inc", "trailing dot dropped")
+        require(CardLabelRules.cleanedProject("Show 11/23") == "Show 11-23", "slash becomes a dash")
+        require(CardLabelRules.cleanedProject("A|B") == "A-B", "bar becomes a dash")
+        require(CardLabelRules.cleanedProject("  ..x.  ") == "x", "edges trimmed")
+        require(CardLabelRules.cleanedProject("...") == "", "dots only becomes empty")
+        require(CardLabelRules.cleanedProject("Ab\u{200C}c\u{200F}") == "Ab\u{200C}c\u{200F}",
+                "ZWNJ and a right-to-left mark in a typed project name are kept")
+        require(CardLabelRules.cleanedProject("A\u{0007}B") == "AB", "a control character is dropped")
+        // Names earlier builds already put in a folder keep that folder.
+        require(CardLabelRules.cleanedProject("Ep 2: Pilot") == "Ep 2: Pilot", "a colon is kept")
+        require(CardLabelRules.cleanedProject("Show\u{3000}") == "Show\u{3000}", "a full-width space is kept")
+        require(TemplateRenderer.render("{Project}/Raws", context: TemplateContext(project: "Show\u{3000}")) == "Show\u{3000}/Raws",
+                "only plain spaces are trimmed from the rendered project")
     }
 
     static func testMissingRequiredTokenValues() {

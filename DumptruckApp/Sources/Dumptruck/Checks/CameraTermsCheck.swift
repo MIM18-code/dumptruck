@@ -45,6 +45,23 @@ static func run() throws {
                                                   cameraHelpersAllowed: true)
     require(on["DUMPTRUCK_CAMERA_HELPERS"] == nil, "accepted terms must leave helpers on")
 
+    // The About panel's ARRI probe runs on the main thread: a hung helper
+    // must be killed within the deadline, and a good one still reads back.
+    let hungProbe = root.appendingPathComponent("arri-probe-hung")
+    try Data("#!/bin/sh\nexec /bin/sleep 30\n".utf8).write(to: hungProbe)
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hungProbe.path)
+    let probeStart = Date()
+    require(CameraComponents.probeArriLine(helper: hungProbe.path) == nil,
+            "a hung ARRI probe must give no line")
+    require(Date().timeIntervalSince(probeStart) < 3, "a hung ARRI probe must not hold the panel past its deadline")
+    let goodProbe = root.appendingPathComponent("arri-probe-good")
+    try Data("#!/bin/sh\necho 'ARRI Image SDK Version 1.2.3 / ARRI MXF Library Version 4'\n".utf8)
+        .write(to: goodProbe)
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: goodProbe.path)
+    require(CameraComponents.probeArriLine(helper: goodProbe.path)
+                == "ARRI Image SDK Version 1.2.3 / ARRI MXF Library Version 4",
+            "a working ARRI probe must give its version line")
+
     require(CameraComponentTerms.reflowed("One\ntwo\n\nThree\n  four\n") == "One two\n\nThree four",
             "display reflow must join wrapped lines and keep paragraph breaks")
 

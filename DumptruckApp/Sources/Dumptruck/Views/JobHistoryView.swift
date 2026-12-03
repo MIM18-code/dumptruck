@@ -28,12 +28,12 @@ struct JobHistoryView: View {
     @State private var selectedJobIDs: Set<UUID> = []
     @State private var isSelectionMode: Bool = false
     @State private var isGeneratingWrapReport: Bool = false
+    /// A refused single-card wrap shows under the row that was clicked.
+    @State private var wrapRefusals: [UUID: String] = [:]
 
     private var customRange: ClosedRange<Date>? {
         if dateFilter == .custom {
-            let start = min(customStartDate, customEndDate)
-            let end = max(customStartDate, customEndDate)
-            return start...end
+            return JobHistoryDateFilter.customRange(from: customStartDate, to: customEndDate)
         }
         return nil
     }
@@ -49,13 +49,17 @@ struct JobHistoryView: View {
         )
     }
 
-    private var totalBytesFiltered: Int64 {
-        filteredJobs.reduce(0) { $0 + $1.bytesTotal }
+    /// Selected cards the current filter shows. Hidden selections are kept
+    /// for when the filter clears, but the wrap report covers only these.
+    private var visibleSelectedIDs: Set<UUID> {
+        selectedJobIDs.intersection(filteredJobs.map(\.id))
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            headerBar
+        // Filter and sort once per render; every count below reads this.
+        let shown = filteredJobs
+        return VStack(spacing: 0) {
+            headerBar(shown)
             Divider()
 
             if let journalError = model.journalError {
@@ -98,20 +102,23 @@ struct JobHistoryView: View {
 
             Divider()
 
-            summaryStrip
+            summaryStrip(shown)
 
             Divider()
 
-            if filteredJobs.isEmpty {
+            if shown.isEmpty {
                 emptyState
             } else {
                 ScrollView {
                     LazyVStack(spacing: 10) {
-                        ForEach(filteredJobs) { job in
+                        ForEach(shown) { job in
                             HistoryJobRow(
                                 job: job,
                                 isSelectionMode: isSelectionMode,
                                 isSelected: selectedJobIDs.contains(job.id),
+                                isGeneratingWrapReport: isGeneratingWrapReport,
+                                wrapRefusal: wrapRefusals[job.id],
+                                onDismissWrapRefusal: { wrapRefusals[job.id] = nil },
                                 onToggleSelect: {
                                     if selectedJobIDs.contains(job.id) {
                                         selectedJobIDs.remove(job.id)
@@ -136,24 +143,25 @@ struct JobHistoryView: View {
         .quickLookPreview($quickLookURL)
     }
 
-    private var headerBar: some View {
-        HStack(spacing: 12) {
-            Label("Job History & Wrap Logs", systemImage: "clock.arrow.circlepath")
+    private func headerBar(_ shown: [Job]) -> some View {
+        let visibleSelected = selectedJobIDs.intersection(shown.map(\.id))
+        return HStack(spacing: 12) {
+            Label("Job History", systemImage: "clock.arrow.circlepath")
                 .font(.headline)
             Spacer()
 
             Button {
                 triggerWrapReport()
             } label: {
-                Label(selectedJobIDs.isEmpty ? "Wrap Report…" : "Wrap Report (\(selectedJobIDs.count))…",
+                Label(visibleSelected.isEmpty ? "Wrap Report…" : "Wrap Report (\(visibleSelected.count))…",
                       systemImage: "doc.richtext")
             }
             .buttonStyle(.bordered)
             .controlSize(.regular)
-            .disabled(filteredJobs.isEmpty || isGeneratingWrapReport)
-            .help(selectedJobIDs.isEmpty
-                  ? "Generate shoot-day wrap report (HTML + PDF) for all \(filteredJobs.count) filtered card(s)"
-                  : "Generate shoot-day wrap report (HTML + PDF) for \(selectedJobIDs.count) selected card(s)")
+            .disabled(shown.isEmpty || isGeneratingWrapReport)
+            .help(visibleSelected.isEmpty
+                  ? "Generate shoot-day wrap report (HTML + PDF) for all \(shown.count) filtered card(s)"
+                  : "Generate shoot-day wrap report (HTML + PDF) for \(visibleSelected.count) selected card(s)")
             .accessibilityLabel("Generate shoot day wrap report")
 
             Button {
@@ -163,8 +171,8 @@ struct JobHistoryView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.regular)
-            .disabled(filteredJobs.isEmpty)
-            .help("Export the current filtered job history to an RFC 4180 CSV spreadsheet")
+            .disabled(shown.isEmpty)
+            .help("Export the cards shown to a CSV spreadsheet")
             .accessibilityLabel("Export job history to CSV")
 
             Button("Done") {
@@ -172,7 +180,8 @@ struct JobHistoryView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.regular)
-            .keyboardShortcut(.defaultAction)
+            // Escape closes History; Return stays in the search field.
+            .keyboardShortcut(.cancelAction)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
@@ -184,7 +193,7 @@ struct JobHistoryView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(.secondary)
-                    TextField("Search transfers…", text: boundedSearchQuery)
+                    TextField("Search cards…", text: boundedSearchQuery)
                         .textFieldStyle(.plain)
                         .font(.callout)
                     if !searchQuery.isEmpty {
@@ -239,21 +248,32 @@ struct JobHistoryView: View {
         }
     }
 
-    private var summaryStrip: some View {
+    private func summaryStrip(_ shown: [Job]) -> some View {
         HStack(spacing: 8) {
-            Text("Showing \(filteredJobs.count) of \(model.jobs.count) transfers")
+            Text("Showing \(shown.count) of \(model.jobs.count) cards")
                 .font(Typo.evidence.weight(.medium))
                 .foregroundStyle(.secondary)
 
-            if !filteredJobs.isEmpty {
+            // The journal drops the oldest finished jobs past its cap; say so,
+            // or a missing card reads as never copied.
+            if model.jobs.count >= JobJournalSchema.defaultHistoryLimit {
                 Text("·")
                     .foregroundStyle(.tertiary)
-                Text("\(bytesString(totalBytesFiltered)) total data")
+                Text("History keeps the latest \(JobJournalSchema.defaultHistoryLimit) cards. Older reports stay on each drive and on this Mac.")
+                    .font(Typo.evidenceQuiet)
+                    .foregroundStyle(.secondary)
+                    .help("Reports are in the Reports folder on each backup drive and in Application Support/Dumptruck/reports.")
+            }
+
+            if !shown.isEmpty {
+                Text("·")
+                    .foregroundStyle(.tertiary)
+                Text("\(bytesString(shown.reduce(0) { $0 + $1.bytesTotal })) total data")
                     .font(Typo.evidenceQuiet.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
 
-            if !filteredJobs.isEmpty {
+            if !shown.isEmpty {
                 Text("·")
                     .foregroundStyle(.tertiary)
                 Button(isSelectionMode ? "Done Selecting" : "Select Cards") {
@@ -266,8 +286,8 @@ struct JobHistoryView: View {
                 .font(.caption)
 
                 if isSelectionMode {
-                    Button("Select All (\(filteredJobs.count))") {
-                        selectedJobIDs = Set(filteredJobs.map(\.id))
+                    Button("Select All (\(shown.count))") {
+                        selectedJobIDs = Set(shown.map(\.id))
                     }
                     .buttonStyle(.link).hoverHighlight()
                     .font(.caption)
@@ -315,16 +335,22 @@ struct JobHistoryView: View {
 
     private var emptyState: some View {
         ContentUnavailableView {
-            Label("No Matching Transfers", systemImage: "tray")
+            Label(model.journalError != nil ? "History Not Loaded" : "No Matching Cards", systemImage: "tray")
                 .font(.title3.weight(.medium))
         } description: {
-            Text(isFilterActive
-                 ? "No transfers match your current search query or filter settings."
-                 : "No historical transfers have been recorded in the job journal yet.")
+            // A failed load leaves the list empty; don't claim no history exists.
+            Text(model.journalError != nil
+                 ? "History could not be loaded, so this list is empty. See the message above."
+                 : (isFilterActive
+                    ? "No cards match your current search or filter settings."
+                        + (model.jobs.count >= JobJournalSchema.defaultHistoryLimit
+                           ? " History keeps only the latest \(JobJournalSchema.defaultHistoryLimit) cards; older reports stay on each drive."
+                           : "")
+                    : "No cards have been recorded in the job history yet."))
                 .font(.callout)
                 .foregroundStyle(.secondary)
         } actions: {
-            if isFilterActive {
+            if isFilterActive, model.journalError == nil {
                 Button("Clear All Filters") {
                     searchQuery = ""
                     statusFilter = .all
@@ -341,24 +367,22 @@ struct JobHistoryView: View {
         exportError = nil
         exportNotification = nil
 
-        let recordsToExport = filteredJobs.map { job in
-            JobJournalRecord(job: job, plan: job.launchPlanSnapshot)
-        }
-        guard !recordsToExport.isEmpty else {
-            exportError = "No jobs available to export."
+        let jobsToExport = filteredJobs
+        guard !jobsToExport.isEmpty else {
+            exportError = "No cards available to export."
             return
         }
 
-        let filename = HistoryExport.defaultFilename(count: recordsToExport.count)
+        let filename = HistoryExport.defaultFilename(count: jobsToExport.count)
         HistoryExport.exportWithSavePanel(
-            records: recordsToExport,
+            jobs: jobsToExport,
             suggestedFilename: filename,
             parentWindow: NSApp.keyWindow
         ) { result in
             DispatchQueue.main.async {
                 switch result {
                 case .success(let url):
-                    exportNotification = "Exported \(recordsToExport.count) jobs to \(url.lastPathComponent)"
+                    exportNotification = "Exported \(jobsToExport.count) \(jobsToExport.count == 1 ? "card" : "cards") to \(url.lastPathComponent)"
                 case .failure(let error):
                     if let csvErr = error as? CSVExportError, csvErr == .exportCancelled {
                         // User clicked cancel in save panel — silent
@@ -373,41 +397,59 @@ struct JobHistoryView: View {
     private func triggerWrapReport(singleJob: Job? = nil) {
         exportError = nil
         exportNotification = nil
+        if let singleJob { wrapRefusals[singleJob.id] = nil }
+        // A row's refusal goes under that row; the header's goes in the banner.
+        let refuse: (String) -> Void = { message in
+            if let singleJob { wrapRefusals[singleJob.id] = message } else { exportError = message }
+        }
+        guard !isGeneratingWrapReport else {
+            refuse("A wrap report is already being generated.")
+            return
+        }
 
         let targetJobs: [Job]
         if let singleJob {
             targetJobs = [singleJob]
-        } else if !selectedJobIDs.isEmpty {
-            targetJobs = filteredJobs.filter { selectedJobIDs.contains($0.id) }
+        } else if !visibleSelectedIDs.isEmpty {
+            let visible = visibleSelectedIDs
+            targetJobs = filteredJobs.filter { visible.contains($0.id) }
         } else {
             targetJobs = filteredJobs
         }
 
         guard !targetJobs.isEmpty else {
-            exportError = "No cards selected for wrap report."
+            refuse("No cards selected for wrap report.")
             return
         }
 
-        var missingLabels: [String] = []
+        // A wrap report protects no footage, so cards without a receipt are
+        // left out and named in the notice instead of refusing the whole day.
+        var skipped: [String] = []
         var receiptPaths: [String] = []
+        var includedJobs: [Job] = []
         for job in targetJobs {
             if let url = JobEvidenceParser.findReceiptURL(for: job) {
                 receiptPaths.append(url.path)
+                includedJobs.append(job)
             } else {
-                missingLabels.append(job.label)
+                let reason = job.isRunning ? "still copying"
+                    : (job.verdict == .failed ? "stopped or failed before a receipt"
+                       : "receipt not found, is its drive connected?")
+                skipped.append("\(job.label) (\(reason))")
             }
         }
+        let skippedList = skipped.prefix(3).joined(separator: ", ")
+            + (skipped.count > 3 ? " (and \(skipped.count - 3) more)" : "")
 
-        guard missingLabels.isEmpty else {
-            let labelList = missingLabels.prefix(3).joined(separator: ", ")
-            let extra = missingLabels.count > 3 ? " (and \(missingLabels.count - 3) more)" : ""
-            exportError = "Cannot generate wrap report: \(missingLabels.count) card(s) have no valid receipt JSON on record: \(labelList)\(extra)."
+        guard !receiptPaths.isEmpty else {
+            refuse("Cannot generate wrap report: no receipt on record for \(skippedList).")
             return
         }
+        let skippedNote = skipped.isEmpty ? "" : ". Not included (no receipt): \(skippedList)"
 
         let uniqueReceipts = Array(Set(receiptPaths))
         guard uniqueReceipts.count == receiptPaths.count else {
-            exportError = "Duplicate receipts detected among selected cards."
+            refuse("Duplicate receipts detected among selected cards.")
             return
         }
 
@@ -419,16 +461,17 @@ struct JobHistoryView: View {
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
 
-        let count = targetJobs.count
+        let count = includedJobs.count
         let handleResponse: (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK, let selectedURL = panel.url else { return }
             isGeneratingWrapReport = true
             exportError = nil
-            exportNotification = "Generating shoot-day wrap report for \(count) card(s)…"
+            exportNotification = "Generating shoot-day wrap report for \(count) card(s)\(skippedNote)…"
 
-            let title = count == 1
-                ? "Shoot Day Wrap Report: \(targetJobs[0].label)"
-                : "Shoot Day Wrap Report: \(count) Cards"
+            let title = (count == 1
+                ? "Shoot Day Wrap Report: \(includedJobs[0].label)"
+                : "Shoot Day Wrap Report: \(count) Cards")
+                + (skipped.isEmpty ? "" : " (Partial)")
 
             WrapReportRunner.generate(
                 receiptPaths: receiptPaths,
@@ -443,16 +486,22 @@ struct JobHistoryView: View {
                     case .success(let wrapRes):
                         if wrapRes.pdfGenerated, let pdf = wrapRes.pdfPath {
                             self.exportNotification = "Generated Wrap Report PDF & HTML (\(URL(fileURLWithPath: pdf).lastPathComponent))"
+                                + skippedNote
                             self.quickLookURL = URL(fileURLWithPath: pdf)
                         } else {
                             let name = URL(fileURLWithPath: wrapRes.htmlPath).lastPathComponent
                             self.exportNotification = "Generated Wrap Report HTML (\(name))"
                                 + (wrapRes.pdfNotice.map { ". No PDF: \($0)" } ?? "")
+                                + skippedNote
                             self.quickLookURL = URL(fileURLWithPath: wrapRes.htmlPath)
                         }
                     case .failure(let error):
-                        self.exportError = error.localizedDescription
                         self.exportNotification = nil
+                        if let singleJob {
+                            self.wrapRefusals[singleJob.id] = error.localizedDescription
+                        } else {
+                            self.exportError = error.localizedDescription
+                        }
                     }
                 }
             }
@@ -471,9 +520,13 @@ struct JobHistoryView: View {
 /// Authority invariant: Eject/Wipe authority is NEVER granted here.
 private struct HistoryJobRow: View {
     @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
     @ObservedObject var job: Job
     let isSelectionMode: Bool
     let isSelected: Bool
+    let isGeneratingWrapReport: Bool
+    let wrapRefusal: String?
+    let onDismissWrapRefusal: () -> Void
     let onToggleSelect: () -> Void
     let onInspectEvidence: () -> Void
     let onQuickLook: (URL) -> Void
@@ -543,12 +596,14 @@ private struct HistoryJobRow: View {
                     Label("\(job.errorCount)", systemImage: "xmark.octagon.fill")
                         .font(.caption.weight(.semibold)).monospacedDigit()
                         .foregroundStyle(Semantics.dangerText)
+                        .accessibilityLabel("\(job.errorCount) \(job.errorCount == 1 ? "error" : "errors")")
                 }
 
                 Spacer()
 
-                VerdictBadge(verdict: job.verdict, phaseText: job.phase.rawValue,
+                VerdictBadge(verdict: job.verdict, phaseText: job.phase.displayName,
                              authorityWithdrawn: job.destinationAuthorityWithdrawn != nil,
+                             copyChanged: job.safeWithdrawnByCopyChange,
                              needsAttention: job.verifiedNeedsAttention,
                          stopped: job.stoppedByOperator)
                     .layoutPriority(1)
@@ -564,8 +619,8 @@ private struct HistoryJobRow: View {
                 Text("·")
                     .foregroundStyle(.tertiary)
 
-                Text("\(job.filesCopied) copied · \(job.filesSkipped) skipped"
-                     + (job.filesFailed > 0 ? " · \(job.filesFailed) FAILED" : ""))
+                Text("\(job.filesCopied.formatted()) copied · \(job.filesSkipped.formatted()) skipped"
+                     + (job.filesFailed > 0 ? " · \(job.filesFailed.formatted()) FAILED" : ""))
                     .font(job.filesFailed > 0 ? Typo.safety.monospacedDigit() : Typo.safetyBody.monospacedDigit())
                     .foregroundStyle(job.filesFailed > 0 ? Semantics.dangerText : .secondary)
 
@@ -587,13 +642,23 @@ private struct HistoryJobRow: View {
                 Spacer()
             }
 
-            if !job.wipeBlockers.isEmpty {
-                Label(HistoryExport.boundedBlockerCount(job.wipeBlockers) == 1
-                        ? "1 wipe blocker recorded"
-                        : "\(HistoryExport.boundedBlockerCount(job.wipeBlockers)) wipe blockers recorded",
-                      systemImage: "info.circle")
-                    .font(Typo.safety)
-                    .foregroundStyle(Semantics.warningText)
+            // Amber only for reasons that need a look; routine ones (one
+            // drive, picked files) keep the row quiet, as on the workbench.
+            if !job.attentionBlockers.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(job.attentionBlockers, id: \.self) { b in
+                        Label(Job.plainWipeBlocker(b), systemImage: "info.circle")
+                            .font(Typo.safety)
+                            .foregroundStyle(Semantics.warningText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            } else if !job.wipeBlockers.isEmpty {
+                Text(HistoryExport.boundedBlockerCount(job.wipeBlockers) == 1
+                     ? "1 reason this card can't be cleared (Inspect Evidence)"
+                     : "\(HistoryExport.boundedBlockerCount(job.wipeBlockers)) reasons this card can't be cleared (Inspect Evidence)")
+                    .font(Typo.evidenceQuiet)
+                    .foregroundStyle(.secondary)
             }
 
             // Action row — strictly inspect / report / retry. NEVER eject authority.
@@ -601,47 +666,70 @@ private struct HistoryJobRow: View {
                 Button {
                     onInspectEvidence()
                 } label: {
-                    Label("Inspect Evidence", systemImage: "doc.text.magnifyingglass")
+                    Label("Inspect Checksums & Evidence…", systemImage: "doc.text.magnifyingglass")
                 }
                 .controlSize(.small)
                 .help("Inspect recorded checksums, ASC MHL manifests, and emitted reports")
 
                 let safeReports = JobEvidenceParser.validatedReportPaths(for: job) ?? []
-                if let report = safeReports.first(where: { $0 == job.reportPath }) ?? safeReports.first {
+                // Primary first; the other drives and this Mac's copy are the
+                // fallback, checked at click time.
+                let reports = safeReports.filter { $0 == job.reportPath }
+                    + safeReports.filter { $0 != job.reportPath }
+                if let report = reports.first {
                     Menu {
                         Button("Open Report") {
-                            FinderEvidenceActions.openFileOrFolder(report)
+                            model.withExistingEvidence(job.id, reports) {
+                                FinderEvidenceActions.openFileOrFolder($0)
+                            }
                         }
                         Button("Quick Look Report") {
-                            onQuickLook(URL(fileURLWithPath: report))
+                            model.withExistingEvidence(job.id, reports) {
+                                onQuickLook(URL(fileURLWithPath: $0))
+                            }
                         }
                         Button("Reveal in Finder") {
-                            FinderEvidenceActions.revealInFinder(report)
+                            model.withExistingEvidence(job.id, reports) {
+                                FinderEvidenceActions.revealInFinder($0)
+                            }
                         }
                         Button("Copy Report Path") {
                             FinderEvidenceActions.copyToPasteboard(report)
                         }
-                        Divider()
-                        Button("Wrap Report for This Card…") {
-                            onWrapReportSingle()
-                        }
                     } label: {
                         Label("Report", systemImage: "doc.text")
                     } primaryAction: {
-                        FinderEvidenceActions.openFileOrFolder(report)
+                        model.withExistingEvidence(job.id, reports) {
+                            FinderEvidenceActions.openFileOrFolder($0)
+                        }
                     }
                     .menuStyle(.button)
                     .controlSize(.small)
                 }
 
+                // Outside the Report menu: a wrap needs only the receipt,
+                // and reports-off jobs have a receipt but no report.
+                if job.receiptPath != nil, !job.isRunning {
+                    Button {
+                        onWrapReportSingle()
+                    } label: {
+                        Label("Wrap Report…", systemImage: "doc.richtext")
+                    }
+                    .controlSize(.small)
+                    .disabled(isGeneratingWrapReport)
+                    .help("Generate a shoot-day wrap report (HTML + PDF) for just this card")
+                }
+
                 if job.launchPlanSnapshot != nil, !job.isRunning {
                     Button {
-                        _ = model.stageRetry(job)
+                        // Close History on success so the staged card on the
+                        // bench is visible; a refusal keeps the sheet and its line.
+                        if model.stageRetry(job) { dismiss() }
                     } label: {
                         Label("Stage Retry", systemImage: "arrow.clockwise")
                     }
                     .controlSize(.small)
-                    .help("Stage this historical transfer back onto the workbench (Start remains manual)")
+                    .help("Stage this card back onto the workbench and close History (Start remains manual)")
                 }
 
                 Spacer()
@@ -659,11 +747,47 @@ private struct HistoryJobRow: View {
                         model.dismissRetryRefusal(job.id)
                     } label: {
                         Image(systemName: "xmark")
+                            .imageScale(.small).frame(width: 18, height: 18).contentShape(Rectangle())
                     }
                     .buttonStyle(HoverHighlightButtonStyle())
                     .foregroundStyle(.secondary)
                     .help("Dismiss this message")
                     .accessibilityLabel("Dismiss retry message")
+                }
+            }
+            if let wrapRefusal {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Label(wrapRefusal, systemImage: "exclamationmark.triangle.fill")
+                        .font(Typo.safety)
+                        .foregroundStyle(Semantics.warningText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        onDismissWrapRefusal()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .buttonStyle(HoverHighlightButtonStyle())
+                    .foregroundStyle(.secondary)
+                    .help("Dismiss this message")
+                    .accessibilityLabel("Dismiss wrap report message")
+                }
+            }
+            if let note = model.evidenceNotes[job.id] {
+                // A report on a drive that is gone says so here, not nothing.
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Label(note, systemImage: "exclamationmark.triangle.fill")
+                        .font(Typo.safety)
+                        .foregroundStyle(Semantics.warningText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        model.dismissEvidenceNote(job.id)
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .buttonStyle(HoverHighlightButtonStyle())
+                    .foregroundStyle(.secondary)
+                    .help("Dismiss this message")
+                    .accessibilityLabel("Dismiss report message")
                 }
             }
         }
