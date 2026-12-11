@@ -4,11 +4,15 @@ Checksum-verified camera media offloading for macOS. Dumptruck copies media to
 backup drives, verifies the copies, and records the results in reports and
 ASC MHL manifests. The app has no erase function.
 
-"VERIFIED · SAFE TO CLEAR" means the job met the engine's verification criteria at the time
-of the check. It is not a guarantee against later hardware failure, missing
-source material, or every form of data loss. Review the evidence and your
-backup requirements before erasing original media. The software is provided
-without warranty under the terms of [Apache-2.0](LICENSE).
+To back up a whole card, select its mounted volume. If you select a folder
+or individual files, Dumptruck can verify that selection. **Keep the card.**
+Other folders or files may still need to be copied.
+
+"VERIFIED · SAFE TO CLEAR" records that a whole-volume job met the verification
+criteria at the time of the check. Later changes or hardware failures can
+invalidate that result. Check the current card status, your copies and your
+backup requirements before erasing any original media. The software is
+provided without warranty under the terms of [Apache-2.0](LICENSE).
 
 ## Install
 

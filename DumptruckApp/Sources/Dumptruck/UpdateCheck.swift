@@ -88,10 +88,8 @@ enum UpdateCheck {
         return best
     }
 
-    /// What the notice's button opens. A private build gets the release
-    /// page, never the public disk image: that has the reduced FFmpeg and
-    /// no RED or BRAW helpers, and dragging it over the private app would
-    /// replace them without a word.
+    /// Keep private builds on the private update path. The public
+    /// disk image uses a different FFmpeg build and may omit camera helpers.
     static func downloadTarget(_ update: AvailableUpdate, isPrivate: Bool) -> URL {
         isPrivate ? update.pageURL : (update.downloadURL ?? update.pageURL)
     }
@@ -123,7 +121,7 @@ extension AppModel {
     /// Hover help for the notice's button, per build.
     var updateDownloadHelp: String {
         Self.isPrivateBuild
-            ? "This is the private build. The public download has the reduced FFmpeg and no RED or BRAW helpers, so this opens the release page. Update from the private disk image or tap."
+            ? "Opens the public release notes. Use the private disk image or Homebrew tap to keep the private build."
             : "Open the new version's disk image in your browser. With Homebrew: brew upgrade --cask dumptruck"
     }
 

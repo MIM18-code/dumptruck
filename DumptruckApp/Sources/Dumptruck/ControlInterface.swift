@@ -535,8 +535,15 @@ final class AppControl {
         case .failure(let refusal): return refused(refusal.reason)
         case .success(let found): volume = found
         }
+        let hold = model.ejectHold(volume)
         if let refusal = ejectRefusal(model, volume, request) { return refusal }
-        model.eject(volume)
+        let approval: AppModel.EjectApproval
+        if let hold, flag(request, "force") || (flag(request, "confirm") && Self.ejectNeeds(hold) != "force") {
+            approval = .confirmed(hold)
+        } else {
+            approval = .oneClick
+        }
+        model.eject(volume, approval: approval)
         // diskutil runs in the background; report what it did.
         let deadline = Date().addingTimeInterval(60)
         while model.ejectingVolumePaths.contains(volume.path), Date() < deadline {
@@ -776,6 +783,7 @@ final class AppControl {
             out["verifyMode"] = args.contains("--fast") ? "fast" : "full"
         }
         out["copiedClean"] = Self.copiedClean(job)
+        if let note = model.liveClearanceNote(for: job) { out["liveClearanceNote"] = note }
         if !job.isRunning, job.verdict == .safeToWipe {
             out["verdictCurrent"] = model.isCurrentSourceVerdict(job)
         }

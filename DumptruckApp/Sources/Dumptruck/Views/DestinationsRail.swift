@@ -81,37 +81,21 @@ struct DestinationsRail: View {
         }
     }
 
-    // One quiet header; the two-separate-drives badge lives on it so the
-    // count survives the removal of the section scaffolding (2026-08-26
-    // facelift — the badge is a safety affordance and must never vanish).
+    /// A volume ID can flag two folders on one volume, but separate IDs
+    /// do not prove separate hardware. The completed job shows the verified
+    /// backup count using the engine's physical disk checks.
     private var railHeader: some View {
-        // Green only when 2+ drives or folders (extra folders do not count)
-        // are staged AND none share a volume. Two folders on one drive are
-        // ONE copy, and this badge must never pre-grant the two-copy
-        // condition the engine hasn't attested (Kimi K3 workbench audit
-        // finding 1).
-        let twoSeparate = model.destinationAnchorsWithoutExtraFolders.count >= 2
-            && model.sameDriveDestinationPaths.isEmpty
-        return VStack(alignment: .trailing, spacing: 1) {
+        VStack(alignment: .trailing, spacing: 1) {
             HStack(spacing: 8) {
                 Spacer()
                 if !model.destinationPaths.isEmpty {
-                    Label {
-                        Text("\(model.destinationPaths.count)")
-                            .monospacedDigit()
-                    } icon: {
-                        Image(systemName: twoSeparate
-                              ? "checkmark.circle.fill" : "externaldrive")
-                    }
-                    .font(Typo.safety)
-                    // One drive is a normal offload, not a fault: grey,
-                    // not amber. Green still means two separate drives.
-                    .foregroundStyle(twoSeparate
-                                     ? AnyShapeStyle(Semantics.successText)
-                                     : AnyShapeStyle(.secondary))
-                    .accessibilityLabel(badgeSpokenLabel(twoSeparate: twoSeparate))
-                    .accessibilityHint("The engine confirms separate physical drives when the job starts.")
-                    .help("Two destinations on separate physical devices are required before a card can be called safe to clear. The engine resolves physical devices at Start; its attestation is what decides \(Job.Verdict.safeToWipe.displayLine).")
+                    Label("\(model.destinationPaths.count)", systemImage: "externaldrive")
+                        .monospacedDigit()
+                        .font(Typo.safety)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel(StartSummary.destinationCount(model.destinationPaths.count))
+                        .accessibilityHint("Check the finished job for the number of independent backups.")
+                        .help("Clearing a whole card requires two independent backups. The finished job shows how many qualified.")
                 }
                 Text(model.destinationPaths.count == 1 ? "Destination" : "Destinations")
                     .font(.caption.weight(.semibold))
@@ -130,23 +114,6 @@ struct DestinationsRail: View {
         .padding(.horizontal, 12).padding(.vertical, 8)
     }
 
-    /// What the badge's glyph and colour say, in words for VoiceOver. It
-    /// never claims physical separation: that is the engine's call at Start.
-    private func badgeSpokenLabel(twoSeparate: Bool) -> String {
-        let n = model.destinationPaths.count
-        if twoSeparate {
-            // Extra folders share their drive, so only the anchors are
-            // separate.
-            let anchors = model.destinationAnchorsWithoutExtraFolders.count
-            return anchors == n ? "\(n) destinations on separate drives"
-                                : "\(n) destinations, \(anchors) on separate drives"
-        }
-        if n == 1 {
-            return "1 destination. A second separate drive is needed before a card can be called safe to clear"
-        }
-        return "\(n) destinations, not on separate drives"
-    }
-
     @ViewBuilder
     private var stagedSection: some View {
         if let notice = model.destinationsRemovedNotice {
@@ -158,7 +125,7 @@ struct DestinationsRail: View {
             // Empty means invitation — and the safety sentence stays: it is
             // the one line a first-time operator must read.
             RailDropSlot(title: "Drop drives here",
-                         subtitle: "Two separate drives let Dumptruck tell you a card is safe to clear.",
+                         subtitle: "One drive works. Clearing a card requires two independent backups.",
                          tint: Semantics.destination)
         } else {
             let sameDrive = model.sameDriveDestinationPaths
@@ -169,7 +136,7 @@ struct DestinationsRail: View {
                     .transition(.scale.combined(with: .opacity))
             }
             if !sameDrive.isEmpty {
-                Label("Two of these are on the same drive, so they count as one copy.",
+                Label("Folders on the same volume can’t count as separate backups.",
                       systemImage: "exclamationmark.triangle.fill")
                     .font(Typo.safety)
                     .foregroundStyle(Semantics.warningText)
@@ -440,10 +407,10 @@ struct DestinationCard: View {
                 Image(systemName: volume == nil ? "folder.fill" : "externaldrive.fill")
                     .foregroundStyle(Semantics.destinationText)
                 // Names in the system face; mono stays reserved for paths.
-                Text(model.endpointDisplayName(path))
+                Text(StartSummary.destinationName(path, in: model))
                     .font(.callout.weight(.medium))
-                    .lineLimit(1).truncationMode(.middle)
-                    .help(model.endpointDisplayName(path) + "\n" + path)
+                    .lineLimit(2).truncationMode(.middle)
+                    .help(path)
                 Spacer()
                 if let vol = volume, case let state = model.ejectState(vol), !state.oneClick {
                     Image(systemName: "lock.fill")
@@ -522,11 +489,11 @@ struct DestinationCard: View {
             if isExtraFolder, let vol = volume {
                 // Picked on purpose from the drive's menu: a quiet note, not
                 // a warning, and never a claim of a second copy.
-                Text("Extra folder on \(vol.name) · same drive, not a separate copy")
+                Text("Extra folder on \(vol.name) · same drive")
                     .font(Typo.safety)
                     .foregroundStyle(.secondary)
             } else if sharesDriveWithAnother {
-                Label("same drive as another destination", systemImage: "link")
+                Label("Same volume as another destination", systemImage: "link")
                     .font(Typo.safety)
                     .foregroundStyle(Semantics.warningText)
             }

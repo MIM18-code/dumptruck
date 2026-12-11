@@ -656,7 +656,7 @@ final class AppModel: ObservableObject {
         // 30s. statfs per volume is microseconds — polling is cheap.
         // Both timers run in common modes so they keep firing while a folder
         // picker, the Quit alert or a menu is open.
-        let volumeTimer = Timer(timeInterval: 30, repeats: true) { _ in
+        let volumeTimer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshVolumes()
                 // An app left open for days still hears about a release:
@@ -670,7 +670,7 @@ final class AppModel: ObservableObject {
         // Throughput must advance on wall-clock time, not only when progress
         // events happen. This tick turns a stalled transfer into 0 B/s instead
         // of leaving the last healthy speed and ETA frozen indefinitely.
-        let tick = Timer(timeInterval: 1, repeats: true) { _ in
+        let tick = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.jobs.filter { $0.isRunning }.forEach { $0.sampleThroughput() }
@@ -962,6 +962,11 @@ final class AppModel: ObservableObject {
         let newValue = CardLabelRules.cleaned(typed)
         // The field shows what was typed until it is told otherwise.
         if newValue != typed { objectWillChange.send() }
+        // After promotion the batch row owns the name. A control-socket
+        // edit must reach it now, just like a keystroke in Review Batch.
+        if let row = promotedSource, row.customLabel != newValue {
+            batchStagingModel.updateLabel(id: row.id, newLabel: newValue, appModel: self)
+        }
         guard newValue != label else { return }
         if let staged = stagedRetryPlan, staged.cardLabel != newValue {
             dropStagedRetry(because: "the card name changed")
@@ -971,6 +976,22 @@ final class AppModel: ObservableObject {
         // Whatever Start said about the old name no longer applies, and the
         // bench footer re-derives the live reason (Joshua, 2026-09-28).
         lastSetupError = nil
+    }
+
+    /// The first card keeps its live assignment while it is in the batch.
+    /// Only its batch row should present a name field or a Start action.
+    var promotedSource: BatchSourceCandidate? {
+        guard let src = sourcePath else { return nil }
+        return batchStagingModel.candidates.first { $0.path == src }
+    }
+
+    /// Move a typed name into the row once, with the identity it was
+    /// typed for. A different card at this mount must get its own name.
+    func seedPromotedSource(_ row: BatchSourceCandidate) {
+        guard row.path == sourcePath, labelEditedByUser,
+              let stagedSourceFileID, stagedSourceFileID == Self.fileID(row.path) else { return }
+        row.customLabel = label
+        row.promotedFileID = stagedSourceFileID
     }
 
     /// The bench's Re-read Card button. Any write to a staged card retires its
@@ -1152,14 +1173,9 @@ final class AppModel: ObservableObject {
         if job.destinationCheckPending != pending { job.destinationCheckPending = pending }
         objectWillChange.send()
         updateDockTile()
-        if destinationWatchersReady(for: job), isCurrentSourceVerdict(job),
-           pendingDestinationNotifications.remove(jobID) != nil {
-            notify(job: job)
-        } else if destinationWatchersReady(for: job),
-                  pendingDestinationNotifications.remove(jobID) != nil {
-            // Settled but no longer current: the completion still goes out.
-            dispatchWebhookNotification(for: job, withheldSafe: true)
-        }
+        guard !pending, pendingDestinationNotifications.remove(jobID) != nil else { return }
+        notify(job: job)
+        settleAllDoneIfIdle()
     }
 
     /// True once every lane watcher for the job holds its baseline. The
@@ -1247,13 +1263,14 @@ final class AppModel: ObservableObject {
     }
 
     private func stopJobDestinationMonitoring(_ jobID: UUID) {
-        if pendingDestinationNotifications.remove(jobID) != nil,
-           let job = jobs.first(where: { $0.id == jobID }) {
-            // The fresh SAFE claim is withheld, but the completion still goes
-            // out. Webhook only: the caller already speaks for VoiceOver.
-            dispatchWebhookNotification(for: job, withheldSafe: true)
+        let wasPending = pendingDestinationNotifications.remove(jobID) != nil
+        if wasPending, let job = jobs.first(where: { $0.id == jobID }) {
+            // The caller speaks for VoiceOver. Deliver one neutral
+            // completion without a fresh clearance claim or eject action.
+            notifyWithheld(job: job, speak: false)
         }
         jobs.first(where: { $0.id == jobID })?.destinationCheckPending = false
+        if wasPending { settleAllDoneIfIdle() }
         guard let monitors = jobDestinationMonitors.removeValue(forKey: jobID) else { return }
         for m in monitors { m.stop() }
     }
@@ -2241,6 +2258,15 @@ final class AppModel: ObservableObject {
             if lastSetupError == nil {
                 lastSetupError = "This job's saved settings can't be reused. Pick the card and destinations again and press Start."
             }
+            return false
+        }
+        // Staging a retry restores its original folders. Do not silently
+        // retarget cards already reviewed, or run this source as a batch job.
+        if startRunsBatch,
+           destinationPaths != plan.rawRoots || exactDestinationRoots != plan.exactRoots
+            || destinationFolderRelativePath != plan.mirroredFolder
+            || batchStagingModel.candidates.contains(where: { pathsOverlap($0.path, plan.src) }) {
+            lastSetupError = "Start or clear the batch before staging this retry. It uses the same source or different destination folders."
             return false
         }
         if let busy = jobs.first(where: { other in
@@ -3268,7 +3294,8 @@ final class AppModel: ObservableObject {
                       // common with a historical run. Nil prevents any old
                       // completion from authorizing a newly mounted card.
                       sourceAssignmentID: nil, id: record.id,
-                      runID: record.runID, createdDate: record.createdDate)
+                      runID: record.runID, createdDate: record.createdDate,
+                      destinationWithdrawal: record.recordedWithdrawal)
         job.markRestoredFromJournal()
         // The interrupted marker must survive LATER relaunches too: once the
         // recovered record persists as terminal-failed, the next restore no
@@ -3291,6 +3318,7 @@ final class AppModel: ObservableObject {
         job.fullyVerified = interrupted ? false : record.fullyVerified
         job.safeToWipe = interrupted ? false : record.safeToWipe
         job.physicalDevices = record.physicalDevices
+        job.copiesOnSourceDisk = record.copiesOnSourceDisk ?? 0
         job.mediaFlushConfirmed = record.mediaFlushConfirmed
         job.sourceReadCount = record.sourceReadCount
         job.wipeBlockers = record.wipeBlockers
@@ -3352,6 +3380,19 @@ final class AppModel: ObservableObject {
             }
         }
         return job
+    }
+
+    /// History preserves the dated result. A live surface must not offer
+    /// clearance until the same checks that permit eject pass.
+    func liveClearanceNote(for job: Job) -> String? {
+        guard job.verdict == .safeToWipe, !job.restoredFromJournal,
+              job.destinationAuthorityWithdrawn == nil else { return nil }
+        if job.destinationCheckPending { return VerdictBadge.checkingLine }
+        if isCurrentSourceVerdict(job) { return nil }
+        if sourcePath == job.sourcePath, sourceChangedSinceVerification {
+            return "Card changed. Offload again to include new files."
+        }
+        return "This result no longer covers the current card. Keep the card."
     }
 
     /// Whether a settled job is still authoritative for the card currently
@@ -3484,14 +3525,6 @@ final class AppModel: ObservableObject {
         if startRunsBatch {
             // Everything staged starts on one click: the card on the bench
             // when it is its own card, then the batch.
-            // A name typed on the bench for a card that joined the batch
-            // is the name it copies under.
-            let typed = label.trimmingCharacters(in: .whitespacesAndNewlines)
-            if labelEditedByUser, !typed.isEmpty, let src = sourcePath,
-               let candidate = batchStagingModel.candidates.first(where: { $0.path == src }),
-               candidate.customLabel != typed {
-                batchStagingModel.updateLabel(id: candidate.id, newLabel: typed, appModel: self)
-            }
             // What kept the bench card back must outlive the batch's own
             // success, which clears the explanation.
             var benchProblem: String?
@@ -3867,15 +3900,9 @@ final class AppModel: ObservableObject {
         job.savedAsPaths.removeAll()
         job.verifiedFileIdentities.removeAll()
         objectWillChange.send()  // re-gate the Start button + eject locks NOW
-        playSound(for: job)
-        switch job.verdict {
-        case .safeToWipe: Haptics.verdictSuccess()
-        case .verifiedKeepCard where !job.verifiedNeedsAttention: Haptics.verdictSuccess()
-        case .failed where !job.stopRequested: Haptics.verdictFailure()
-        case .running, .failed, .unverified, .verifiedKeepCard: break
-        }
-        if job.verdict == .safeToWipe, !destinationWatchersReady(for: job),
-           jobDestinationMonitors[job.id] != nil {
+        // Even a fast check posts its completion back to the main actor.
+        // Let that one path release all the success cues together.
+        if job.verdict == .safeToWipe, jobDestinationMonitors[job.id] != nil {
             pendingDestinationNotifications.insert(job.id)
         } else { notify(job: job) }
         refreshNotificationStatus()
@@ -4484,9 +4511,14 @@ final class AppModel: ObservableObject {
     static func routeSourceDrop(_ rawPaths: [String],
                                 staged: String?,
                                 pendingBatch: [String],
-                                stagedAlreadyRan: Bool = false) -> SourceDropRoute? {
+                                stagedAlreadyRan: Bool = false,
+                                retryStaged: Bool = false) -> SourceDropRoute? {
         let dropped = standardizedDropPaths(rawPaths)
         guard !dropped.isEmpty else { return nil }
+        // Keep the retry on the bench. Its pinned folders and verification
+        // flags have to go through currentEnginePlanForRetry, even if the
+        // only other card arrived in a single click.
+        if retryStaged { return .batch(standardizedDropPaths(pendingBatch + dropped)) }
         if dropped.count == 1, pendingBatch.isEmpty,
            staged == nil || staged == dropped[0] || stagedAlreadyRan {
             return .assign(dropped[0])
@@ -4507,6 +4539,18 @@ final class AppModel: ObservableObject {
         return jobs.contains { $0.sourcePath == src && $0.verdictIsFresh(for: session) }
     }
 
+    /// A retry cannot double as an ordinary batch card. Check before
+    /// changing roles, removing a wider selection or staging picked files.
+    func retryConflict(with sources: [String]) -> String? {
+        guard let plan = stagedRetryPlan else { return nil }
+        if sources.contains(where: { path in
+            pathsOverlap(path, plan.src) || plan.rawRoots.contains { pathsOverlap(path, $0) }
+        }) {
+            return "Start or remove the retry for \(plan.cardLabel) before using its source or destinations here."
+        }
+        return nil
+    }
+
     /// A drop on the sources rail, any count. Returns false with
     /// lastSetupError set when an item cannot be a source at all; the card
     /// already on the rail is untouched either way and stays staged until
@@ -4514,6 +4558,10 @@ final class AppModel: ObservableObject {
     /// cancelled sheet loses nothing.
     @discardableResult
     func stageDroppedSources(_ rawPaths: [String]) -> SourceDropRoute? {
+        if let reason = retryConflict(with: rawPaths) {
+            lastSetupError = reason
+            return nil
+        }
         let split: (ordered: [String], stagedSet: String?)
         do {
             split = try Self.splitDroppedPaths(rawPaths)
@@ -4546,7 +4594,7 @@ final class AppModel: ObservableObject {
             ordered,
             staged: sourcePath.flatMap { narrowed.contains($0) ? nil : $0 },
             pendingBatch: batchStagingModel.candidates.map(\.path).filter { !narrowed.contains($0) },
-            stagedAlreadyRan: stagedSourceAlreadyRan) else {
+            stagedAlreadyRan: stagedSourceAlreadyRan, retryStaged: stagedRetryPlan != nil) else {
             discardStagedSet()
             return nil
         }
@@ -4574,7 +4622,9 @@ final class AppModel: ObservableObject {
             if let src = sourcePath, narrowed.contains(src) { clearSource() }
             // The cards collect in the rail's batch list; the window stays
             // where it is so the next drag works (see openBatchWindow).
-            stageBatchSources(paths: paths, openWindow: false)
+            let pending = Set(batchStagingModel.candidates.map(\.path))
+            stageBatchSources(paths: paths.filter { !pending.contains($0) || ordered.contains($0) },
+                              openWindow: false)
             return route
         }
     }
@@ -4583,7 +4633,8 @@ final class AppModel: ObservableObject {
     /// sit inside leave the list, so the picks replace them there too.
     func removeCandidatesNarrowed(byDropped rawPaths: [String]) {
         let narrowed = Self.sourcesNarrowed(byPicked: Self.droppedFiles(rawPaths),
-                                            among: batchStagingModel.candidates.map(\.path))
+                                            among: stagedSourcePaths)
+        if let src = sourcePath, narrowed.contains(src) { clearSource() }
         for candidate in batchStagingModel.candidates where narrowed.contains(candidate.path) {
             batchStagingModel.removeCandidate(id: candidate.id, appModel: self)
             releaseLooseSourceIfUnused(candidate.path)
@@ -5482,11 +5533,15 @@ final class AppModel: ObservableObject {
             // silently defaulting either field could overstate safety
             // (round-15 PR review finding 2).
             guard let safe = obj["safe_to_wipe_source"] as? Bool,
+                  // An older engine can report SAFE for a folder. Only
+                  // accept a clearance claim with explicit whole-card scope.
+                  !safe || obj["source_scope"] as? String == "whole_volume",
                   let blockers = obj["safe_to_wipe_blockers"] as? [String],
                   job.acceptAttestation(safe: safe, blockers: blockers) else {
                 return false
             }
             job.physicalDevices = obj["distinct_physical_devices"] as? Int ?? 0
+            job.copiesOnSourceDisk = obj["copies_on_source_disk"] as? Int ?? 0
             job.mediaFlushConfirmed = obj["full_flush_before_close"] as? Bool
             job.sourceReadCount = obj["source_read_count"] as? Int
             job.trustedPrior = obj["files_trusted_from_prior_generations"] as? Int ?? 0
@@ -5567,7 +5622,7 @@ final class AppModel: ObservableObject {
     /// instead of leaving a finished job silent (tester feedback, 2026-11-03).
     func refreshNotificationStatus() {
         guard Bundle.main.bundleIdentifier != nil else { return }
-        UNUserNotificationCenter.current().getNotificationSettings { settings in
+        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
             let denied = settings.authorizationStatus == .denied
             Task { @MainActor [weak self] in
                 if self?.notificationsOff != denied { self?.notificationsOff = denied }
@@ -5583,9 +5638,9 @@ final class AppModel: ObservableObject {
               UserDefaults.standard.object(forKey: Pref.notifyOnCompletion) == nil
                 || UserDefaults.standard.bool(forKey: Pref.notifyOnCompletion) else { return }
         let center = UNUserNotificationCenter.current()
-        center.getNotificationSettings { settings in
+        center.getNotificationSettings { [weak self] settings in
             guard settings.authorizationStatus == .notDetermined else { return }
-            center.requestAuthorization(options: [.alert, .sound]) { _, _ in
+            center.requestAuthorization(options: [.alert, .sound]) { [weak self] _, _ in
                 Task { @MainActor [weak self] in self?.refreshNotificationStatus() }
             }
         }
@@ -5627,7 +5682,8 @@ final class AppModel: ObservableObject {
     /// Queued jobs count as running, so a one-at-a-time batch stays open
     /// until its last card settles or is removed from the queue.
     func settleAllDoneIfIdle() {
-        guard !jobs.contains(where: { $0.isRunning }) else { return }
+        guard !finishedSinceIdle.isEmpty, pendingDestinationNotifications.isEmpty,
+              !jobs.contains(where: { $0.isRunning }) else { return }
         let finished = jobs.filter { finishedSinceIdle.contains($0.id) }
         finishedSinceIdle = []
         allDoneJobIDs = Set(finished.map(\.id))
@@ -5653,14 +5709,36 @@ final class AppModel: ObservableObject {
         UNUserNotificationCenter.current().add(request)
     }
 
+    private func notifyWithheld(job: Job, speak: Bool) {
+        let message = "Keep the card. Check the copies before clearing it."
+        if speak { announce("\(job.label): \(message)") }
+        // A pending check that ends without a verdict needs a cue, but
+        // the success chime would imply that the check passed.
+        Haptics.level()
+        if UserDefaults.standard.bool(forKey: Pref.soundEffects) {
+            lastVerdictSoundUptime = ProcessInfo.processInfo.systemUptime
+            activeSound = NSSound(named: "Tink")
+            activeSound?.volume = 0.35
+            activeSound?.play()
+        }
+        dispatchWebhookNotification(for: job, withheldSafe: true)
+        postCompletionBanner(for: job, keepCardMessage: message)
+    }
+
     private func notify(job: Job) {
         // Completion channels must not send a fresh SAFE claim after the
         // destination check refused current authority, including webhooks.
         // VoiceOver is the same claim out loud, so it waits here too.
         if job.verdict == .safeToWipe, !isCurrentSourceVerdict(job) {
-            announce("\(job.label): verified. Keep the card for now.")
-            dispatchWebhookNotification(for: job, withheldSafe: true)
+            notifyWithheld(job: job, speak: true)
             return
+        }
+        playSound(for: job)
+        switch job.verdict {
+        case .safeToWipe: Haptics.verdictSuccess()
+        case .verifiedKeepCard where !job.verifiedNeedsAttention: Haptics.verdictSuccess()
+        case .failed where !job.stopRequested: Haptics.verdictFailure()
+        case .running, .failed, .unverified, .verifiedKeepCard: break
         }
         announce(job.spokenResult)
         // Auto-eject only on the strongest outcome, never on anything lesser.
@@ -5668,9 +5746,13 @@ final class AppModel: ObservableObject {
            job.verdict == .safeToWipe,
            let vol = volumes.first(where: { $0.path == job.sourcePath }),
            canEject(vol) {
-            eject(vol)
+            eject(vol, approval: .currentSource(job.id))
         }
         dispatchWebhookNotification(for: job)
+        postCompletionBanner(for: job)
+    }
+
+    private func postCompletionBanner(for job: Job, keepCardMessage: String? = nil) {
         // A Stop the operator pressed a moment ago needs no time-sensitive
         // "FAILED — DO NOT WIPE" banner. The webhook above still reports it:
         // someone watching remotely did not press Stop (Joshua, 2026-09-28).
@@ -5681,7 +5763,8 @@ final class AppModel: ObservableObject {
         let content = UNMutableNotificationContent()
         content.title = "Dumptruck: \(job.label)"
         let hasReport = job.reportPath != nil
-        switch job.verdict {
+        let bannerVerdict: Job.Verdict = keepCardMessage == nil ? job.verdict : .verifiedKeepCard
+        switch bannerVerdict {
         case .safeToWipe:
             content.body = job.verdict.displayLine
             content.categoryIdentifier = hasReport
@@ -5690,7 +5773,7 @@ final class AppModel: ObservableObject {
         // Bodies come from Verdict.displayLine — the one shared mapping
         // (agy audit HIGH 3; Kimi F15).
         case .verifiedKeepCard:
-            content.body = job.verdictLine
+            content.body = keepCardMessage ?? job.verdictLine
             content.categoryIdentifier = hasReport
                 ? CompletionNotification.reportCategory
                 : CompletionNotification.noReportCategory
@@ -5717,7 +5800,7 @@ final class AppModel: ObservableObject {
             userInfo[CompletionNotification.reportPathKey] = reportPath
         }
         content.userInfo = userInfo
-        // One sound per completion. With the truck effects on, finalize
+        // One sound per completion. With the truck effects on, notify
         // already played the done or failure clip, and the system chime on
         // top of it was a second sound for the same event. With them off,
         // the system sound is the only audible cue, and macOS lets the
@@ -5731,7 +5814,7 @@ final class AppModel: ObservableObject {
         let request = UNNotificationRequest(
             identifier: job.id.uuidString, content: content, trigger: nil)
         let jobID = job.id
-        let requiresCurrentSourceAuthority = job.verdict == .safeToWipe
+        let requiresCurrentSourceAuthority = bannerVerdict == .safeToWipe
         center.getNotificationSettings { settings in
             switch settings.authorizationStatus {
             case .notDetermined:
@@ -5903,7 +5986,7 @@ final class AppModel: ObservableObject {
                 lastEjectError = "Eject blocked: the source is in use or its verified state changed."
                 return
             }
-            eject(volume)
+            eject(volume, approval: .currentSource(job.id))
         default:
             break
         }
@@ -5965,7 +6048,10 @@ final class AppModel: ObservableObject {
     /// forced.
     func ejectDumpedCards(from control: UUID? = nil) {
         for volume in dumpedCardVolumes where canEject(volume) {
-            eject(volume, from: control)
+            guard let job = runsNewestFirst({
+                sourceReads($0.sourcePath, volume.path) && runReadThisMount($0, volume)
+            }).first else { continue }
+            eject(volume, from: control, approval: .currentSource(job.id))
         }
     }
 
@@ -5991,7 +6077,7 @@ final class AppModel: ObservableObject {
                 ?? "This card's result no longer covers it. Use its eject button on the rail."
             return
         }
-        eject(vol, from: control)
+        eject(vol, from: control, approval: .currentSource(job.id))
     }
 
     /// Earlier custody damage on a card folder this job writes again stays
@@ -6116,6 +6202,21 @@ final class AppModel: ObservableObject {
         case notOffloaded
         /// The job journal failed, so no verdict is durable.
         case journalUnavailable
+
+        /// A warning the operator accepted can cover only that warning
+        /// about that job. A new risk requires its own confirmation.
+        func matches(_ other: EjectHold) -> Bool {
+            guard job?.id == other.job?.id else { return false }
+            switch (self, other) {
+            case (.transferRunning(_, let a), .transferRunning(_, let b)),
+                 (.copiesUnverified(_, let a), .copiesUnverified(_, let b)),
+                 (.verifiedNotSafe(_, let a), .verifiedNotSafe(_, let b)): return a == b
+            case (.custodyDamaged, .custodyDamaged), (.verdictNotCurrent, .verdictNotCurrent),
+                 (.destinationCheckPending, .destinationCheckPending),
+                 (.notOffloaded, .notOffloaded), (.journalUnavailable, .journalUnavailable): return true
+            default: return false
+            }
+        }
 
         var job: Job? {
             switch self {
@@ -6255,10 +6356,19 @@ final class AppModel: ObservableObject {
         return (hold, hold == nil || ejectIsHarmless(given: hold))
     }
 
+    /// A queued request carries only the approval it received. Automatic
+    /// and bulk ejects must still have the same current SAFE job, even if
+    /// this volume would otherwise allow a one-click eject.
+    enum EjectApproval {
+        case currentSource(UUID)
+        case oneClick
+        case confirmed(EjectHold)
+    }
+
     /// `control` is the eject button that asked, if any; a refusal shows on
     /// that button. Callers without one (the CLI, auto-eject, notification
     /// actions) pass nil.
-    func eject(_ volume: Volume, from control: UUID? = nil) {
+    func eject(_ volume: Volume, from control: UUID? = nil, approval: EjectApproval = .oneClick) {
         guard !ejectingVolumePaths.contains(volume.path) else { return }
         lastEjectError = nil
         ejectRefusals[Self.ejectRefusalKey(volume)] = nil
@@ -6270,10 +6380,6 @@ final class AppModel: ObservableObject {
         // shares the disk, unmount only this one; the disk ejects with the
         // last of its volumes. Ejects run one at a time, so two siblings
         // ejected together ("Eject Verified Cards") never both just unmount.
-        // A transfer already holding the volume now means the caller forced
-        // this eject past it; any other transfer that starts while the
-        // request waits did not get that approval.
-        let approvedTransfer = Self.transferHoldJobID(ejectHold(volume))
         let identity = Self.mountIdentity(volume)
         let prior = ejectTail
         ejectTail = Task { [weak self] in
@@ -6298,7 +6404,7 @@ final class AppModel: ObservableObject {
             }
             // Last, with no suspension between this check and diskutil.
             if let refusal = self.queuedEjectRefusal(volume, identity: identity,
-                                                     approvedTransfer: approvedTransfer) {
+                                                     approval: approval) {
                 self.lastEjectError = "Eject failed for \(volume.name): \(refusal)"
                 // Only while that path is still mounted: a gone volume has
                 // no button, and a later mount there must not inherit this.
@@ -6311,11 +6417,6 @@ final class AppModel: ObservableObject {
             self.diskutilInFlightPaths.insert(volume.path)
             await self.runDiskutil(verb, on: volume)
         }
-    }
-
-    private static func transferHoldJobID(_ hold: EjectHold?) -> UUID? {
-        if case .transferRunning(let job, _) = hold { return job.id }
-        return nil
     }
 
     /// Which mount this is: when macOS attached its disk and the volume's
@@ -6333,14 +6434,29 @@ final class AppModel: ObservableObject {
     /// Checked right before diskutil runs, after any queued eject ahead of
     /// this one: the same mount must still be there, and only the transfer
     /// the caller forced past may still hold it.
-    func queuedEjectRefusal(_ volume: Volume, identity: String, approvedTransfer: UUID?) -> String? {
+    func queuedEjectRefusal(_ volume: Volume, identity: String, approval: EjectApproval) -> String? {
         guard let current = volumes.first(where: { $0.path == volume.path }),
               current.appearedAt == volume.appearedAt,
               Self.mountIdentity(current) == identity else {
             return "the volume changed before it could be ejected; nothing was ejected"
         }
-        if let holder = Self.transferHoldJobID(ejectHold(current)), holder != approvedTransfer {
-            return "a transfer started before it could be ejected; nothing was ejected"
+        let hold = ejectHold(current)
+        if let hold, case .confirmed(let approved) = approval, approved.matches(hold) {
+            return nil
+        }
+        if case .transferRunning = hold {
+            return "a transfer started before it could be ejected. Nothing was ejected."
+        }
+        switch approval {
+        case .currentSource(let id):
+            guard hold == nil, let job = jobs.first(where: { $0.id == id }),
+                  job.verdict == .safeToWipe, !job.destinationCheckPending,
+                  runReadThisMount(job, current), sourceReads(job.sourcePath, current.path),
+                  isCurrentSourceVerdict(job) else {
+                return "the verified result changed while waiting. Keep the card."
+            }
+        case .oneClick, .confirmed:
+            if let hold, !ejectIsHarmless(given: hold) { return hold.summary }
         }
         return nil
     }

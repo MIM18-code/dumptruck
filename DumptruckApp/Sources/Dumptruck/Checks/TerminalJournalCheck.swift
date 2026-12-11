@@ -99,6 +99,7 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
             let job = Job(label: "READS", sourcePath: "/tmp/reads-card",
                           destinations: ["/tmp/reads-a", "/tmp/reads-b"])
             var event: [String: Any] = ["event": "attestation", "safe_to_wipe_source": true,
+                                        "source_scope": "whole_volume",
                                         "safe_to_wipe_blockers": [] as [String],
                                         "distinct_physical_devices": 2]
             if let count { event["source_read_count"] = count }
@@ -120,11 +121,40 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
     }
 
     @MainActor
+    static func checkSourceScope() {
+        let job = Job(label: "DCIM", sourcePath: "/tmp/CARD/DCIM", destinations: ["/tmp/A", "/tmp/B"])
+        for scope in [nil, "folder", "picked_files", "unknown"] as [String?] {
+            var event: [String: Any] = ["event": "attestation", "safe_to_wipe_source": true,
+                                        "safe_to_wipe_blockers": [] as [String],
+                                        "distinct_physical_devices": 2]
+            if let scope { event["source_scope"] = scope }
+            require(!AppModel.apply(event: event, to: job), "a partial or unknown scope granted clearance")
+        }
+        let blocker = "selected folder: this run copied a folder, not a whole card"
+        require(AppModel.apply(event: ["event": "attestation", "safe_to_wipe_source": false,
+                                       "source_scope": "folder", "safe_to_wipe_blockers": [blocker],
+                                       "copies_on_source_disk": 1, "distinct_physical_devices": 1], to: job),
+                "the folder result was rejected")
+        job.phase = .done
+        job.fullyVerified = true
+        require(job.verdict == .verifiedKeepCard && job.isFolderOffload && !job.verifiedNeedsAttention
+                && job.verdictLine == Job.folderVerifiedLine && job.copiesOnSourceDisk == 1,
+                "a verified folder must keep the card without reporting damage")
+        require(Job.plainWipeBlocker(blocker) == "Only the selected folder was copied. Keep the card.",
+                "the folder reason did not identify the scope")
+        let record = JobJournalRecord(job: job, plan: nil)
+        require(HistoryExport.fields(for: record)[8] == Job.folderVerifiedLine
+                && HistoryExport.fields(for: record)[9] == "false" && record.copiesOnSourceDisk == 1,
+                "folder scope or source-disk count disappeared in history")
+    }
+
+    @MainActor
     static func run() throws {
         checkOverlapProgressNeverFalls()
         checkCappedJobDoneSaysHowManyMore()
         checkFileProblemLinesNameTheCause()
         checkSourceReadCountFromAttestation()
+        checkSourceScope()
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("dumptruck-terminal-journal-check-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -209,6 +239,7 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
                                        "errors": [], "warnings": []], to: job),
                 "job_done was rejected")
         require(AppModel.apply(event: ["event": "attestation", "safe_to_wipe_source": true,
+                                       "source_scope": "whole_volume",
                                        "safe_to_wipe_blockers": [],
                                        "distinct_physical_devices": 2,
                                        "files_trusted_from_prior_generations": 0], to: job),

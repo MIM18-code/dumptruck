@@ -9,7 +9,7 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
 }
 
     @MainActor
-    static func run() throws {
+    static func run() async throws {
         let refusal = Data("""
         {"protocol":3,"error":"source traversal failed at /CARD/LOCKED_FOOTAGE: Permission denied"}
         """.utf8)
@@ -353,6 +353,50 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
             fatalError("loadEvidence failed: \(error)")
         }
 
+        // The worker gets immutable values. Changing the Job while its
+        // request is outstanding must invalidate the old sheet result.
+        let worker = JobEvidenceWorker()
+        let request = JobEvidenceRequest(job)
+        job.receiptPath = receiptURL.path
+        let loaded = try await worker.load(request)
+        require(loaded.request != JobEvidenceRequest(job), "a late receipt did not invalidate the load")
+        require(loaded.request.receiptPath == nil, "the background worker observed a live Job edit")
+        require(loaded.availablePaths.contains(dest1), "existing destination marked unavailable")
+        require(loaded.manifests == job.manifestPaths, "the sheet lost an authorized manifest")
+        let loadedFiles = try loaded.result.get().files
+        require(loadedFiles == evidence.files, "the async loader changed the receipt contents")
+        job.receiptPath = nil
+
+        let order = [KeyPathComparator(\FileChecksumRecord.size, order: .reverse)]
+        let all = ChecksumQuery(loadID: loaded.id, search: "", outcome: "all", order: order)
+        let original = try await worker.rows(loadedFiles, matching: all, previous: nil)
+        require(original.shown.map(\.size) == [2097152, 1048576, 0], "descending sort failed")
+        let search = ChecksumQuery(loadID: loaded.id, search: "BA7816", outcome: "verified", order: order)
+        let filtered = try await worker.rows(loadedFiles, matching: search, previous: original)
+        require(filtered.shown == [file0], "case-insensitive secondary hash search failed")
+        let clipboard = try await worker.clipboard(filtered)
+        require(clipboard.count == 3 && clipboard.text.hasPrefix("0123456789abcdef  CLIPS/A001_C002.mov\n")
+                    && clipboard.text.hasSuffix("efcdab8967452301  AUDIO/A001_S001.wav"),
+                "Copy All did not retain the full sorted receipt after filtering")
+
+        let failed = ChecksumQuery(loadID: UUID(), search: "CLIPS", outcome: "failed", order: order)
+        let laterFiles = ["unknown", "conflict", "verified"].map {
+            FileChecksumRecord(path: "clips/\($0)", size: 10, outcome: $0)
+        }
+        let later = try await worker.rows(laterFiles, matching: failed, previous: filtered)
+        require(later.shown.map(\.outcome) == ["conflict", "unknown"],
+                "the new load reused stale rows, lost failed outcomes or ignored the path tiebreaker")
+
+        // Cancel before the actor call, without racing a tiny receipt read.
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await worker.load(request)
+        }
+        do {
+            _ = try await cancelled.value
+            fatalError("a dismissed sheet still received a receipt")
+        } catch is CancellationError {}
+
         // 10. Missing Receipt visible failure
         let missingJob = Job(label: "NON_EXISTENT_CARD", sourcePath: "/source", destinations: ["/Volumes/NON_EXISTENT"])
         let missingRes = JobEvidenceParser.loadEvidence(for: missingJob)
@@ -389,6 +433,25 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
         if case let .failure(error) = JobEvidenceParser.loadEvidence(for: ejectedJob) {
             fatalError("local library receipt did not load: \(error)")
         }
+        // A shared Reports link is never itself a trusted receipt path.
+        // Its presence must not mask an exact, validated local sibling.
+        let sharedReports = root.appendingPathComponent("SharedReports")
+        let linkedReports = root.appendingPathComponent("DEST2/Reports")
+        try FileManager.default.createDirectory(at: sharedReports.appendingPathComponent("CARD_A"),
+                                                withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: linkedReports, withDestinationURL: sharedReports)
+        let linkedReceipt = linkedReports.appendingPathComponent("CARD_A/\(localReceipt.lastPathComponent)")
+        try Data("bad receipt".utf8).write(to: sharedReports.appendingPathComponent("CARD_A/\(localReceipt.lastPathComponent)"))
+        ejectedJob.receiptPath = linkedReceipt.path
+        require(JobEvidenceParser.findReceiptURL(for: ejectedJob)?.path == EnginePathSpelling.appSpelling(localReceipt.path),
+                "a linked Reports folder masked the local receipt")
+        let fallback = try await worker.load(JobEvidenceRequest(ejectedJob))
+        let localFiles = try fallback.result.get().files
+        require(localFiles == evidence.files, "background lookup followed the linked Reports folder")
+        try FileManager.default.removeItem(at: localReceipt)
+        require(JobEvidenceParser.findReceiptURL(for: ejectedJob) == nil,
+                "a linked receipt was exposed after the local copy disappeared")
+        try FileManager.default.removeItem(at: linkedReports)
         if let priorHome { setenv("DUMPTRUCK_HOME", priorHome, 1) } else { unsetenv("DUMPTRUCK_HOME") }
 
         // 11. Destination equality is set equality, never a prefix/overlap

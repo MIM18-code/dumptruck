@@ -105,10 +105,25 @@ def _open_regular_fd(path, dir_fd=None):
     return fd
 
 
-def _same_file_identity(left, right):
-    fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
-    return all(getattr(left, field, None) == getattr(right, field, None)
-               for field in fields)
+def file_identity(st):
+    """Identity and change markers for a single regular file, excluding atime."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _check_binding(pins, leaf_parent_fd, leaf_name, post):
+    # An open directory can outlive its name. Check the full path back to
+    # the pinned root, including the leaf's identity and change markers.
+    for parent_fd, name, child_fd in pins:
+        current = os.lstat(name, dir_fd=parent_fd)
+        child = os.fstat(child_fd)
+        if ((current.st_dev, current.st_ino) != (child.st_dev, child.st_ino)
+                or not stat_mod.S_ISDIR(current.st_mode)):
+            raise OSError(errno.EAGAIN, "directory changed while its file was read")
+    if leaf_parent_fd is not None:
+        current = os.lstat(leaf_name, dir_fd=leaf_parent_fd)
+        if (not stat_mod.S_ISREG(current.st_mode)
+                or file_identity(current) != file_identity(post)):
+            raise OSError(errno.EAGAIN, "file changed while its checksum was read")
 
 
 def _hash_open_fd(fd, formats, chunk_size=CHUNK_SIZE, fd_setup=None,
@@ -149,35 +164,17 @@ def _hash_open_fd(fd, formats, chunk_size=CHUNK_SIZE, fd_setup=None,
         # Capture this while fdopen still owns a live descriptor; the
         # context manager closes it immediately after leaving the block.
         post = os.fstat(f.fileno())
-    try:
-        if not _same_file_identity(pre, post):
-            raise OSError(errno.EAGAIN,
-                          "file changed while its checksum was being read")
-        # A directory component can be renamed and replaced while its open fd
-        # still points at the old tree.  Check every canonical name against
-        # the descriptor we actually traversed, plus the leaf name.
-        for parent_fd, name, child_fd in pins:
-            current = os.lstat(name, dir_fd=parent_fd)
-            child = os.fstat(child_fd)
-            if ((current.st_dev, current.st_ino) != (child.st_dev, child.st_ino)
-                    or not stat_mod.S_ISDIR(current.st_mode)):
-                raise OSError(errno.EAGAIN,
-                              "directory changed while its file was read")
-        if leaf_parent_fd is not None:
-            current = os.lstat(leaf_name, dir_fd=leaf_parent_fd)
-            if ((current.st_dev, current.st_ino) != (post.st_dev, post.st_ino)
-                    or not stat_mod.S_ISREG(current.st_mode)):
-                raise OSError(errno.EAGAIN,
-                              "file name changed while its checksum was read")
-    except BaseException:
-        raise
-    return {fmt: h.hexdigest() for fmt, h in hashers.items()}, setup_ok
+    identity = file_identity(post)
+    if file_identity(pre) != identity:
+        raise OSError(errno.EAGAIN, "file changed while its checksum was being read")
+    _check_binding(pins, leaf_parent_fd, leaf_name, post)
+    return {fmt: h.hexdigest() for fmt, h in hashers.items()}, setup_ok, identity
 
 
 def hash_file_with_status(path, formats, chunk_size=CHUNK_SIZE, fd_setup=None):
     """Return ``(hashes, fd_setup_succeeded)`` for a path-based read."""
     fd = _open_regular_fd(path)
-    return _hash_open_fd(fd, formats, chunk_size=chunk_size, fd_setup=fd_setup)
+    return _hash_open_fd(fd, formats, chunk_size=chunk_size, fd_setup=fd_setup)[:2]
 
 
 def _open_relative_regular(root_fd, rel_path):
@@ -219,19 +216,35 @@ def _open_relative_regular(root_fd, rel_path):
         raise
 
 
+def file_identity_at(root_fd, rel_path):
+    """Recheck a manifest name absent from the listing, without reading data."""
+    leaf, owned, pins, parent_fd, leaf_name = _open_relative_regular(root_fd, rel_path)
+    try:
+        post = os.fstat(leaf)
+        _check_binding(pins, parent_fd, leaf_name, post)
+        return file_identity(post)
+    finally:
+        for fd in (leaf, *reversed(owned)):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def hash_file_at(root_fd, rel_path, formats, chunk_size=CHUNK_SIZE,
-                 fd_setup=None):
+                 fd_setup=None, *, with_identity=False):
     """Hash a regular file relative to a pinned directory descriptor.
 
     No intermediate component follows a symlink, and identity is checked
     before/after the streaming read. Returns ``(hashes, fd_setup_succeeded)``.
+    With ``with_identity``, also return the verified descriptor's identity.
     """
-    leaf, owned, pins, parent_fd, leaf_name = _open_relative_regular(root_fd,
-                                                                       rel_path)
+    leaf, owned, pins, parent_fd, leaf_name = _open_relative_regular(root_fd, rel_path)
     try:
-        return _hash_open_fd(leaf, formats, chunk_size=chunk_size,
-                             fd_setup=fd_setup, pins=pins,
-                             leaf_parent_fd=parent_fd, leaf_name=leaf_name)
+        result = _hash_open_fd(leaf, formats, chunk_size=chunk_size,
+                               fd_setup=fd_setup, pins=pins,
+                               leaf_parent_fd=parent_fd, leaf_name=leaf_name)
+        return result if with_identity else result[:2]
     finally:
         # _hash_open_fd's fdopen closes leaf on normal/error paths. The
         # traversal descriptors are owned by this function.

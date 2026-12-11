@@ -17,6 +17,7 @@ import time
 import unicodedata
 import xml.etree.ElementTree as ET
 from types import SimpleNamespace
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HERE)
@@ -142,6 +143,10 @@ def scenario_refused_drive_left_as_found(base):
 
         def describe101(fd):
             vol = real_describe101(fd)
+            # The engine now checks the pinned source before it creates
+            # either destination. Only fake the two destination volumes.
+            if os.path.samestat(os.fstat(fd), real_stat101(src_pool)):
+                return vol
             n = containers[1] if os.fstat(fd).st_ino == real_stat101(second).st_ino \
                 else containers[0]
             return vol and (vol[0], "apfs", vol[2], f"/dev/disk{n}s1")
@@ -371,6 +376,128 @@ def scenario_read_only_destination_named(base):
           os.listdir(rw) == [], str(os.listdir(rw)))
 
 
+def scenario_scope_and_last_seal(base):
+    """[103] Only a complete volume with both copies still there can clear."""
+    print("[103] source scope and destination checks after the last checksum write")
+    src = os.path.join(base, "CARD103")
+    first, second = (os.path.join(base, name) for name in ("D103A", "D103B"))
+    os.mkdir(first)
+    os.mkdir(second)
+    make_card(src, {"DCIM/A.mov": 1024, "PRIVATE/B.mov": 128})
+    dests = [first, second]
+
+    def stores(path):
+        return frozenset({next((d for d in dests if path.startswith(d + os.sep)), src)})
+
+    # Exercise the engine's actual comparison of the mount and source pins.
+    with patch.object(engine.macio, "physical_stores", stores), \
+            patch.object(engine.macio, "describe_volume", return_value=(src, "apfs", True, "")), \
+            patch.object(os.path, "ismount", side_effect=lambda path: path == src):
+        folder = engine.offload(os.path.join(src, "DCIM"), dests, label="FOLDER103")
+        partial = folder.attestation()
+        check("a folder verifies on two independent drives without clearing its card",
+              folder.fully_verified and partial["distinct_physical_devices"] == 2
+              and not partial["safe_to_wipe_source"] and partial["source_scope"] == "folder"
+              and len(partial["safe_to_wipe_blockers"]) == 1
+              and partial["safe_to_wipe_blockers"][0].startswith("selected folder:")
+              and all(not os.path.exists(os.path.join(d, "FOLDER103/PRIVATE")) for d in dests),
+              str(partial))
+        picked = engine.offload(src, dests, label="PICK103", selection=["DCIM/A.mov"])
+        att = picked.attestation()
+        check("selection alone blocks clearing even at a mounted root",
+              picked.fully_verified and not att["safe_to_wipe_source"]
+              and att["source_scope"] == "picked_files"
+              and att["safe_to_wipe_blockers"][0].startswith("picked files:"), str(att))
+        whole = engine.offload(src, dests, label="WHOLE103")
+        att = whole.attestation()
+        check("copying the mounted root includes the other folder and permits clearance",
+              whole.fully_verified and att["safe_to_wipe_source"]
+              and att["source_scope"] == "whole_volume" and att["copies_on_source_disk"] == 0
+              and all(os.path.isfile(os.path.join(d, "WHOLE103/PRIVATE/B.mov")) for d in dests),
+              str(att))
+        if engine.macio.IS_MACOS:
+            with patch.object(engine.macio, "describe_volume", return_value=None):
+                unknown = engine.offload(src, dests, label="UNKNOWN103").attestation()
+            check("unknown mount identity never grants clearance",
+                  not unknown["safe_to_wipe_source"] and unknown["source_scope"] == "folder")
+
+        # Simulate an inode change on rename and a discrepancy at the
+        # committed name. Re-read only when necessary, before file_done.
+        real_stat = engine._stat_identity
+        real_cold = engine._cold_hash
+
+        def renumbered(name, leaf):
+            ident = real_stat(name, leaf)
+            if ident is not None and name == "A.mov":
+                return dict(ident, ino=ident["ino"] + 1)
+            return ident
+
+        for mismatch in (False, True):
+            rechecks = []
+            def cold(name, *args, **kwargs):
+                digest = real_cold(name, *args, **kwargs)
+                if name == "A.mov":
+                    rechecks.append(callable(kwargs.get("progress")))
+                    if mismatch:
+                        return "bad"
+                return digest
+
+            with patch.object(engine, "_stat_identity", renumbered), patch.object(engine, "_cold_hash", cold):
+                result = engine.offload(src, dests, label="RENUMBER103" + str(int(mismatch)),
+                                        source_reread=False)
+            a = next(f for f in result.files if f.rel_path == "DCIM/A.mov")
+            check(f"renumbered copy rechecked once per drive with progress (mismatch={mismatch})",
+                  rechecks == [True, True] and result.ok != mismatch
+                  and len(a.dest_identity) == (0 if mismatch else 2)
+                  and set(a.dest_status.values()) == ({"failed"} if mismatch else {"verified"}),
+                  f"{rechecks} {a.dest_status} {result.errors}")
+
+        write_legacy = mhl.write_mhl_v11
+        for change in ("removed", "rewritten", "replaced", "root", "custody"):
+            label = "LATE103_" + change
+            cr1, cr2 = [os.path.join(d, label) for d in dests]
+            victim = os.path.join(cr1, "DCIM/A.mov")
+
+            def change_first_during_last(cr, *args, **kwargs):
+                if cr == cr2:
+                    if change == "removed":
+                        os.unlink(victim)
+                    elif change in ("rewritten", "replaced"):
+                        before = os.stat(victim)
+                        if change == "replaced":
+                            os.rename(victim, victim + ".old")
+                        with open(victim, "wb") as f:
+                            f.write(os.urandom(before.st_size))
+                        os.utime(victim, ns=(before.st_atime_ns, before.st_mtime_ns))
+                    else:
+                        path = cr1 if change == "root" else os.path.join(cr1, mhl.ASCMHL_DIR)
+                        os.rename(path, path + ".old")
+                        os.mkdir(path)
+                return write_legacy(cr, *args, **kwargs)
+
+            with patch.object(mhl, "write_mhl_v11", change_first_during_last):
+                res = engine.offload(src, dests, label=label, source_reread=False)
+            att = res.attestation()
+            _, receipt = report.build_report(res, att, SimpleNamespace(format_name="Generic"), {})
+            row = next(f for f in receipt["files"] if f["path"] == "DCIM/A.mov")
+            check(f"last manifest catches a late change on the first drive ({change})",
+                  not res.ok and not res.fully_verified and not att["safe_to_wipe_source"]
+                  and not receipt["attestation"]["safe_to_wipe_source"]
+                  and row["status"][cr2] == "verified"
+                  and (change == "custody" or (row["status"][cr1] == "failed"
+                                               and att["distinct_physical_devices"] == 1))
+                  and not any(p.startswith(cr1 + os.sep) for p in res.manifests),
+                  f"{row} {res.errors}")
+            check(f"receipt lists only the unaffected drive's manifests ({change})",
+                  bool(receipt["manifests"])
+                  and all(p.startswith(cr2 + os.sep) and os.path.isfile(p)
+                          for p in receipt["manifests"])
+                  and (change in ("root", "custody")
+                       or any(n.endswith(".mhl") for n in os.listdir(os.path.join(cr1, mhl.ASCMHL_DIR)))),
+                  str(receipt["manifests"]))
+
+
+@patch.object(engine, "_is_volume_root", new=lambda *_: True)
 def scenario_mixed_trust_blocks_wipe(base):
     """[85] Desktop QA round 3, R3-06 (critical). A run that mixes a copy
     trusted from history on one destination with a fresh copy on the other
@@ -409,6 +536,7 @@ def scenario_mixed_trust_blocks_wipe(base):
             ("uncopied_source_objects", 1, "source object(s) were not copied"),
             ("camera_history_failed", True, "camera-written MHL custody"),
             ("loose_files", True, "picked files:"),
+            ("whole_volume", False, "selected folder:"),
         ]:
             keep85 = getattr(res85, field85)
             setattr(res85, field85, bad85)
@@ -765,10 +893,13 @@ def scenario_report_limits_and_pdf_failure(base):
           str((bad241, good241, none241)))
     # K245: a picked-files run is not called a card in its report.
     from dumptruck import cards as cards245
+    from dataclasses import replace
+    loose245 = replace(res235, loose_files=True)
+    whole245 = replace(res235, whole_volume=True)
     doc245, _r245 = report.build_report(
-        res235, res235.attestation(), cards245.CardInfo("loose", "Picked files"), {})
+        loose245, loose245.attestation(), cards245.CardInfo("loose", "Picked files"), {})
     card245, _r245b = report.build_report(
-        res235, res235.attestation(), cards245.CardInfo("generic", "Generic"), {})
+        whole245, whole245.attestation(), cards245.CardInfo("generic", "Generic"), {})
     check("a picked-files report says picked, a card report says on card",
           "Files picked / copied this run" in doc245 and "Picked files card" not in doc245
           and "on card" not in doc245
@@ -796,7 +927,7 @@ def scenario_report_limits_and_pdf_failure(base):
     row238 = doc238.split("Why not safe to clear</td><td>", 1)[-1].split("</td></tr>", 1)[0]
     visible238 = re.sub(r'<span class="mono" title="engine reason">.*?</span>', "", row238)
     check("report blockers read in plain words, unknown ones verbatim",
-          "Add a second drive to clear this card." in visible238
+          "Clearing a card requires two." in visible238
           and "second read of the card" in visible238
           and "Maximum verification" in visible238
           and "--reverify-existing" not in visible238 and "2+ required" not in visible238
@@ -1061,6 +1192,106 @@ cli.main(["offload"] + sys.argv[2:])
           and not any(n.startswith("wrap_report_") for n in os.listdir(shared318)),
           (w318.stdout + w318.stderr)[-300:])
 
+    scenario_report_targets(base)
+
+
+def scenario_report_targets(base):
+    """Reports and receipts must never modify the original or its sealed copies."""
+    from pathlib import Path
+    from unittest.mock import patch
+
+    root = Path(base).resolve() / "report-targets"
+    src, first, second, home = (root / name for name in ("source", "one", "two", "local"))
+    files = {"still.JPG": 42, "notes.txt": 17, "broken.mov": 19}
+    make_card(src, files)
+    first.mkdir()
+    second.mkdir()
+    result = engine.offload(src, [first, second], label="TEST")
+    att = result.attestation()
+    card = SimpleNamespace(format_name="Generic")
+    events = []
+    with patch.object(media, "probe", return_value=None) as probe:
+        info = media.analyze_card(first / "TEST", list(files), thumbs=False, event=events.append)
+    doc, receipt = report.build_report(result, att, card, info)
+    check("unprobed files keep their checksums without a false media warning",
+          probe.call_count == 1 and probe.call_args.args[0].endswith("broken.mov")
+          and events[-1]["n"] == events[-1]["of"] == len(files)
+          and doc.count("ffprobe could not read this file") == 1
+          and len(receipt["files"]) == len(files)
+          and all(f["path"] in doc and f["hashes"]["xxh64"] in doc for f in receipt["files"]))
+    check("folder receipts and HTML withhold whole-card clearance",
+          "Files in folder / copied this run" in doc and "Files on card" not in doc
+          and "Only the selected folder was copied. Keep the card." in doc
+          and receipt["verdict"] == "FOLDER VERIFIED · KEEP CARD"
+          and receipt["attestation"]["source_scope"] == "folder"
+          and not receipt["attestation"]["safe_to_wipe_source"])
+
+    def deliver(html=False):
+        with patch.dict(os.environ, DUMPTRUCK_HOME=str(home)):
+            return report.write_receipts_and_report(result, att, card, info, html=html)
+
+    with patch.object(report.json, "dump", wraps=json.dump) as encode, \
+            patch.object(report, "_human", side_effect=AssertionError("unexpected HTML")):
+        paths, receipts = deliver()
+    payloads = [Path(p).read_bytes() for p in receipts]
+    check("reports off encodes one identical receipt for both destinations and this Mac",
+          not paths and encode.call_count == 1 and len(payloads) == 3
+          and len(set(payloads)) == 1
+          and payloads[0] == json.dumps(json.loads(payloads[0]), indent=2).encode())
+
+    # Both link positions, including an alias of a renamed source.
+    first_dir, second_dir = first / "Reports", second / "Reports" / "TEST"
+    first_dir.rename(first / "previous")
+    second_dir.rename(second / "previous")
+    original = root / "renamed"
+    src.rename(original)
+    src.mkdir()
+    first_dir.symlink_to(src)
+    second_dir.symlink_to(original)
+    _, receipts = deliver()
+    check("linked Reports and label folders cannot even create a directory on the source",
+          not list(src.iterdir()) and set(os.listdir(original)) == set(files)
+          and len(receipts) == 1 and Path(receipts[0]).is_relative_to(home)
+          and sum(w.startswith("Report not written") for w in result.warnings) == 2)
+    first_dir.unlink()
+    second_dir.unlink()
+    first_dir.mkdir()
+    second_dir.symlink_to(first / "TEST")
+    mkdir = os.mkdir
+
+    def switch_parent(path, *args, **kwargs):
+        if path == "TEST" and os.path.samestat(os.fstat(kwargs["dir_fd"]), first_dir.stat()):
+            first_dir.rename(first / "moved")
+            first_dir.symlink_to(src)
+        return mkdir(path, *args, **kwargs)
+
+    with patch.object(os, "mkdir", side_effect=switch_parent):
+        _, receipts = deliver()
+    check("a swapped parent and a link into a sealed copy cannot redirect writes",
+          first_dir.is_symlink() and not list(src.iterdir())
+          and not list((first / "TEST").glob("*.receipt.json"))
+          and len(receipts) == 1 and Path(receipts[0]).is_relative_to(home))
+    first_dir.unlink()
+    second_dir.unlink()
+
+    def render(page, pdf):
+        # Redirect the first target and occupy the second PDF name with
+        # a link to a real source file while the renderer is running.
+        first_dir.rename(first / "moved-again")
+        first_dir.symlink_to(src)
+        next(second_dir.glob("*.html")).with_suffix(".pdf").symlink_to(original / "notes.txt")
+        Path(pdf).write_bytes(b"%PDF synthetic")
+        return True, ""
+
+    notes = (original / "notes.txt").read_bytes()
+    with patch.object(report, "html_to_pdf_detail", side_effect=render):
+        paths, receipts = deliver(html=True)
+    check("PDF rendering uses the local copy when both destination paths change",
+          (original / "notes.txt").read_bytes() == notes and not list(src.iterdir())
+          and any(Path(p).is_relative_to(home) and p.endswith(".pdf") for p in paths)
+          and all(Path(p).is_file() for p in paths + receipts)
+          and sum(w.startswith("PDF report not generated") for w in result.warnings) == 2)
+
 
 
 def scenario_arri_sdk_helper_preferred(base):
@@ -1299,9 +1530,9 @@ def scenario_file_done_identity(base):
     from dumptruck import macio
 
     def _rewrite(name, dir_fd):
-        fd = os.open(name, os.O_WRONLY, dir_fd=dir_fd)
+        fd = os.open(name, os.O_RDWR, dir_fd=dir_fd)
         try:
-            os.pwrite(fd, b"\xff", 0)
+            os.pwrite(fd, bytes([os.pread(fd, 1, 0)[0] ^ 0xff]), 0)
         finally:
             os.close(fd)
 
@@ -1336,19 +1567,22 @@ def scenario_file_done_identity(base):
                 engine._commit_noreplace = patch[1]
             else:
                 macio.flush_to_media = patch[1]
-            # Copy each event as the CLI would stream it: the status dict is
-            # live, and K301's pre-seal re-check later fails a copy rewritten
-            # after its readback.
-            engine.offload(src3, [d4], label=tag,
-                           event=lambda e: events3.append(json.loads(json.dumps(e))))
+            # The name is checked before file_done. A change during the
+            # later flush is caught by comparing the pre-flush identity
+            # when sealing. Copy the event as the CLI would stream it.
+            result3 = engine.offload(src3, [d4], label=tag,
+                                     event=lambda e: events3.append(json.loads(json.dumps(e))))
         finally:
             engine._commit_noreplace = real_commit
             macio.flush_to_media = real_flush
         stale = []
         done3 = [e for e in events3 if e.get("event") == "file_done"]
-        check(f"the copy still verifies with a rewrite {label}",
-              len(done3) == 1 and done3[0]["status"] and
-              all(v == "verified" for v in done3[0]["status"].values()), str(done3))
+        outcome = "failed" if patch[0] == "commit" else "verified"
+        check(f"a rewrite {label} fails the job and never authorizes clearing",
+              len(done3) == 1 and list(done3[0]["status"].values()) == [outcome]
+              and not result3.ok and not result3.fully_verified
+              and not result3.attestation()["safe_to_wipe_source"]
+              and list(result3.files[0].dest_status.values()) == ["failed"], str(done3))
         for e in events3:
             if e.get("event") != "file_done":
                 continue
@@ -2193,6 +2427,15 @@ def scenario_ctl_client(base):
     import contextlib
     import io
     from dumptruck import ctl
+    job = {"id": "deadbeef", "label": "A001", "verdictCurrent": False,
+           "verdictLine": "VERIFIED · SAFE TO CLEAR"}
+    retired = ctl.job_line(job)
+    check("ctl hides a retired SAFE line even with an older app",
+          "KEEP CARD" in retired and "SAFE TO CLEAR" not in retired, retired)
+    checking = ctl.job_line(dict(job, liveClearanceNote="Checking copies. Keep the card."))
+    check("ctl uses live clearance guidance while the app checks copies",
+          "Checking copies" in checking and "SAFE TO CLEAR" not in checking, checking)
+    check("ctl retains current clearance", "SAFE TO CLEAR" in ctl.job_line(dict(job, verdictCurrent=True)))
     work = os.path.join(base, "CTL")
     os.makedirs(work)
     cwd = os.getcwd()
@@ -2346,7 +2589,8 @@ def scenario_flush_failure_names_the_volume(base):
         try:
             engine.macio.flush_to_media, engine.macio.describe_volume = flush, desc
             engine.macio.physical_stores = stores
-            r = engine.offload(src, dests, label="SR" + tag)
+            with patch.object(engine, "_is_volume_root", return_value=True):
+                r = engine.offload(src, dests, label="SR" + tag)
         finally:
             engine.macio.flush_to_media, engine.macio.describe_volume = real_flush, real_desc
             engine.macio.physical_stores = real_stores
@@ -2893,9 +3137,10 @@ def main():
                                                   else frozenset({"disk8b"})
                                                   if "D3FB" in p or "D3VB" in p
                                                   else frozenset({"disk8src"}))
-        att4b = engine.offload(src, [d3a, d3b], label="CARD", verify_mode="fast",
-                               source_reread=False).attestation()
-        att4c = engine.offload(src, [d3c, d3d], label="CARD", source_reread=False).attestation()
+        with patch.object(engine, "_is_volume_root", return_value=True):
+            att4b = engine.offload(src, [d3a, d3b], label="CARD", verify_mode="fast",
+                                   source_reread=False).attestation()
+            att4c = engine.offload(src, [d3c, d3d], label="CARD", source_reread=False).attestation()
     finally:
         engine.macio.physical_stores = real_stores8
     check("fast mode on two devices is still never safe-to-wipe",
@@ -3724,6 +3969,7 @@ def main():
     att_on_src = res21.attestation()
     check("destination on the source's disk is not a separate copy",
           att_on_src["distinct_physical_devices"] == 1
+          and att_on_src["copies_on_source_disk"] == 1
           and not att_on_src["safe_to_wipe_source"]
           and any("same physical disk as the source" in b
                   for b in att_on_src["safe_to_wipe_blockers"]), str(att_on_src))
@@ -3750,6 +3996,8 @@ def main():
           att_share_dest["distinct_physical_devices"] == 2, str(att_share_dest))
     check("a share copy is not a separate copy from a source on a share",
           att_share_both["distinct_physical_devices"] == 1
+          and att_share_both["copies_on_source_disk"] == 0
+          and any("source is on a network share" in b for b in att_share_both["safe_to_wipe_blockers"])
           and not att_share_both["safe_to_wipe_source"], str(att_share_both))
     real_stores212 = _macio.physical_stores
     try:
@@ -4863,10 +5111,11 @@ except OSError:
         return real_stores60(path)
     try:
         engine.macio.physical_stores = _stores60
-        engine._device_is_solid_state = lambda _device: True
-        res60s = engine.offload(src60, [d60sa, d60sb], label="CARD60")
-        engine._device_is_solid_state = lambda _device: False
-        res60r = engine.offload(src60, [d60ra, d60rb], label="CARD60")
+        with patch.object(engine, "_is_volume_root", return_value=True):
+            engine._device_is_solid_state = lambda _device: True
+            res60s = engine.offload(src60, [d60sa, d60sb], label="CARD60")
+            engine._device_is_solid_state = lambda _device: False
+            res60r = engine.offload(src60, [d60ra, d60rb], label="CARD60")
     finally:
         engine.macio.physical_stores = real_stores60
         engine._device_is_solid_state = real_classify60
@@ -5959,6 +6208,7 @@ except OSError:
     else:
         print("  NOTE  wrap PDF text check skipped (chrome or pdftotext unavailable)")
 
+    scenario_scope_and_last_seal(base)
     scenario_mixed_trust_blocks_wipe(base)
     scenario_verify_normalizes_unicode_names(base)
     scenario_report_limits_and_pdf_failure(base)

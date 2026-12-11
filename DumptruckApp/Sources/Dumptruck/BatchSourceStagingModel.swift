@@ -38,6 +38,9 @@ final class BatchSourceCandidate: ObservableObject, Identifiable {
     /// the name typed for the first one, so the DIT sees why it changed.
     @Published var replacedNote: String?
     var identityPin: FileIdentityPin?
+    /// Before the first preflight, a name carried from the bench belongs
+    /// to this device and inode alone.
+    var promotedFileID: String?
     /// Why the last preflight held this card out, or nil when it passed.
     /// Only a new preflight (Re-check, a destination change, a card added)
     /// clears it: a label edit must not turn the card Ready on a read that
@@ -276,6 +279,10 @@ final class BatchSourceStagingModel: ObservableObject {
     }
 
     func addCandidates(paths: [String], appModel: AppModel) {
+        if let reason = appModel.retryConflict(with: paths) {
+            generalError = reason
+            return
+        }
         // The rename note is about the last Start only; the batch has changed.
         renamedAtLastStart = 0
         let existing = Set(candidates.map(\.path))
@@ -295,9 +302,8 @@ final class BatchSourceStagingModel: ObservableObject {
         let limit = BatchSourceStagingOptions().maxCandidates
         var overLimit = 0
         for original in paths {
-            let normalized = StandardPurePathNormalizer.normalize(
-                original.trimmingCharacters(in: .whitespacesAndNewlines))
-            guard normalized.hasPrefix("/"), !normalized.isEmpty else { continue }
+            guard original.hasPrefix("/"), !original.contains("\0") else { continue }
+            let normalized = StandardPurePathNormalizer.normalize(original)
             if existing.contains(normalized) {
                 duplicates.append(LooseSourceStaging.displayName(for: normalized)
                     ?? LooseSourceStaging.templateVolumeName(for: normalized))
@@ -320,7 +326,9 @@ final class BatchSourceStagingModel: ObservableObject {
                 overLimit += 1
                 continue
             }
-            candidates.append(BatchSourceCandidate(path: normalized, originalPath: original))
+            let row = BatchSourceCandidate(path: normalized, originalPath: original)
+            appModel.seedPromotedSource(row)
+            candidates.append(row)
         }
         generalError = nil
         let notices = [Self.alreadyInBatchNotice(duplicates), Self.alreadyCopyingNotice(leftOut),
@@ -374,7 +382,13 @@ final class BatchSourceStagingModel: ObservableObject {
         let settled = !isInspecting
         inspectionTask?.cancel()
         inspectionTask = nil
+        let removed = candidates.first { $0.id == id }
         candidates.removeAll { $0.id == id }
+        // Explicit removal also retires the promoted card's bench slot.
+        // Otherwise main Start queues the removed card as a separate job.
+        if let removed, self === appModel.batchStagingModel, appModel.sourcePath == removed.path {
+            appModel.clearSource()
+        }
         generalError = nil
         notice = nil
         if candidates.isEmpty {
@@ -411,6 +425,15 @@ final class BatchSourceStagingModel: ObservableObject {
             isInspecting = false
         }
         objectWillChange.send()
+    }
+
+    /// Explicit Clear Batch also clears any promoted bench source. Simply
+    /// closing the review window leaves all cards and their names intact.
+    func clearBatch(appModel: AppModel) {
+        let abandoned = candidates.map(\.path)
+        cancelStaging()
+        if let src = appModel.sourcePath, abandoned.contains(src) { appModel.clearSource() }
+        for path in abandoned { appModel.releaseLooseSourceIfUnused(path) }
     }
 
     func cancelStaging() {
@@ -1011,7 +1034,10 @@ final class BatchSourceStagingModel: ObservableObject {
             // A different card at the same path must not inherit the name
             // typed for the first one: its folder and log would say A001
             // while A001 is still uncopied.
-            let replaced = candidate.identityPin.map { Self.isDifferentVolume($0, item.identityPin) } ?? false
+            let replaced = candidate.identityPin.map { Self.isDifferentVolume($0, item.identityPin) }
+                ?? candidate.promotedFileID.map { $0 != "\(item.identityPin.deviceId):\(item.identityPin.fileId)" }
+                ?? false
+            candidate.promotedFileID = nil
             let typed = candidate.customLabel.trimmingCharacters(in: .whitespacesAndNewlines)
             candidate.identityPin = item.identityPin
             // An empty field, or one still holding a name the batch chose,

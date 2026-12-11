@@ -249,6 +249,12 @@ static func requireThrows(_ body: () throws -> Void, _ message: String) {
         changed.fullyVerified = true
         changed.safeToWipe = true
         require(HistoryExport.fields(for: changed)[9] == "true", "A SAFE job must export safe true")
+        changed.destinationCheckPending = true
+        let checking = HistoryExport.fields(for: changed)
+        require(checking[8] == Job.pendingVerificationLine && checking[9] == "false"
+                    && !JobHistoryStatusFilter.safeToWipe.matches(job: changed),
+                "A job still checking its copies must not export SAFE")
+        changed.destinationCheckPending = false
         changed.withdrawDestinationAuthority("destination D changed after verification")
         let changedFields = HistoryExport.fields(for: changed)
         require(changedFields[8] == VerdictBadge.attentionLine && changedFields[9] == "false",
@@ -256,6 +262,23 @@ static func requireThrows(_ body: () throws -> Void, _ message: String) {
         require(JobHistoryStatusFilter.failedOrUnverified.matches(job: changed)
                     && !JobHistoryStatusFilter.safeToWipe.matches(job: changed),
                 "A withdrawn SAFE must sit under Needs Attention, not SAFE TO CLEAR")
+        let record = JobJournalRecord(job: changed, plan: nil)
+        require(HistoryExport.fields(for: record) == changedFields
+                    && JobHistoryStatusFilter.failedOrUnverified.matches(record: record)
+                    && !JobHistoryStatusFilter.safeToWipe.matches(record: record)
+                    && JobHistoryFilterEngine.matchesSearch(record: record, query: "keep card"),
+                "The saved job's badge, filters and CSV must retain the changed-copy warning")
+        let ejected = Job(label: "EJECTED", sourcePath: "/Volumes/S", destinations: ["/Volumes/D"])
+        ejected.phase = .done
+        ejected.fullyVerified = true
+        ejected.safeToWipe = true
+        ejected.withdrawDestinationAuthority("destination D is no longer mounted",
+                                             root: "/Volumes/D/EJECTED", ejected: true)
+        let afterEject = JobJournalRecord(job: ejected, plan: nil)
+        require(HistoryExport.fields(for: afterEject)[9] == "true"
+                    && JobHistoryStatusFilter.safeToWipe.matches(record: afterEject)
+                    && !JobHistoryStatusFilter.failedOrUnverified.matches(record: afterEject),
+                "Ordinary ejection must preserve the historical result without reporting copy damage")
     }
 
     // MARK: - 4. Bounded Text Limits

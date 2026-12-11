@@ -498,14 +498,18 @@ private struct ReportSettings: View {
 
     var body: some View {
         Form {
-            settingRow(caption: "Written to Reports/ at each destination plus a local library copy, never inside the sealed card folder. The PDF needs Google Chrome or Chromium in Applications; without one, or for a very large card, you get HTML only.") {
-                Toggle("Generate an HTML + PDF report after every offload", isOn: $makeReports)
+            settingRow(caption: "Dumptruck saves a receipt on this Mac and in Reports at each destination. PDF reports need Chrome or Chromium in Applications. Large reports may be HTML only.") {
+                Toggle("Create an HTML report and a PDF when available", isOn: $makeReports)
             }
 
-            Toggle("Clip thumbnails (first / middle / last frame)", isOn: $thumbnails)
-                .disabled(!makeReports)
-            Toggle("First thumbnail from frame 0 (slate logging)", isOn: $slateFirst)
-                .disabled(!makeReports || !thumbnails)
+            settingRow(caption: "Most clips show three frames. Camera RAW clips may show just one. The RED and Blackmagic RAW helpers can still decode a frame for metadata when thumbnails are off.") {
+                Toggle("Include clip thumbnails in reports", isOn: $thumbnails)
+                    .disabled(!makeReports)
+            }
+            settingRow(caption: "For three-frame previews, start at frame 0 to include the slate.") {
+                Toggle("Use the first frame for slate logging", isOn: $slateFirst)
+                    .disabled(!makeReports || !thumbnails)
+            }
             Toggle("Open the report when the offload finishes", isOn: $openReportWhenDone)
                 .disabled(!makeReports)
         }
@@ -780,7 +784,7 @@ private struct DisplaySettings: View {
                 }
             }
             Section {
-                settingRow(caption: "Asks GitHub once a day whether a newer Dumptruck is out and shows a line in the window when one is. Nothing about your Mac, your drives or your jobs is sent, and nothing is downloaded until you click Download. Dumptruck > Check for Updates… asks right away.") {
+                settingRow(caption: "Checks GitHub once a day using your Dumptruck version. No job or drive details are sent. You choose when to download an update. To check now, choose Dumptruck > Check for Updates…") {
                     Toggle("Tell me when a newer version is out", isOn: $checkForUpdates)
                 }
             }

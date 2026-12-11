@@ -567,6 +567,7 @@ private struct HistoryJobRow: View {
     }
 
     var body: some View {
+        let liveNote = model.liveClearanceNote(for: job)
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 if isSelectionMode {
@@ -601,18 +602,33 @@ private struct HistoryJobRow: View {
 
                 Spacer()
 
-                VerdictBadge(verdict: job.verdict, phaseText: job.phase.displayName,
-                             authorityWithdrawn: job.destinationAuthorityWithdrawn != nil,
-                             copyChanged: job.safeWithdrawnByCopyChange,
-                             needsAttention: job.verifiedNeedsAttention,
-                         stopped: job.stoppedByOperator)
+                VerdictBadge(job: job, liveClearanceNote: liveNote, datedHistory: true)
                     .layoutPriority(1)
+            }
+
+            if let reason = job.destinationAuthorityWithdrawn, !job.destinationAuthorityWithdrawnByEjection {
+                Label("Keep the card. " + reason, systemImage: "exclamationmark.triangle.fill")
+                    .font(Typo.safety)
+                    .foregroundStyle(Semantics.dangerText)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let liveNote {
+                Text(liveNote).font(Typo.safetyBody)
+                    .foregroundStyle(job.destinationCheckPending ? Semantics.runningText : Semantics.warningText)
+            } else if job.verdict == .safeToWipe,
+                      job.restoredFromJournal || job.destinationAuthorityWithdrawnByEjection {
+                Text("Recorded at offload. Verify again before clearing the card.")
+                    .font(Typo.safetyBody)
+                    .foregroundStyle(.secondary)
             }
 
             // Summary data strip
             HStack(spacing: 12) {
                 let destCount = job.destinations.isEmpty ? job.laneRoots.count : job.destinations.count
-                Label("^[\(destCount) destination](inflect: true)", systemImage: "externaldrive.fill")
+                let clean = job.fullyVerified && !job.isRunning && job.trustedPrior == 0
+                    && !job.verifiedNeedsAttention && job.destinationAuthorityWithdrawn == nil
+                let summary = clean && liveNote == nil
+                    ? JobHeaderBand.backupSummary(for: job) : StartSummary.destinationCount(destCount)
+                Label(summary, systemImage: "externaldrive.fill")
                     .font(Typo.evidence)
                     .foregroundStyle(.secondary)
 
@@ -631,15 +647,11 @@ private struct HistoryJobRow: View {
                     .font(Typo.evidenceQuiet.monospacedDigit())
                     .foregroundStyle(.secondary)
 
-                if job.physicalDevices > 0 {
-                    Text("·")
-                        .foregroundStyle(.tertiary)
-                    Text("\(job.physicalDevices) physical \(job.physicalDevices == 1 ? "device" : "devices")")
-                        .font(Typo.evidenceQuiet)
-                        .foregroundStyle(.secondary)
-                }
-
                 Spacer()
+            }
+
+            if job.trustedPrior > 0, job.verdict == .verifiedKeepCard {
+                Text(JobHeaderBand.checkedFilesLine(for: job)).font(Typo.safetyBody)
             }
 
             // Amber only for reasons that need a look; routine ones (one
@@ -653,12 +665,8 @@ private struct HistoryJobRow: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-            } else if !job.wipeBlockers.isEmpty {
-                Text(HistoryExport.boundedBlockerCount(job.wipeBlockers) == 1
-                     ? "1 reason this card can't be cleared (Inspect Evidence)"
-                     : "\(HistoryExport.boundedBlockerCount(job.wipeBlockers)) reasons this card can't be cleared (Inspect Evidence)")
-                    .font(Typo.evidenceQuiet)
-                    .foregroundStyle(.secondary)
+            } else if let note = JobHeaderBand.keepCardNote(for: job) {
+                Text(note).font(Typo.safetyBody)
             }
 
             // Action row — strictly inspect / report / retry. NEVER eject authority.
@@ -666,10 +674,10 @@ private struct HistoryJobRow: View {
                 Button {
                     onInspectEvidence()
                 } label: {
-                    Label("Inspect Checksums & Evidence…", systemImage: "doc.text.magnifyingglass")
+                    Label("View checksums", systemImage: "doc.text.magnifyingglass")
                 }
                 .controlSize(.small)
-                .help("Inspect recorded checksums, ASC MHL manifests, and emitted reports")
+                .help("See the checksums, ASC MHL manifests and reports from this offload")
 
                 let safeReports = JobEvidenceParser.validatedReportPaths(for: job) ?? []
                 // Primary first; the other drives and this Mac's copy are the

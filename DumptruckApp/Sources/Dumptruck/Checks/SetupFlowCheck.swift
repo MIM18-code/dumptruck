@@ -542,5 +542,84 @@ enum SetupFlowCheck {
         require(model.endpointDisplayName("/Volumes/SHUTTLE") == "SHUTTLE",
                 "a unique name stays plain")
         model.volumes = savedVolumes
+
+        if model.engineConfigurationError == nil {
+            try await checkReviewedJobs(model, card: card, other: card2, destination: dest)
+        }
+    }
+
+    /// Inspect real temporary folders but stop at the queue. Compare the
+    /// reviewed names, paths and retry choice against the actual invocation.
+    @MainActor
+    private static func checkReviewedJobs(_ model: AppModel, card: String, other: String,
+                                          destination: String) async throws {
+        let defaults = UserDefaults.standard
+        let template = defaults.object(forKey: Pref.folderTemplate)
+        let recheck = defaults.object(forKey: Pref.reverifyExisting)
+        defaults.set("", forKey: Pref.folderTemplate)
+        defaults.set(false, forKey: Pref.reverifyExisting)
+        defer {
+            defaults.set(template, forKey: Pref.folderTemplate)
+            defaults.set(recheck, forKey: Pref.reverifyExisting)
+        }
+        model.pauseDispatch()
+        let batch = model.batchStagingModel
+        func settle(_ count: Int) async throws {
+            for _ in 0..<300 where model.inspecting || batch.isInspecting {
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            require(!model.inspecting && !batch.isInspecting && batch.readyCount == count,
+                    "reviewed cards must be ready: \(batch.candidates.map(\.statusText))")
+        }
+        require(model.assignDroppedDestinations([destination]), "stage the test destination")
+        model.stageDroppedSources([card])
+        model.stageDroppedSources([other])
+        try await settle(2)
+        guard let first = model.promotedSource else { fatalError("missing promoted card") }
+        batch.removeCandidate(id: first.id, appModel: model)
+        require(model.sourcePath == nil, "a removed card must leave the bench")
+        model.startOrExplain()
+        require(model.queuedJobs.map(\.sourcePath) == [other], "Start queued the removed card")
+        for job in model.queuedJobs { model.removeQueued(job: job) }
+
+        let spaced = card + " "
+        try FileManager.default.createDirectory(atPath: spaced, withIntermediateDirectories: true)
+        try Data("other clip".utf8).write(to: URL(fileURLWithPath: spaced + "/different.mov"))
+        model.stageDroppedSources([spaced])
+        model.operatorEditedLabel("EARLIER")
+        model.stageDroppedSources([other])
+        try await settle(2)
+        guard let row = model.promotedSource else { fatalError("the selected sibling was lost") }
+        require(row.path == spaced && row.effectiveLabel == "EARLIER", "carry the typed name on promotion")
+        batch.updateLabel(id: row.id, newLabel: "NEWER", appModel: model)
+        model.startOrExplain()
+        let edited = model.queuedJobs.first { $0.sourcePath == spaced }
+        require(edited?.label == "NEWER" && edited?.launchPlanSnapshot?.args.contains(spaced) == true,
+                "main Start must use the reviewed name and exact sibling path")
+        for job in model.queuedJobs { model.removeQueued(job: job) }
+
+        defaults.set("Original", forKey: Pref.folderTemplate)
+        guard case .success(let plan) = model.buildPlan(src: card, rawRoots: [destination], cardLabel: "RETRY")
+        else { fatalError("build the retry plan") }
+        let previous = Job(label: "RETRY", sourcePath: card, destinations: plan.dests)
+        previous.phase = .done
+        previous.launchPlanSnapshot = model.journalPlan(plan)
+        defaults.set("Current", forKey: Pref.folderTemplate)
+        require(model.stageRetry(previous), "stage a retry: \(model.lastSetupError ?? "")")
+        require(model.stageDroppedSources([other]) == .batch([other]), "keep the retry separate")
+        require(model.stageDroppedSources([card]) == nil, "do not add a second copy of the retry")
+        try await settle(1)
+        require(model.stagedCardStartsBesideBatch, "the retry remains on the bench")
+        model.startOrExplain()
+        let retried = model.queuedJobs.first { $0.sourcePath == card }
+        let added = model.queuedJobs.first { $0.sourcePath == other }
+        require(retried?.destinations == plan.dests
+                && retried?.launchPlanSnapshot?.args.contains("--reverify-existing") == true,
+                "the retry must keep its original folders and recheck earlier copies")
+        require(added?.destinations == [destination + "/Current"]
+                && added?.launchPlanSnapshot?.args.contains("--reverify-existing") == false,
+                "the added card must use current settings")
+        for job in model.queuedJobs { model.removeQueued(job: job) }
+        model.clearSource()
     }
 }

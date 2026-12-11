@@ -232,6 +232,12 @@ enum ControlInterfaceCheck {
         let historical = control.job(model, twinA)
         require(historical["verdict"] as? String == "safe_to_clear" && historical["safeToClear"] as? Bool == false,
                 "a SAFE verdict without a current session read as safe to clear: \(historical)")
+        require((historical["liveClearanceNote"] as? String)?.contains("Keep the card") == true,
+                "a stale result lost the guidance to keep the card")
+        twinA.destinationCheckPending = true
+        require(control.job(model, twinA)["liveClearanceNote"] as? String == VerdictBadge.checkingLine,
+                "a pending result did not tell the operator to wait")
+        twinA.destinationCheckPending = false
         // A copy that changed after SAFE: the words must stop saying clear (K084).
         twinA.withdrawDestinationAuthority("destination TWIN changed after verification")
         let changed = control.job(model, twinA)
@@ -408,23 +414,40 @@ enum ControlInterfaceCheck {
         model.volumes = [queuedCard]
         model.jobs = []
         let identity = AppModel.mountIdentity(queuedCard)
-        require(model.queuedEjectRefusal(queuedCard, identity: identity, approvedTransfer: nil) == nil,
+        require(model.queuedEjectRefusal(queuedCard, identity: identity, approval: .oneClick) == nil,
                 "an unchanged idle card was refused at queued eject")
+        let cleared = makeJob("CLEARED", .done)
+        cleared.fullyVerified = true
+        cleared.safeToWipe = true
+        let automatic = AppModel.EjectApproval.currentSource(cleared.id)
+        require(model.queuedEjectRefusal(queuedCard, identity: identity, approval: automatic) != nil,
+                "an idle volume without the approved job qualified for automatic eject")
+        model.jobs = [cleared]
+        cleared.withdrawDestinationAuthority("a verified file disappeared")
+        require(model.queuedEjectRefusal(queuedCard, identity: identity, approval: automatic) != nil
+                    && model.queuedEjectRefusal(queuedCard, identity: identity, approval: .oneClick) != nil,
+                "a withdrawn result still allowed automatic or one-click eject")
+        let earlier = AppModel.EjectApproval.confirmed(.destinationCheckPending(cleared))
+        require(model.queuedEjectRefusal(queuedCard, identity: identity, approval: earlier) != nil,
+                "a confirmation to eject while checking covered a later withdrawal")
+        model.jobs = []
         var swapped = queuedCard
         swapped.appearedAt = Date(timeIntervalSince1970: 2_000)
         model.volumes = [swapped]
-        require(model.queuedEjectRefusal(queuedCard, identity: identity, approvedTransfer: nil) != nil,
+        require(model.queuedEjectRefusal(queuedCard, identity: identity, approval: .oneClick) != nil,
                 "a card replaced while the eject waited was ejected")
         model.volumes = [queuedCard]
-        require(model.queuedEjectRefusal(queuedCard, identity: identity + "-other", approvedTransfer: nil) != nil,
+        require(model.queuedEjectRefusal(queuedCard, identity: identity + "-other", approval: .oneClick) != nil,
                 "a different mount at the same path and time was ejected")
         let started = makeJob("Q001", .copying)
         model.jobs = [started]
-        require(model.queuedEjectRefusal(queuedCard, identity: identity, approvedTransfer: nil) != nil,
+        require(model.queuedEjectRefusal(queuedCard, identity: identity, approval: .oneClick) != nil,
                 "a transfer that started while the eject waited was ejected without force")
-        require(model.queuedEjectRefusal(queuedCard, identity: identity, approvedTransfer: started.id) == nil,
+        let forced = AppModel.EjectApproval.confirmed(.transferRunning(started, asSource: true))
+        require(model.queuedEjectRefusal(queuedCard, identity: identity, approval: forced) == nil,
                 "a forced eject of the transfer it was approved for was refused")
-        require(model.queuedEjectRefusal(queuedCard, identity: identity, approvedTransfer: UUID()) != nil,
+        let another = AppModel.EjectApproval.confirmed(.transferRunning(makeJob("OTHER", .copying), asSource: true))
+        require(model.queuedEjectRefusal(queuedCard, identity: identity, approval: another) != nil,
                 "force approved for one transfer covered a different one")
         // Sleep during a copy adds one warning and leaves the verdict alone.
         let warningsBeforeSleep = started.warningCount

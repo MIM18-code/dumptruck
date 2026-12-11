@@ -8,6 +8,7 @@ struct ArcadeSheet: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage(ReceiptVisibility.clearedIDsKey) private var clearedIDsRaw = ""
     @State private var game = 0
     @State private var windowVisible = true
     /// The sheet's window is key. Opening Settings (⌘,) or Help on top keeps
@@ -20,38 +21,60 @@ struct ArcadeSheet: View {
     /// competes with it.
     @State private var seenFailures: Set<UUID> = []
 
+    private var title: some View {
+        Label("The Dump Yard", systemImage: "gamecontroller.fill")
+            .labelStyle(.titleAndIcon)
+            .font(.headline)
+            .fixedSize()
+    }
+
+    private var gamePicker: some View {
+        Picker("Game", selection: $game) {
+            Text("Gravel Drop").tag(0)
+            Text("Checksum Pairs").tag(1)
+            Text("Convoy").tag(2)
+            Text("Scavenger").tag(3)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+    }
+
+    private var closeButton: some View {
+        Button("Close", systemImage: "xmark.circle.fill") { dismiss() }
+            .buttonStyle(HoverHighlightButtonStyle())
+            .foregroundStyle(.secondary)
+            .keyboardShortcut(.cancelAction)
+            .fixedSize()
+    }
+
     var body: some View {
+        let status = statusJob
+        let alarm = alarmJob(excluding: status?.id)
+        let interruption = interruptingAlarm
         VStack(spacing: 12) {
-            HStack {
-                Label("The Dump Yard", systemImage: "gamecontroller.fill")
-                    .font(.headline)
-                Spacer()
-                Picker("Game", selection: $game) {
-                    Text("Gravel Drop").tag(0)
-                    Text("Checksum Pairs").tag(1)
-                    Text("Convoy").tag(2)
-                    Text("Scavenger").tag(3)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    title
+                    gamePicker.fixedSize()
+                    closeButton
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 420)
-                Button {
-                    dismiss()
-                } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(HoverHighlightButtonStyle())
-                    .foregroundStyle(.secondary)
-                    .keyboardShortcut(.cancelAction)
-                    .help("Close")
-                    .accessibilityLabel("Close")
+                VStack(spacing: 8) {
+                    HStack {
+                        title
+                        Spacer()
+                        closeButton
+                    }
+                    gamePicker
+                }
             }
-            if let job = statusJob {
+            if let job = status {
                 ArcadeJobStatus(job: job)
             }
             // The sheet COVERS the job cards, so a standing failure must not
             // hide behind a calm active/queued row (codex v0.4.x review,
             // F6): any failed/unverified job the main window would show gets
             // its own row here, independent of the status row above.
-            if let alarm = alarmJob, alarm.id != statusJob?.id {
+            if let alarm {
                 ArcadeJobStatus(job: alarm)
             }
             // Pause means PAUSE: the games stay mounted and their loops gate
@@ -60,22 +83,29 @@ struct ArcadeSheet: View {
             // @State — score, lives, board — while the copy promised "keep
             // playing"). The material overlay also blocks game gestures.
             Group {
-                let live = scenePhase == .active && windowVisible && windowKey
-                    && interruptingAlarm == nil
+                let live = scenePhase == .active && windowVisible && windowKey && interruption == nil
                 ZStack {
-                    switch game {
-                    case 0: GravelDropView(paused: !live)
-                    case 1: ChecksumPairsView(paused: !live)
-                    case 2: ConvoyView(paused: !live)
-                    default: ScavengerView(paused: !live)
+                    Group {
+                        switch game {
+                        case 0: GravelDropView(paused: !live)
+                        case 1: ChecksumPairsView(paused: !live)
+                        case 2: ConvoyView(paused: !live)
+                        default: ScavengerView(paused: !live)
+                        }
                     }
-                    if let alarm = interruptingAlarm {
+                    .allowsHitTesting(live)
+                    .accessibilityHidden(!live)
+                    if let alarm = interruption {
                         VStack(spacing: 10) {
                             ContentUnavailableView("A card needs you",
                                                    systemImage: "exclamationmark.triangle.fill",
-                                                   description: Text("\(alarm.label) did not finish clean. Check it before you clear anything."))
-                            Button("Keep Playing") { seenFailures.insert(alarm.id) }
-                                .buttonStyle(HoverHighlightButtonStyle())
+                                                   description: Text("Keep the card and check \(alarm.label) in Jobs."))
+                            HStack {
+                                Button("View Jobs") { dismiss() }
+                                    .buttonStyle(.borderedProminent)
+                                Button("Keep Playing") { seenFailures.insert(alarm.id) }
+                                    .buttonStyle(HoverHighlightButtonStyle())
+                            }
                         }
                         .background(.regularMaterial)
                     } else if !live {
@@ -99,13 +129,13 @@ struct ArcadeSheet: View {
             // A game left mid-note must not keep ringing under its sibling.
             ArcadeSounds.stopAll()
         }
-        .onChange(of: interruptingAlarm?.id) { _, id in
+        .onChange(of: interruption?.id) { _, id in
             // Cut any game sound still ringing so the failure is heard alone.
             if id != nil { ArcadeSounds.stopAll() }
         }
         .onAppear {
             // A failure already standing when the sheet opens must not block play.
-            seenFailures = Set(model.jobs.filter { $0.verdict == .failed || $0.verdict == .unverified }.map(\.id))
+            seenFailures = Set(model.jobs.filter { ArcadeJobStatus.needsAlarmRow($0) }.map(\.id))
             // Let AppKit finish attaching the sheet before resolving its own
             // window; the parent is legitimately occluded by that sheet.
             DispatchQueue.main.async { refreshWindowVisibility() }
@@ -148,14 +178,13 @@ struct ArcadeSheet: View {
     /// the duplicated timestamp math that could hide a post-clear failure).
     /// Rendered as its own row; the verdict still comes only from
     /// Job.verdict via the shared badge.
-    private var alarmJob: Job? {
-        let raw = UserDefaults.standard.string(
-            forKey: ReceiptVisibility.clearedIDsKey) ?? ""
+    private func alarmJob(excluding statusID: UUID?) -> Job? {
+        let ids = ReceiptVisibility.decode(clearedIDsRaw)
         let standing = model.jobs.filter { job in
             guard !job.isRunning, ArcadeJobStatus.needsAlarmRow(job) else { return false }
-            return !ReceiptVisibility.isCleared(job, raw: raw)
+            return !ReceiptVisibility.isCleared(job, ids: ids)
         }
-        return ArcadeJobStatus.alarmPick(standing, statusID: statusJob?.id)
+        return ArcadeJobStatus.alarmPick(standing, statusID: statusID)
     }
 
     /// The newest failure the operator has not yet seen here. Jobs the
@@ -163,8 +192,8 @@ struct ArcadeSheet: View {
     private var interruptingAlarm: Job? {
         model.jobs.first(where: { job in
             !job.isRunning && !job.restoredFromJournal && !job.stopRequested
-                && (job.verdict == .failed || job.verdict == .unverified)
                 && !seenFailures.contains(job.id)
+                && ArcadeJobStatus.needsAlarmRow(job)
         })
     }
 
@@ -192,15 +221,13 @@ struct ArcadeSheet: View {
 /// A modal game may cover the job card, so repeat the SAME Job.verdict at the
 /// top of the sheet. This is a pointer, not a second safety state machine.
 struct ArcadeJobStatus: View {
+    @EnvironmentObject private var model: AppModel
     @ObservedObject var job: Job
 
     /// Standing keep-card facts the main window shows on the card. A routine
     /// backup-drive eject at wrap stays a quiet qualifier, not an alarm row.
     static func needsAlarmRow(_ job: Job) -> Bool {
-        job.verdict == .failed || job.verdict == .unverified
-            || job.verifiedNeedsAttention || job.hasCustodyFailure
-            || (job.destinationAuthorityWithdrawn != nil
-                && !job.destinationAuthorityWithdrawnByEjection)
+        ReceiptVisibility.isAlarm(job)
     }
 
     /// The job for the alarm row. A failure outranks a keep-card note, so a
@@ -213,32 +240,30 @@ struct ArcadeJobStatus: View {
     }
 
     /// One keep-card line under the badge, same order as the card's header.
-    static func qualifier(_ job: Job) -> String? {
+    static func qualifier(_ job: Job, liveClearanceNote: String? = nil) -> String? {
         if job.hasCustodyFailure { return "A later check found a damaged copy. Keep the card." }
         if let drive = job.ejectedDestinationName {
             return "\(drive) was ejected. Verify again before clearing the card."
         }
         if job.destinationAuthorityWithdrawn != nil {
-            return "Clearing is no longer safe. Keep the card. The verdict above is historical."
+            return "Clearing is no longer safe. Keep the card and check the copies."
         }
+        if let liveClearanceNote { return liveClearanceNote }
         if job.destinationCheckPending { return VerdictBadge.checkingLine }
         if job.verifiedNeedsAttention { return "Verified. Keep the card." }
+        if job.verdict == .verifiedKeepCard { return JobHeaderBand.keepCardNote(for: job) }
         return nil
     }
 
     var body: some View {
+        let liveNote = model.liveClearanceNote(for: job)
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 Text(job.label)
                     .font(.caption.monospaced())
                     .lineLimit(1).truncationMode(.middle)
                 Spacer()
-                VerdictBadge(verdict: job.verdict, phaseText: job.activityText,
-                             paused: job.isPaused,
-                             authorityWithdrawn: job.destinationAuthorityWithdrawn != nil,
-                             copyChanged: job.safeWithdrawnByCopyChange,
-                             needsAttention: job.verifiedNeedsAttention,
-                             stopped: job.stoppedByOperator, compact: true)
+                VerdictBadge(job: job, liveClearanceNote: liveNote, compact: true)
             }
             // Same 120 s threshold as the simple-view card, so the sheet does
             // not show a stall the card itself would still hide.
@@ -248,7 +273,7 @@ struct ArcadeJobStatus: View {
                     .foregroundStyle(Semantics.warningText)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let q = Self.qualifier(job) {
+            if let q = Self.qualifier(job, liveClearanceNote: liveNote) {
                 // Damage and a changed copy are red on the job card; the
                 // sheet must not read calmer. A routine eject stays amber.
                 let damaged = job.hasCustodyFailure
@@ -262,5 +287,35 @@ struct ArcadeJobStatus: View {
         .padding(.horizontal, 10).padding(.vertical, 6)
         .background(.quaternary.opacity(0.35), in: .rect(cornerRadius: 8))
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// Keep the timer stopped until the player has read the controls and chosen
+/// Start. Returning to a window must preserve that choice.
+enum ArcadeRunPhase { case ready, playing, over }
+
+struct ArcadeStartPanel: View {
+    let title: String
+    let goal: String
+    let controls: String
+    let start: () -> Void
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+            Text(goal).font(.body)
+            Text(controls).font(.callout)
+            Button("Start", action: start)
+                .buttonStyle(.borderedProminent)
+                .tint(Semantics.running)
+                .keyboardShortcut(.defaultAction)
+            Text("Press Space or Return to start.")
+                .font(Typo.hint)
+                .foregroundStyle(.secondary)
+        }
+        .multilineTextAlignment(.center)
+        .padding(20)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 16)
     }
 }

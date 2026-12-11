@@ -13,7 +13,7 @@ package enum DumptruckChecks {
         try await DesktopQACheck.run()
         print("DesktopQACheck: PASS")
 
-        try EvidenceParserCheck.run()
+        try await EvidenceParserCheck.run()
         print("EvidenceParserCheck: PASS")
 
         try ExistingVerificationCheck.run()

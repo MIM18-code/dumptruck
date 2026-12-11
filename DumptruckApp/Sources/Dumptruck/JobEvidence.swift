@@ -149,7 +149,7 @@ enum ReceiptParseError: LocalizedError, Equatable {
         case let .receiptNotRegular(path):
             return "Receipt path is not a regular file: \(path)."
         case let .receiptChangedDuringRead(path):
-            return "Receipt changed while it was being read: \(path). Evidence was discarded."
+            return "Receipt changed while it was being read: \(path). Dumptruck discarded the result."
         case let .invalidReceiptPath(path):
             return "Receipt path is not a canonical, authorized receipt path: \(path)."
         case let .fileTooLarge(current, max):
@@ -157,13 +157,13 @@ enum ReceiptParseError: LocalizedError, Equatable {
         case let .tooManyItems(field, count, maximum):
             return "Receipt field '\(field)' contains \(count) items; the safe limit is \(maximum)."
         case let .pathOutsideJobScope(path, scope):
-            return "Evidence path '\(path)' escapes authorized job scope '\(scope)'."
+            return "The path '\(path)' is outside the job folder '\(scope)'."
         case let .pathTraversalDetected(path):
             return "Path traversal ('..' or invalid characters) detected in '\(path)'."
         case let .invalidJSON(detail):
             return "Receipt contains invalid JSON: \(detail)"
         case let .missingRequiredField(field):
-            return "Receipt is missing required evidence field: '\(field)'."
+            return "The receipt is missing the required field '\(field)'."
         case let .invalidField(field):
             return "Receipt field '\(field)' has an invalid or unsafe value."
         case let .duplicateValue(field, value):
@@ -177,6 +177,128 @@ enum ReceiptParseError: LocalizedError, Equatable {
         case let .staleOrMismatchedRun(expected, found):
             return "Receipt job ID '\(found)' does not match active job '\(expected)'."
         }
+    }
+}
+
+// MARK: - Checksum sheet
+
+/// Copy only values from the observed Job before moving any work off the
+/// main actor. The ID distinguishes two runs with the same paths. isRunning
+/// forces a fresh read if a receipt arrived just before the process exited.
+struct JobEvidenceRequest: Equatable, Sendable {
+    let id: UUID
+    let isRunning: Bool
+    let label: String
+    let sourcePath: String
+    let destinations: [String]
+    let laneRoots: [String]
+    let reportPaths: [String]
+    let manifestPaths: [String]
+    let receiptPath: String?
+
+    init(_ job: Job) {
+        id = job.id
+        isRunning = job.isRunning
+        label = job.label
+        sourcePath = job.sourcePath
+        destinations = job.destinations
+        laneRoots = job.laneRoots
+        reportPaths = job.reportPaths.isEmpty ? (job.reportPath.map { [$0] } ?? []) : job.reportPaths
+        manifestPaths = job.manifestPaths
+        receiptPath = job.receiptPath
+    }
+
+    var folders: [String] { destinations.isEmpty ? laneRoots : destinations }
+
+    var reports: [String] {
+        JobEvidenceParser.validatedReportPaths(reportPaths, label: label,
+                                               destinations: destinations, laneRoots: laneRoots) ?? []
+    }
+}
+
+struct LoadedJobEvidence: Sendable {
+    let id = UUID()
+    let request: JobEvidenceRequest
+    let reports: [String]
+    let manifests: [String]
+    let availablePaths: Set<String>
+    let result: Result<JobReceiptEvidence, ReceiptParseError>
+}
+
+struct ChecksumQuery: Equatable, Sendable {
+    let loadID: UUID
+    let search: String
+    let outcome: String
+    let order: [KeyPathComparator<FileChecksumRecord>]
+}
+
+struct ChecksumRows: Sendable {
+    let query: ChecksumQuery
+    let sorted: [FileChecksumRecord]
+    let shown: [FileChecksumRecord]
+}
+
+/// A sheet owns one worker. SwiftUI task cancellation reaches the actor
+/// directly, including when a search supersedes a running filter.
+actor JobEvidenceWorker {
+    func load(_ request: JobEvidenceRequest) throws -> LoadedJobEvidence {
+        try Task.checkCancellation()
+        let reports = request.reports
+        let manifests = JobEvidenceParser.validatedManifestPaths(
+            request.manifestPaths, label: request.label, destinations: request.destinations,
+            laneRoots: request.laneRoots) ?? []
+        var available = Set<String>()
+        for path in reports + manifests + request.folders {
+            try Task.checkCancellation()
+            if FinderEvidenceActions.isSafeExistingPath(path) { available.insert(path) }
+        }
+        let result = JobEvidenceParser.loadEvidence(for: request)
+        try Task.checkCancellation()
+        return LoadedJobEvidence(request: request, reports: reports, manifests: manifests,
+                                 availablePaths: available, result: result)
+    }
+
+    func rows(_ files: [FileChecksumRecord], matching query: ChecksumQuery,
+              previous: ChecksumRows?) throws -> ChecksumRows {
+        try Task.checkCancellation()
+        let sorted: [FileChecksumRecord]
+        if let previous, previous.query.loadID == query.loadID, previous.query.order == query.order {
+            sorted = previous.sorted
+        } else {
+            // Tie-break equal sizes or statuses by path. Sort the full list
+            // once so searching and Copy All can both reuse its order.
+            sorted = files.sorted(using: query.order + [KeyPathComparator(\FileChecksumRecord.path)])
+        }
+        try Task.checkCancellation()
+        let search = query.search.lowercased()
+        if search.isEmpty && query.outcome == "all" {
+            return ChecksumRows(query: query, sorted: sorted, shown: sorted)
+        }
+        let shown = try sorted.filter { file in
+            try Task.checkCancellation()
+            // Conflict and unknown have the same badge as failed.
+            if query.outcome == "failed" {
+                guard file.outcomeDisplayRank == 3 else { return false }
+            } else if query.outcome != "all", query.outcome != file.outcome {
+                return false
+            }
+            return search.isEmpty || file.path.lowercased().contains(search)
+                || file.hashes.values.contains { $0.lowercased().contains(search) }
+        }
+        return ChecksumRows(query: query, sorted: sorted, shown: shown)
+    }
+
+    func clipboard(_ rows: ChecksumRows) throws -> (text: String, count: Int) {
+        var text = ""
+        var count = 0
+        for file in rows.sorted {
+            try Task.checkCancellation()
+            guard let checksum = file.primaryChecksum else { continue }
+            if count > 0 { text.append("\n") }
+            text.append("\(checksum.hex)  \(file.path)")
+            count += 1
+        }
+        return (text, count)
     }
 }
 
@@ -230,12 +352,14 @@ enum JobEvidenceParser {
             throw ReceiptParseError.invalidReceiptPath(receiptFilePath)
         }
 
+        try Task.checkCancellation()
         let jsonObject: Any
         do {
             jsonObject = try JSONSerialization.jsonObject(with: data, options: [])
         } catch {
             throw ReceiptParseError.invalidJSON(error.localizedDescription)
         }
+        try Task.checkCancellation()
         guard let dict = jsonObject as? [String: Any] else {
             throw ReceiptParseError.invalidJSON("Top-level JSON is not a dictionary.")
         }
@@ -391,6 +515,7 @@ enum JobEvidenceParser {
         var seenFilePaths = Set<String>()
 
         for item in rawFiles {
+            try Task.checkCancellation()
             guard let rawPath = item["path"] as? String, !rawPath.isEmpty else {
                 throw ReceiptParseError.missingRequiredField("files[].path")
             }
@@ -556,8 +681,11 @@ enum JobEvidenceParser {
     }
 
     static func findReceiptURL(for job: Job) -> URL? {
-        let reports = validatedReportPaths(for: job) ?? []
-        let candidates = reports.map(receiptPath(forReport:))
+        try? findReceiptURL(for: JobEvidenceRequest(job))
+    }
+
+    private static func findReceiptURL(for job: JobEvidenceRequest) throws -> URL? {
+        let candidates = job.reports.map(receiptPath(forReport:))
         // A persisted receiptPath is a hint. It is accepted when it is the
         // receipt sibling of an emitted report, or when it validates on its
         // own as an engine-emitted receipt inside this job's report
@@ -583,19 +711,39 @@ enum JobEvidenceParser {
         } ?? []
         var all = ordered
         for c in candidates + sameName where !all.contains(c) { all.append(c) }
-        for candidate in all where FileManager.default.fileExists(atPath: candidate) {
+        // A linked Reports folder must not hide a usable copy in the
+        // local library. Remember the refusal if no safe sibling exists.
+        // readStableReceipt rechecks the path and file identity on read.
+        var refusal: ReceiptParseError?
+        for candidate in all {
+            try Task.checkCancellation()
+            guard DestinationPathCheck.hasNoSymlink(candidate) else {
+                refusal = refusal ?? .invalidReceiptPath(candidate)
+                continue
+            }
+            var info = stat()
+            guard lstat(candidate, &info) == 0 else { continue }
+            guard info.st_mode & S_IFMT == S_IFREG else {
+                refusal = refusal ?? .receiptNotRegular(candidate)
+                continue
+            }
             return URL(fileURLWithPath: candidate)
         }
+        if let refusal { throw refusal }
         return nil
     }
 
     static func loadEvidence(for job: Job) -> Result<JobReceiptEvidence, ReceiptParseError> {
-        guard let url = findReceiptURL(for: job) else {
-            return .failure(.fileNotFound("No receipt sibling exists for this job's emitted reports"))
-        }
+        loadEvidence(for: JobEvidenceRequest(job))
+    }
+
+    fileprivate static func loadEvidence(for job: JobEvidenceRequest) -> Result<JobReceiptEvidence, ReceiptParseError> {
         do {
+            guard let url = try findReceiptURL(for: job) else {
+                return .failure(.fileNotFound("No receipt sibling exists for this job's emitted reports"))
+            }
             let data = try readStableReceipt(url)
-            let expectedDestinations = job.destinations.isEmpty ? job.laneRoots : job.destinations
+            let expectedDestinations = job.folders
             let evidence = try parse(
                 data: data,
                 expectedLabel: job.label,
@@ -882,6 +1030,7 @@ enum JobEvidenceParser {
         data.reserveCapacity(Int(before.size))
         var buffer = [UInt8](repeating: 0, count: 64 * 1024)
         while true {
+            try Task.checkCancellation()
             let count = buffer.withUnsafeMutableBytes { bytes in
                 Darwin.read(fd, bytes.baseAddress, bytes.count)
             }

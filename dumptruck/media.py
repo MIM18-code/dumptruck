@@ -649,7 +649,8 @@ def _needs_art_mxf(info):
 
 def analyze_card(card_root, rel_paths, thumbs=True, slate_first=False, event=None):
     """Probe every media file (by rel path) under card_root.
-    Returns {rel: {"probe":..., "thumbs":[...]}} — failures simply absent."""
+    Unrecognized extensions have no media row. Failed probes retain a note.
+    The report lists all files and hashes independently of these results."""
     ev = event or (lambda d: None)
     out = {}
     for i, rel in enumerate(rel_paths):
@@ -668,10 +669,15 @@ def analyze_card(card_root, rel_paths, thumbs=True, slate_first=False, event=Non
             ev({"event": "media_analyzed", "path": rel,
                 "n": i + 1, "of": len(rel_paths)})
             continue
+        if extension not in MEDIA_EXTS:
+            # A sidecar or still wasn't sent to ffprobe. Keep the file count
+            # moving without flooding the app with events for every JPEG.
+            if (i + 1) % 128 == 0 or i + 1 == len(rel_paths):
+                ev({"event": "media_analyzed", "path": rel,
+                    "n": i + 1, "of": len(rel_paths)})
+            continue
         info = probe(full)
         if info is None:
-            # The file was copied and verified; omitting its row entirely
-            # would hide that from the report. Same honesty as RAW failures.
             out[rel] = {
                 "probe": _placeholder_probe(extension),
                 "thumbs": [],

@@ -1,35 +1,48 @@
 import SwiftUI
 
-/// ONE verdict, filled where it matters, icon-bearing, non-overlapping copy —
-/// rendered in exactly one place per job (the job card header). Rails never
-/// carry a verdict word; they may echo Job.verdict as a lowercase pointer.
+/// Present one result in the same words on screen and in VoiceOver. Live
+/// cards cannot borrow a historical SAFE while the current check is pending
+/// or the source has changed. The dated History row can show a past result.
 struct VerdictBadge: View {
-    let verdict: Job.Verdict
-    let phaseText: String   // running phases show their phase label
-    /// The operator paused the transfer: a still pause glyph, no pulse.
-    var paused: Bool = false
-    /// Wipe permission was withdrawn after the verdict (a drive ejected, a
-    /// copy changed). The headline still records what the run proved, but
-    /// it must not stay bright green beside "verify again before wiping"
-    /// (Codex GUI review of 0.5.9).
-    var authorityWithdrawn = false
-    /// Withdrawn because a copy changed or went missing (not a wrap-time
-    /// eject): the words become KEEP CARD, not only the colour.
-    var copyChanged = false
-    /// A verified copy with something the operator must look at
-    /// (Job.verifiedNeedsAttention): amber, with its own words.
-    var needsAttention = false
-    /// Job.stoppedByOperator: amber and its own words. The verdict stays
-    /// FAILED for every safety decision.
-    var stopped = false
-    /// The narrow list rows keep the smaller chip so the card name has room.
-    var compact = false
+    private let verdict: Job.Verdict
+    private let paused: Bool
+    private let compact: Bool
+    private let needsAttention: Bool
+    private let stopped: Bool
+    private let checking: Bool
+    private let historical: Bool
+    let line: String
+
+    init(job: Job, liveClearanceNote: String?, compact: Bool = false,
+         datedHistory: Bool = false) {
+        let verdict = job.verdict
+        self.verdict = verdict
+        paused = job.isPaused
+        self.compact = compact
+        stopped = job.stoppedByOperator
+        let checking = verdict == .safeToWipe && job.destinationCheckPending
+            && job.destinationAuthorityWithdrawn == nil
+        self.checking = checking
+        needsAttention = job.verifiedNeedsAttention || job.safeWithdrawnByCopyChange
+            || (verdict == .safeToWipe && liveClearanceNote != nil && !checking)
+        historical = verdict == .safeToWipe
+            && (job.restoredFromJournal || job.destinationAuthorityWithdrawnByEjection)
+        if checking {
+            line = Job.pendingVerificationLine
+        } else if needsAttention {
+            line = Self.attentionLine
+        } else if historical && !datedHistory {
+            line = "VERIFIED AT OFFLOAD"
+        } else {
+            line = verdict == .running ? job.activityText : job.displayVerdictLine
+        }
+    }
 
     // nonisolated: the webhook payload builds off the main actor.
     nonisolated static let stoppedLine = "STOPPED · KEEP CARD"
     /// Shared so the job card and the Dump Yard sheet say the same thing
     /// while the copies are re-checked after SAFE.
-    static let checkingLine = "Checking copied files. Keep the card until this check finishes."
+    static let checkingLine = "Checking copies. Keep the card."
 
     private struct ChipStyle {
         let ink: AnyShapeStyle
@@ -38,8 +51,10 @@ struct VerdictBadge: View {
     }
 
     private var style: ChipStyle {
-        if (verdict == .safeToWipe && authorityWithdrawn)
-            || (verdict == .verifiedKeepCard && needsAttention) {
+        if checking || historical && !needsAttention {
+            return neutral
+        }
+        if needsAttention {
             return ChipStyle(ink: AnyShapeStyle(Semantics.warningText),
                              background: AnyShapeStyle(Semantics.warning.opacity(Semantics.chip)),
                              border: AnyShapeStyle(Semantics.warningText.opacity(0.45)))
@@ -68,13 +83,14 @@ struct VerdictBadge: View {
                              background: AnyShapeStyle(Semantics.successText),
                              border: AnyShapeStyle(Color.clear))
         case .running:
-            // Neutral on purpose: the running card already carries indigo
-            // chrome, and `.secondaryLabelColor` measures 4.05:1 on white
-            // (3.90:1 on a card — still below AA, so labelColor stands).
-            return ChipStyle(ink: AnyShapeStyle(Color(nsColor: .labelColor)),
-                             background: AnyShapeStyle(Color(nsColor: .quaternaryLabelColor)),
-                             border: AnyShapeStyle(Color(nsColor: .separatorColor)))
+            return neutral
         }
+    }
+
+    private var neutral: ChipStyle {
+        ChipStyle(ink: AnyShapeStyle(Color(nsColor: .labelColor)),
+                  background: AnyShapeStyle(Color(nsColor: .quaternaryLabelColor)),
+                  border: AnyShapeStyle(Color(nsColor: .separatorColor)))
     }
 
     static let attentionLine = "VERIFIED · KEEP CARD"
@@ -87,62 +103,33 @@ struct VerdictBadge: View {
     /// is allowed at that moment.
     @State private var bounceTrigger = false
 
-    var body: some View {
-        Group {
-            switch verdict {
-            case .unverified:       chip(verdict.displayLine, "exclamationmark.triangle.fill")
-            case .safeToWipe where authorityWithdrawn && copyChanged:
-                chip(Self.attentionLine, "externaldrive.badge.exclamationmark")
-            case .safeToWipe:       chip(verdict.displayLine, "checkmark.seal.fill")
-            case .verifiedKeepCard:
-                if needsAttention {
-                    chip(Self.attentionLine, "externaldrive.badge.exclamationmark")
-                } else {
-                    chip(verdict.displayLine, "checkmark.seal.fill")
-                }
-            case .failed where stopped: chip(Self.stoppedLine, "hand.raised.fill")
-            case .failed:           chip(verdict.displayLine, "exclamationmark.octagon.fill")
-            case .running:          chip(phaseText, paused ? "pause.fill" : "arrow.triangle.2.circlepath")
-            }
+    private var symbol: String {
+        if checking { return "hourglass" }
+        if needsAttention { return "externaldrive.badge.exclamationmark" }
+        if historical { return "clock.arrow.circlepath" }
+        switch verdict {
+        case .unverified: return "exclamationmark.triangle.fill"
+        case .safeToWipe, .verifiedKeepCard: return "checkmark.seal.fill"
+        case .failed: return stopped ? "hand.raised.fill" : "exclamationmark.octagon.fill"
+        case .running: return paused ? "pause.fill" : "arrow.triangle.2.circlepath"
         }
-        // The bounce lives OUTSIDE the switch: each verdict case is its own
-        // subtree, and a freshly inserted safe chip would be born with the
-        // trigger already true — a modifier inside it never sees the change
-        // (codex review). Out here the modifier persists across the swap.
-        .symbolEffect(.bounce, options: .nonRepeating, value: bounceTrigger)
-        .onChange(of: verdict) { _, new in
-            // Set-only, never cleared: assigning `new == .safeToWipe` would
-            // fire a bounce on the INCOMING badge if a settled safeToWipe
-            // ever changed — unreachable today, but this form needs no such
-            // invariant (Opus verification).
-            if !reduceMotion, new == .safeToWipe || (new == .verifiedKeepCard && !needsAttention) {
-                bounceTrigger = true
-            }
-        }
-        .animation(settleAnimation, value: verdict)
-        // ONE stable accessibility element out here, so a verdict change
-        // updates the label VoiceOver is focused on instead of yanking the
-        // element out from under the cursor (each switch branch is a
-        // distinct subtree — codex review).
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(verdict == .running ? phaseText
-                            : ((verdict == .verifiedKeepCard && needsAttention)
-                                || (verdict == .safeToWipe && authorityWithdrawn && copyChanged)
-                               ? Self.attentionLine
-                               : (verdict == .failed && stopped ? Self.stoppedLine
-                                                                : verdict.displayLine)))
     }
 
-    /// A short settle only when a verdict is EARNED. Alarms (failed,
-    /// unverified) must land with full weight — they snap, never spring.
-    private var settleAnimation: Animation? {
-        guard !reduceMotion else { return nil }
-        switch verdict {
-        case .safeToWipe, .verifiedKeepCard:
-            return .spring(duration: 0.35, bounce: 0.15)
-        case .failed, .unverified, .running:
-            return nil
-        }
+    private var success: Bool {
+        !checking && !needsAttention && !historical
+            && (verdict == .safeToWipe || verdict == .verifiedKeepCard)
+    }
+
+    var body: some View {
+        chip(line, symbol)
+            .symbolEffect(.bounce, options: .nonRepeating, value: bounceTrigger)
+            .onChange(of: success) { _, earned in
+                if !reduceMotion, earned { bounceTrigger = true }
+            }
+            .animation(!reduceMotion && success ? .spring(duration: 0.35, bounce: 0.15) : nil,
+                       value: success)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(line)
     }
 
     private func chip(_ text: String, _ symbol: String) -> some View {

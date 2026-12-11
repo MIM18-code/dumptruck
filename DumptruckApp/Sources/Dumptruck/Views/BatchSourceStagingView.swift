@@ -101,6 +101,10 @@ public struct BatchSourceStagingView: View {
             // Same split as the rail: files become one staged set, folders
             // pass through. A refused set is reported here and adds nothing,
             // so the rows already inspected are left alone.
+            if let reason = model.retryConflict(with: urls.map(\.path)) {
+                stagingModel.generalError = reason
+                return false
+            }
             do {
                 let split = try AppModel.splitDroppedPaths(urls.map(\.path))
                 guard !split.ordered.isEmpty else { return false }
@@ -158,7 +162,9 @@ public struct BatchSourceStagingView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Batch Sources")
                     .font(.headline.weight(.semibold))
-                Text("Every card is inspected before it starts. Keep dropping cards here or on the rail.")
+                Text(model.stagedCardStartsBesideBatch
+                     ? "Start here copies only the cards below. Start Offload in the main window also includes the separate source when ready."
+                     : "Every card is inspected before it starts. Keep dropping cards here or on the rail.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -349,9 +355,7 @@ public struct BatchSourceStagingView: View {
     /// A cleared batch leaves nothing staged: loose sets that only this
     /// batch referred to are scratch and go now.
     private func clearBatch() {
-        let abandoned = stagingModel.candidates.map(\.path)
-        stagingModel.cancelStaging()
-        for path in abandoned { model.releaseLooseSourceIfUnused(path) }
+        stagingModel.clearBatch(appModel: model)
         dismiss()
     }
 

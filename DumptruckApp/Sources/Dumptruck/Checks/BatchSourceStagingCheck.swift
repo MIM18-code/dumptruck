@@ -217,6 +217,21 @@ static func testInvalidPathRejection() async {
         TestRecorder.shared.recordFail(message: "Unexpected error \(error)", line: #line)
     }
 
+    // Both siblings exist. Trimming either the source or destination
+    // before the identity check would approve the wrong path.
+    fs.registerDirectory("/Volumes/Card", devId: 4, fileId: 41)
+    fs.registerDirectory("/Volumes/Card ", devId: 4, fileId: 42)
+    do {
+        let rows = try await core.stageBatch(candidateSourcePaths: ["/Volumes/Card "],
+                                             destinationRoots: ["/Volumes/Backup "])
+        assertEqual(rows.first?.normalizedSourcePath, "/Volumes/Card ", "Preserve the selected path")
+        assertEqual(rows.first?.identityPin.fileId, 42, "Pin the selected sibling")
+        assertEqual(rows.first?.destinationLanes.first?.lanePath, "/Volumes/Backup /Card",
+                    "Trim the card name alone")
+    } catch {
+        TestRecorder.shared.recordFail(message: "Path with a trailing space failed: \(error)", line: #line)
+    }
+
     // Whitespace only path
     do {
         _ = try await core.stageBatch(candidateSourcePaths: ["   "], destinationRoots: ["/Volumes/Backup"])

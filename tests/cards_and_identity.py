@@ -377,6 +377,85 @@ def corrupt_registry_tests(base):
               code == 0 and notice not in out, out[-300:])
 
 
+def verification_identity_tests(base):
+    """Changing a clip after it was read cannot produce a clean verify."""
+    import contextlib
+    import io
+    from pathlib import Path
+    from unittest.mock import patch
+    from dumptruck import cli as driver, hasher
+
+    print("\n== identities during Verify Old Copies ==")
+    src = Path(base, "verify-source")
+    dest = Path(base, "verify-dest")
+    dest.mkdir()
+    # Both a sealed .mhl and media under ascmhl_camera can be legitimate
+    # card content, even though the completeness walk ignores sidecars.
+    names = ["a.mhl", "ascmhl_camera/proof.bin", "clips/A.mov", "z.mov"]
+    for name in names:
+        touch(src, name)
+    code, out = cli({"DUMPTRUCK_HOME": os.path.join(base, "verify-home")},
+                    "offload", str(src), str(dest), "--label", "CHECK",
+                    "--no-report", "--no-source-verify")
+    check("verify fixture sealed", code == 0, out[-500:])
+    if code:
+        return
+    root = dest / "CHECK"
+    real_hash = hasher.hash_file_at
+
+    def verify(change=None):
+        reads = []
+
+        def at_last_file(fd, rel, *args, **kwargs):
+            reads.append(rel)
+            if change and rel == "z.mov":
+                change()
+            return real_hash(fd, rel, *args, **kwargs)
+
+        output = io.StringIO()
+        with patch.object(hasher, "hash_file_at", at_last_file), contextlib.redirect_stdout(output):
+            code = driver.main(["verify", str(root), "--allow-new", "--json"])
+        summary = json.loads(output.getvalue())
+        return code, summary, reads
+
+    code, result, reads = verify()
+    check("stable verify hashes each clip once, including sealed sidecars",
+          code == 0 and result["passed"] == len(names) and reads == names, str(result))
+
+    for rel, operation in [("clips/A.mov", "remove"), ("clips/A.mov", "overwrite"),
+                           ("a.mhl", "replace"), ("ascmhl_camera/proof.bin", "remove")]:
+        clip = root / rel
+        original, previous = clip.read_bytes(), clip.stat()
+        changed = bytes(b ^ 255 for b in original)
+        moved = root / "moved.bin"
+
+        def change():
+            if operation == "remove":
+                clip.rename(moved)
+            elif operation == "overwrite":
+                clip.write_bytes(changed)
+                os.utime(clip, ns=(previous.st_atime_ns, previous.st_mtime_ns + 2_000_000_000))
+            else:
+                moved.write_bytes(changed)
+                os.utime(moved, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+                os.replace(moved, clip)
+
+        code, result, reads = verify(change)
+        category = "missing" if operation == "remove" else "unverifiable"
+        check(f"verify withdraws the pass if we {operation} {rel} during a later hash",
+              code == 1 and result["passed"] == len(names) - 1
+              and result[category] == [rel] and reads == names,
+              str(result))
+        if moved.exists():
+            moved.rename(clip)
+        else:
+            clip.write_bytes(original)
+
+    code, result, reads = verify()
+    check("a quiet recheck after restoring all clips verifies the copy",
+          code == 0 and result["passed"] == len(names), str(result))
+
+
 def source_release_tests(base):
     """The public source export refuses a file list that forgets a source file."""
     print("\n== public source list completeness ==")
@@ -432,6 +511,7 @@ def main():
     pulled_card_tests(base)
     concurrent_record_tests(base)
     corrupt_registry_tests(base)
+    verification_identity_tests(base)
     source_release_tests(base)
     formula_version_tests()
     print(f"\n{'='*50}\n{len(PASS)} passed, {len(FAIL)} failed")

@@ -255,7 +255,7 @@ def _unmanifested_names(observed, manifest_names):
     return new
 
 
-def _walk_pinned_verify_tree(root_fd):
+def _walk_pinned_verify_tree(root_fd, check_file):
     """Return non-MHL relative files using descriptor-only traversal.
 
     ``os.walk(card_root)`` is not sufficient for verify: a nested directory
@@ -331,10 +331,6 @@ def _walk_pinned_verify_tree(root_fd):
                     raise OSError(f"directory replaced during verification: {rel}")
                 continue
             if stat.S_ISREG(st.st_mode):
-                if at_root and (name.endswith(".mhl")
-                                or name.endswith(".receipt.json")):
-                    continue
-                files.add(rel)
                 try:
                     after = os.lstat(name, dir_fd=dir_fd)
                 except OSError as e:
@@ -342,6 +338,11 @@ def _walk_pinned_verify_tree(root_fd):
                 if ((after.st_dev, after.st_ino, after.st_mode)
                         != snapshot[name]):
                     raise OSError(f"file replaced during verification: {rel}")
+                # A generated sidecar is exempt from the new-file list.
+                # A sealed file with the same suffix must still be checked.
+                check_file(rel, after)
+                if not (at_root and name.endswith((".mhl", ".receipt.json"))):
+                    files.add(rel)
                 continue
             raise OSError(f"non-regular object in verification tree: {rel}")
 
@@ -594,21 +595,21 @@ def cmd_offload(args):
     # and its media analysis are optional (desktop QA round 6, R6-01).
     if True:
         try:
-            # Probe the destination with the most good copies; ties keep the
-            # first, so a dropped first drive does not blank every clip.
-            good = ("verified", "skipped", "trusted", "size-only")
-            roots = [os.path.join(d, label) for d in result.destinations]
-            first_card_root = max(roots, key=lambda cr: sum(
-                f.dest_status.get(cr) in good for f in result.files))
-            # Probe each clip where it sits on that destination: a file
-            # saved beside an older one of the same name is not at its card
-            # path there. The report still lists it by its card path. Only
-            # clips this run verified, matched or trusted there are probed,
-            # so a failed row never shows an older clip's picture.
-            placed = {f.dest_rel(first_card_root): f.rel_path for f in result.files
-                      if f.dest_status.get(first_card_root) in good}
             minfo = {}
             if not args.no_report:
+                # Probe the destination with the most good copies; ties keep the
+                # first, so a dropped first drive does not blank every clip.
+                good = ("verified", "skipped", "trusted", "size-only")
+                roots = [os.path.join(d, label) for d in result.destinations]
+                first_card_root = max(roots, key=lambda cr: sum(
+                    f.dest_status.get(cr) in good for f in result.files))
+                # Probe each clip where it sits on that destination: a file
+                # saved beside an older one of the same name is not at its card
+                # path there. The report still lists it by its card path. Only
+                # clips this run verified, matched or trusted there are probed,
+                # so a failed row never shows an older clip's picture.
+                placed = {f.dest_rel(first_card_root): f.rel_path for f in result.files
+                          if f.dest_status.get(first_card_root) in good}
                 minfo = {placed[rel]: info for rel, info in media.analyze_card(
                     first_card_root, list(placed), thumbs=not args.no_thumbs,
                     slate_first=args.slate_first,
@@ -686,10 +687,13 @@ def cmd_verify(args):
     """
     card_root = os.path.normpath(args.folder)
     t0 = time.time()
-    passed, failed, missing, unverifiable = [], [], [], []
+    passed = 0
+    pending = {}
+    failed, missing, unverifiable = [], [], []
     chain_problems, new = [], []
     f_nocache_all = True
     hashed_count = 0
+    manifest_count = 0
     root_fd = None
     root_pin = None
     history_pin = None
@@ -701,8 +705,11 @@ def cmd_verify(args):
         else:
             for p in summary["chain_problems"]:
                 print(f"  !! CHAIN: {p}", file=sys.stderr)
-            print(f"Checksum re-read {summary['passed']}/"
-                  f"{summary['passed'] + summary['failed_count'] + summary['missing_count']} files "
+            for p in summary["missing"]:
+                print(f"  !! MISSING {p}", file=sys.stderr)
+            for p in summary["unverifiable"]:
+                print(f"  !! COULD NOT VERIFY {p}", file=sys.stderr)
+            print(f"Checksums matched for {summary['passed']}/{manifest_count} files "
                   f"in {summary['seconds']}s; {summary['failed_count']} failed, "
                   f"{summary['missing_count']} missing, {summary['new_count']} new"
                   f"{', ' + str(summary['unverifiable_count']) + ' unverifiable' if summary['unverifiable_count'] else ''}; "
@@ -711,8 +718,8 @@ def cmd_verify(args):
                 print("  NOTE: unmanifested new files make this card INCOMPLETE as sealed "
                       "(--allow-new to accept)", file=sys.stderr)
             if summary["unverifiable"]:
-                print("  NOTE: unverifiable evidence never grants source/eject authority",
-                      file=sys.stderr)
+                print("  Keep the card. Check the listed files and verify again "
+                      "when the folder is idle.", file=sys.stderr)
         return exit_code
 
     def card_folder_hint(problems):
@@ -772,6 +779,7 @@ def cmd_verify(args):
                                    seconds=time.time() - t0, f_nocache=False)
             return emit(summary, 1)
 
+        manifest_count = len(manifest)
         for rel, info in sorted(manifest.items()):
             if not isinstance(rel, str) or len(rel.encode("utf-8")) > hasher.MAX_RELATIVE_PATH_BYTES:
                 unverifiable.append(str(rel))
@@ -782,34 +790,56 @@ def cmd_verify(args):
                 unverifiable.append(rel)
                 continue
             try:
-                got, nocache = hasher.hash_file_at(
-                    root_fd, rel, [fmt], fd_setup=macio.setup_verify_fd)
+                got, nocache, identity_at_read = hasher.hash_file_at(
+                    root_fd, rel, [fmt], fd_setup=macio.setup_verify_fd,
+                    with_identity=True)
                 hashed_count += 1
                 f_nocache_all = f_nocache_all and nocache
+            except FileNotFoundError:
+                missing.append(rel)
+                continue
             except (OSError, ValueError):
-                # Missing is distinguished only when the descriptor-relative
-                # open proves ENOENT.  Symlink, FIFO, nested swap, and other
-                # read failures remain unverifiable, never a checksum pass.
-                try:
-                    os.stat(rel, dir_fd=root_fd, follow_symlinks=False)
-                except FileNotFoundError:
-                    missing.append(rel)
-                except OSError:
-                    unverifiable.append(rel)
-                else:
-                    unverifiable.append(rel)
+                # Do not follow intermediate symlinks with a path-based stat
+                # after the descriptor-relative open refused them.
+                unverifiable.append(rel)
                 continue
             if got[fmt] == info["hashes"][fmt]:
-                passed.append(rel)
+                pending[rel] = identity_at_read
             else:
                 failed.append(rel)
                 if not args.json:
                     print(f"  !! FAILED {rel}", file=sys.stderr)
 
-        # Completeness is a second descriptor-relative snapshot.  It refuses
-        # traversal races instead of accepting a partial os.walk result.
+        # Reuse the final walk's metadata reads. A checksum match alone
+        # cannot confirm that an earlier clip survived the rest of the run.
+        def check_file(rel, st):
+            nonlocal passed
+            expected = pending.pop(rel, None)
+            if expected is None:
+                return
+            if hasher.file_identity(st) == expected:
+                passed += 1
+            else:
+                unverifiable.append(rel)
+
         try:
-            observed = _walk_pinned_verify_tree(root_fd)
+            observed = _walk_pinned_verify_tree(root_fd, check_file)
+            # The listing can spell a file differently (HFS+ decomposes
+            # Unicode) or omit a sealed item under an ignored directory.
+            # Check such names as written, under the same pinned root.
+            for rel, expected in pending.items():
+                try:
+                    current = hasher.file_identity_at(root_fd, rel)
+                except FileNotFoundError:
+                    missing.append(rel)
+                except OSError:
+                    unverifiable.append(rel)
+                else:
+                    if current == expected:
+                        passed += 1
+                    else:
+                        unverifiable.append(rel)
+            pending.clear()
             unmanifested = _unmanifested_names(observed, manifest)
             if len(unmanifested) > _VERIFY_MAX_LIST_ITEMS:
                 # Bound the frame BEFORE materializing the sorted list, and
@@ -818,6 +848,7 @@ def cmd_verify(args):
             new = sorted(unmanifested)
         except OSError as e:
             unverifiable.append(f"(traversal failed: {e})")
+            unverifiable.extend(pending)
 
         if not _verify_root_still_bound(root_path, root_fd, root_pin):
             unverifiable.append("(selected verify root was replaced during verification)")
@@ -846,7 +877,7 @@ def cmd_verify(args):
                               "is verified"]
     complete_ok = (not failed and not missing and not chain_problems
                    and not unverifiable and (not new or args.allow_new))
-    summary = _verify_done(passed=len(passed), failed=failed, missing=missing,
+    summary = _verify_done(passed=passed, failed=failed, missing=missing,
                            new=new, unverifiable=unverifiable,
                            chain_problems=chain_problems,
                            seconds=time.time() - t0,

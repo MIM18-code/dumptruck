@@ -6,12 +6,12 @@ identifiers, and media thumbnails or metadata. Destination copies and exported
 reports may disclose these details to anyone who receives them. Local job
 history and settings also retain information about jobs and selected paths.
 
-The app asks GitHub's public API once a day whether a newer release exists.
-The request names no user, job, drive or file. GitHub sees the connection's
-IP address, as any website does, and the standard User-Agent header that macOS
-adds to web requests. That header carries the Dumptruck build number and the
-macOS and network-library versions. Nothing is downloaded until you click
-Download. Settings > Display turns the check off.
+When automatic checks are on, Dumptruck asks GitHub for the list of releases
+at most once a day. You can also check from the Dumptruck menu. GitHub sees
+your connection's IP address. Dumptruck sets the User-Agent header to its
+name and version. The request includes no user name, job, drive or file
+details. You choose when to download an update. Turn off automatic checks
+in Settings > Display.
 
 Remote webhook notifications are optional. When enabled, the app sends the
 configured HTTPS endpoint a job ID, job label, verdict, phase, verification

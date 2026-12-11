@@ -311,6 +311,14 @@ struct JobMessage: Identifiable, Hashable {
     let text: String
 }
 
+/// A later change to a verified copy is a separate fact from the original
+/// engine verdict. Ejecting a backup drive ends the watch without implying damage.
+struct DestinationWithdrawal: Codable, Hashable {
+    let reason: String
+    let root: String?
+    let ejected: Bool
+}
+
 final class Job: ObservableObject, Identifiable {
     let id: UUID
     /// Unique run token passed to the GUI engine. Recovery matches this token
@@ -425,6 +433,7 @@ final class Job: ObservableObject, Identifiable {
     @Published var fullyVerified = false
     @Published var safeToWipe = false
     @Published var physicalDevices = 0
+    @Published var copiesOnSourceDisk = 0
     /// The engine's full_flush_before_close; false when a network share
     /// synced through its server instead (nil: not reported).
     @Published var mediaFlushConfirmed: Bool?
@@ -457,6 +466,7 @@ final class Job: ObservableObject, Identifiable {
     var currentCustodyEcho: String? {
         if hasCustodyFailure { return "damaged copy found, keep the card" }
         if stoppedByOperator { return "stopped · keep the card" }
+        if verdict == .verifiedKeepCard, isFolderOffload { return "folder verified · keep the card" }
         return verifiedNeedsAttention ? "verified · keep the card" : verdict.railEcho
     }
 
@@ -468,6 +478,7 @@ final class Job: ObservableObject, Identifiable {
     /// read" is not here: green must never mean nothing was read.
     nonisolated static func isRoutineWipeBlocker(_ blocker: String) -> Bool {
         blocker.hasPrefix("picked files:")
+            || blocker.hasPrefix("selected folder:")
             || blocker.hasPrefix("copies span only ")
             || blocker.hasPrefix("SAFE TO WIPE needs verified copies on 2 separate drives")
             || blocker == "no consistent second source read this run"
@@ -482,13 +493,22 @@ final class Job: ObservableObject, Identifiable {
     /// check found damage (which demotes SAFE to this verdict), the source
     /// changed mid-copy, a file was left behind, a flush failed.
     var verifiedNeedsAttention: Bool {
-        verdict == .verifiedKeepCard && (hasCustodyFailure || !attentionBlockers.isEmpty)
+        verdict == .verifiedKeepCard && (hasCustodyFailure || destinationWithdrawal?.ejected == false
+                                        || !attentionBlockers.isEmpty)
     }
+
+    var isFolderOffload: Bool { wipeBlockers.contains { $0.hasPrefix("selected folder:") } }
+    static let folderVerifiedLine = "FOLDER VERIFIED · KEEP CARD"
+    static let pendingVerificationLine = "CHECKING · KEEP CARD"
 
     /// The verdict words for this job on every surface that names one job.
     var verdictLine: String {
-        verifiedNeedsAttention || safeWithdrawnByCopyChange
-            ? VerdictBadge.attentionLine : verdict.displayLine
+        if verifiedNeedsAttention || safeWithdrawnByCopyChange { return VerdictBadge.attentionLine }
+        if verdict == .safeToWipe, destinationCheckPending, destinationWithdrawal == nil {
+            return Self.pendingVerificationLine
+        }
+        if verdict == .verifiedKeepCard, isFolderOffload { return Self.folderVerifiedLine }
+        return verdict.displayLine
     }
 
     /// SAFE was withdrawn because a copy changed or went missing, not because
@@ -511,8 +531,11 @@ final class Job: ObservableObject, Identifiable {
     /// receipt; anything unrecognized shows as written. report.py
     /// _plain_blocker mirrors this for the HTML report; change the two together.
     nonisolated static func plainWipeBlocker(_ blocker: String) -> String {
+        if blocker.hasPrefix("selected folder:") {
+            return "Only the selected folder was copied. Keep the card."
+        }
         if blocker.hasPrefix("copies span only 1 known physical device(s); 2+ required") {
-            return "Only one separate drive has a verified copy. Add a second drive to clear this card."
+            return "Only one separate drive has a verified copy. Clearing a card requires two."
         }
         if blocker.hasPrefix("copies span only 0 ") {
             return "Dumptruck couldn't confirm these drives are separate disks."
@@ -947,7 +970,8 @@ final class Job: ObservableObject, Identifiable {
 
     init(label: String, sourcePath: String, destinations: [String],
          sourceAssignmentID: UUID? = nil, id: UUID = UUID(),
-         runID: UUID = UUID(), createdDate: Date = Date()) {
+         runID: UUID = UUID(), createdDate: Date = Date(),
+         destinationWithdrawal: DestinationWithdrawal? = nil) {
         self.id = id
         self.runID = runID
         self.createdDate = createdDate
@@ -955,6 +979,7 @@ final class Job: ObservableObject, Identifiable {
         self.sourcePath = sourcePath
         self.destinations = destinations
         self.sourceAssignmentID = sourceAssignmentID
+        self.destinationWithdrawal = destinationWithdrawal
     }
 
     func markRestoredFromJournal() {
@@ -1046,17 +1071,18 @@ final class Job: ObservableObject, Identifiable {
     /// stays what the offload proved; current wipe authority (rail echo,
     /// one-click eject, Dock checkmark, notification eject) is withdrawn
     /// for good, and a remount does not restore it (desktop QA round 3,
-    /// R3-01). Not persisted: a restored record is never current anyway.
-    @Published private(set) var destinationAuthorityWithdrawn: String?
+    /// R3-01). Save it independently of the bounded list of warnings.
+    @Published private(set) var destinationWithdrawal: DestinationWithdrawal?
+    var destinationAuthorityWithdrawn: String? { destinationWithdrawal?.reason }
     /// The lane root the withdrawal named, so that lane can render the
     /// failure instead of a green summary (desktop QA round 5, R5-01).
-    private(set) var destinationAuthorityWithdrawnRoot: String?
+    var destinationAuthorityWithdrawnRoot: String? { destinationWithdrawal?.root }
     /// True when the withdrawal happened because the drive holding that lane
     /// went away (ejected or unplugged), not because a copied file changed.
     /// Presentation only: authority is withdrawn exactly the same way. At
     /// wrap the DIT ejects the backup drives on purpose, and a red "keep the
     /// card" on every SAFE card read as damage (Joshua, 2026-09-28).
-    private(set) var destinationAuthorityWithdrawnByEjection = false
+    var destinationAuthorityWithdrawnByEjection: Bool { destinationWithdrawal?.ejected == true }
 
     /// The drive name for the ejected-lane wording, nil unless the
     /// withdrawal was an ejection.
@@ -1070,9 +1096,8 @@ final class Job: ObservableObject, Identifiable {
     func withdrawDestinationAuthority(_ reason: String, root: String? = nil,
                                       ejected: Bool = false) -> Bool {
         guard destinationAuthorityWithdrawn == nil else { return false }
-        destinationAuthorityWithdrawn = reason
-        destinationAuthorityWithdrawnRoot = root
-        destinationAuthorityWithdrawnByEjection = ejected && root != nil
+        destinationWithdrawal = DestinationWithdrawal(reason: reason, root: root,
+                                                       ejected: ejected && root != nil)
         warn("current clearing permission withdrawn: \(reason). The verdict above "
              + "records what this run proved; verify the copies again before clearing.")
         return true
@@ -1343,7 +1368,10 @@ struct AllDoneSummary: Equatable {
     /// nil for a single job: its own card and banner already said it.
     @MainActor
     static func from(_ jobs: [Job]) -> AllDoneSummary? {
-        guard jobs.count >= 2 else { return nil }
+        guard jobs.count >= 2, !jobs.contains(where: { $0.destinationCheckPending }) else { return nil }
+        let unit = jobs.contains { job in
+            job.isFolderOffload || job.wipeBlockers.contains { $0.hasPrefix("picked files:") }
+        } ? "offloads" : "cards"
         let failed = jobs.filter { $0.verdict == .failed }.count
         let look = jobs.filter {
             $0.verdict == .unverified || $0.verifiedNeedsAttention
@@ -1351,13 +1379,13 @@ struct AllDoneSummary: Equatable {
         }.count
         let verified = jobs.count - failed - look
         if failed == 0, look == 0 {
-            return AllDoneSummary(line: "All \(jobs.count) cards verified.", tone: .good)
+            return AllDoneSummary(line: "All \(jobs.count) \(unit) verified.", tone: .good)
         }
         var parts: [String] = []
         if verified > 0 { parts.append("\(verified) verified") }
         if look > 0 { parts.append("\(look) \(look == 1 ? "needs" : "need") a look") }
         if failed > 0 { parts.append("\(failed) failed") }
-        return AllDoneSummary(line: "All \(jobs.count) cards done: " + parts.joined(separator: ", ") + ".",
+        return AllDoneSummary(line: "All \(jobs.count) \(unit) done: " + parts.joined(separator: ", ") + ".",
                               tone: failed > 0 ? .failed : .attention)
     }
 }

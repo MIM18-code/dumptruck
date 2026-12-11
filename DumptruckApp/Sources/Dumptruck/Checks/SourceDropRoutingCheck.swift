@@ -49,6 +49,12 @@ enum SourceDropRoutingCheck {
                 == .batch(["/Volumes/A", "/Volumes/B"]),
                 "a single drop with a pending batch must join it, not assign")
 
+        // A retry belongs to its saved plan, even when just one more
+        // card is clicked or dragged onto the rail.
+        require(AppModel.routeSourceDrop(["/Volumes/B"], staged: "/Volumes/A", pendingBatch: [],
+                                         retryStaged: true) == .batch(["/Volumes/B"]),
+                "a staged retry stays separate from the batch")
+
         // 7. Nothing dropped: no route.
         require(AppModel.routeSourceDrop([], staged: "/Volumes/A", pendingBatch: []) == nil,
                 "empty drop routes nowhere")
@@ -211,7 +217,19 @@ enum SourceDropRoutingCheck {
         require(!model.stagedSourceAlreadyRan, "the new card has not run yet")
         require(model.stageDroppedSources([cardB]) == .batch([cardC, cardB]),
                 "an unrun staged card still leads the batch")
-        model.batchStagingModel.cancelStaging()
+        model.batchStagingModel.clearBatch(appModel: model)
+        require(model.sourcePath == nil && model.batchStagingModel.candidates.isEmpty,
+                "Clear Batch cannot leave its first card queued for main Start")
+
+        // Review Batch uses this path to narrow a promoted source.
+        let picked = cardC + "/one.mov"
+        try Data("one".utf8).write(to: URL(fileURLWithPath: picked))
+        model.stageDroppedSources([cardC])
+        model.stageDroppedSources([cardB])
+        model.removeCandidatesNarrowed(byDropped: [picked])
+        require(model.sourcePath == nil && model.batchStagingModel.candidates.map(\.path) == [cardB],
+                "picking one clip from a promoted source removes the whole card from both places")
+        model.batchStagingModel.clearBatch(appModel: model)
         model.terminateAllEngines()
     }
 }

@@ -99,8 +99,8 @@ class FileResult:
     # after the commit. The app checks its post-verdict watch baseline against
     # this instead of reading every copied byte a third time.
     dest_identity: dict = field(default_factory=dict)
-    # card_root -> (size, mtime_ns) of a file already there that matched by
-    # content. Only the pre-seal recheck reads it; the app never does.
+    # The engine also checks files already on the drive. These identities
+    # are only for the checks around sealing and never go out to the app.
     seal_identity: dict = field(default_factory=dict)
 
     def dest_rel(self, card_root) -> str:
@@ -244,6 +244,12 @@ class OffloadResult:
     # not a card and stay where they are, so the wipe verdict is never
     # authorized no matter how clean the copy was.
     loose_files: bool = False
+    # A successful folder copy proves nothing about the rest of the card.
+    # Only a mounted root established while the source was pinned qualifies.
+    whole_volume: bool = False
+    # Keep the identities, not open descriptors, for the report writer.
+    source_identity: tuple[int, int] | None = None
+    destination_identities: dict = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -278,6 +284,8 @@ class OffloadResult:
         # file therefore disqualifies the whole destination, and a pure
         # continuation (everything trusted) verifies nothing.
         for cr in card_roots:
+            if cr in self.identity_failed_roots:
+                continue
             statuses = [f.dest_status.get(cr) for f in self.files if not f.skipped]
             if (statuses and not any(f.skipped for f in self.files)
                     and all(s in ("verified", "skipped") for s in statuses)):
@@ -348,11 +356,14 @@ class OffloadResult:
             and self.uncopied_source_objects == 0
             and not self.camera_history_failed
             and self.trusted_prior_files == 0
+            and self.whole_volume
             and not self.loose_files
         )
         blockers = []
         if self.loose_files:
             blockers.append("picked files: this run copied chosen files, not a whole card")
+        elif not self.whole_volume:
+            blockers.append("selected folder: this run copied a folder, not a whole card")
         if not self.fully_verified:
             blockers.append("copy is not fully verified")
         revoked = sorted({self.network_roots[cr] for cr in verified_roots
@@ -372,6 +383,11 @@ class OffloadResult:
                     f"has {len(devices)}. {', '.join(revoked)} stopped counting: its "
                     "network address answered as this Mac's, or its connection changed, "
                     "during the job")
+            elif on_source and src_stores == NETWORK_SHARE_STORES:
+                blockers.append(
+                    f"SAFE TO WIPE needs verified copies on 2 separate drives; this run "
+                    f"has {len(devices)}. The source is on a network share. Other shares "
+                    "count together with it, so they add no independent backup.")
             elif on_source:
                 folders = sorted(os.path.dirname(cr) for cr in on_source)
                 names = ", ".join(folders)
@@ -430,6 +446,8 @@ class OffloadResult:
         # in which the source was never read at all.
         hashed_any = any(f.hashes for f in self.files)
         return {
+            "source_scope": ("picked_files" if self.loose_files else
+                             "whole_volume" if self.whole_volume else "folder"),
             "source_read_count": (2 if self.source_reread_ok is not None
                                   else (1 if hashed_any else 0)),
             "destination_readback": self.verify_mode == "full",
@@ -445,6 +463,8 @@ class OffloadResult:
             "files_trusted_from_prior_generations": self.trusted_prior_files,
             "independently_verified_destinations": len(verified_roots),
             "distinct_physical_devices": len(devices),
+            # Shares form one conservative group, not a known physical disk.
+            "copies_on_source_disk": 0 if src_stores == NETWORK_SHARE_STORES else len(on_source),
             "safe_to_wipe_source": safe,
             "safe_to_wipe_blockers": blockers,
         }
@@ -1371,6 +1391,39 @@ def _reject_containment(source_root, dest_roots):
                 "a source inside a destination invites overwrites. Refused.")
 
 
+def _still_pinned(path, pin):
+    try:
+        st = os.lstat(path)
+        return (stat_mod.S_ISDIR(st.st_mode)
+                and (st.st_dev, st.st_ino) == pin
+                and os.path.realpath(path) == path)
+    except OSError:
+        return False
+
+
+def _is_volume_root(source_fd, source_root, source_pin):
+    """Require the mounted root to be the very directory we opened.
+
+    On macOS fstatfs identifies the mount through the pinned descriptor.
+    A similarly named folder, including a stale /Volumes entry, is not
+    evidence that this run covered the volume. Unknown means folder only.
+    """
+    if macio.IS_MACOS:
+        volume = macio.describe_volume(source_fd)
+        if not volume or not os.path.isabs(volume[0]):
+            return False
+        mount = volume[0]
+    else:
+        if not os.path.ismount(source_root):
+            return False
+        mount = source_root
+    try:
+        st = os.lstat(mount)
+    except OSError:
+        return False
+    return stat_mod.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == source_pin
+
+
 def _ascmhl_ident(root_fd):
     """(st_dev, st_ino) of the ascmhl/ DIRECTORY at its canonical name under
     the pinned root, or None when absent/non-directory. Appending generations
@@ -1389,31 +1442,41 @@ class _SealBindingError(RuntimeError):
 
 
 def _drop_vanished_copies(result, cr, root_fd, ev):
-    """Right before sealing, re-stat every copy this root's verdict counts
-    (verified, content-matched or trusted) through the pinned root. A copy
-    that is gone, is no longer a regular file, or changed size or mtime since
-    its commit is failed here, never sealed as verified. Inode is not
-    compared: shares and some exFAT drivers renumber files."""
+    """Check copies through the pinned root before and after sealing.
+
+    A replacement can preserve both size and mtime. Where a share or exFAT
+    driver renumbers a file, prove the content again instead of silently
+    accepting an identity change. The ordinary path is metadata only.
+    """
+    dropped = False
     for fr in result.files:
-        if fr.dest_status.get(cr) not in ("verified", "skipped", "trusted"):
+        status = fr.dest_status.get(cr)
+        if status not in ("verified", "skipped", "trusted", "size-only"):
             continue
         rel = fr.dest_rel(cr)
         leaf = None
         try:
             leaf = _secure_leaf_fd(root_fd, os.path.dirname(rel))
-            st = os.stat(os.path.basename(rel), dir_fd=leaf, follow_symlinks=False)
-            ok = stat_mod.S_ISREG(st.st_mode) and st.st_size == fr.size
-            ident = fr.dest_identity.get(cr)
-            if ok and ident is not None:
-                ok = (st.st_size, st.st_mtime_ns) == (ident["size"], ident["mtime_ns"])
-            elif ok and cr in fr.seal_identity:
-                ok = (st.st_size, st.st_mtime_ns) == fr.seal_identity[cr]
+            name = os.path.basename(rel)
+            current = _stat_identity(name, leaf)
+            expected = fr.seal_identity.get(cr) or fr.dest_identity.get(cr)
+            ok = current is not None and current["size"] == fr.size
+            if ok and status != "size-only" and current != expected:
+                # A trusted skip alone carries no hash from this run.
+                ok = (status != "trusted"
+                      and (expected is None or current["mtime_ns"] == expected["mtime_ns"])
+                      and _cold_hash(name, result, dir_fd=leaf) == fr.hashes.get("xxh64")
+                      and _stat_identity(name, leaf) == current)
+                if ok:
+                    fr.seal_identity[cr] = current
+                    fr.dest_identity.pop(cr, None)
         except OSError:
             ok = False
         finally:
             if leaf is not None:
                 os.close(leaf)
         if not ok:
+            dropped = True
             msg = (f"{rel} -> {cr}: the verified copy went missing or changed "
                    "before the job finished; it does not count as a copy")
             fr.dest_status[cr] = "failed"
@@ -1424,6 +1487,7 @@ def _drop_vanished_copies(result, cr, root_fd, ev):
             fr.errors.append(msg)
             result.errors.append(msg)
             ev({"event": "file_failed", "path": fr.rel_path, "error": msg})
+    return dropped
 
 
 def _seal_manifests(result, card_roots, root_fds, root_pins, ev):
@@ -1434,6 +1498,7 @@ def _seal_manifests(result, card_roots, root_fds, root_pins, ev):
     flows through the SAME pinned descriptor the copies were verified under,
     re-checked against its identity pin immediately before sealing."""
     from . import mhl
+    bindings = {}
     for cr in card_roots:
         if cr in result.identity_failed_roots:
             result.errors.append(
@@ -1443,8 +1508,8 @@ def _seal_manifests(result, card_roots, root_fds, root_pins, ev):
         warn_before = len(result.warnings)
         m_before = len(result.manifests)
         try:
-            st = os.lstat(cr)
-            if (st.st_dev, st.st_ino) != root_pins[cr]:
+            if not _still_pinned(cr, root_pins[cr]):
+                result.identity_failed_roots.append(cr)
                 raise RuntimeError("destination changed identity at sealing time")
             _drop_vanished_copies(result, cr, root_fds[cr], ev)
             # Binding reference: the ascmhl/ identity trusted history was
@@ -1483,6 +1548,8 @@ def _seal_manifests(result, card_roots, root_fds, root_pins, ev):
                     f"{ASCMHL_DIRNAME}/ was renamed or replaced during "
                     "sealing, so what is there now is not what this run "
                     "verified")
+            if expected is not None:
+                bindings[cr] = expected
         except _SealBindingError as e:
             # Nothing reported for this root can be trusted to exist at its
             # canonical path — retract, fail, never attest.
@@ -1510,6 +1577,49 @@ def _seal_manifests(result, card_roots, root_fds, root_pins, ev):
             # when a later writer failed (round-13 finding 5).
             for w in result.warnings[warn_before:]:
                 ev({"event": "source_warning", "message": w})
+    return bindings
+
+
+def _check_sealed_copies(result, root_fds, held_locks, bindings, ev):
+    """An earlier drive can change while another writes its manifests.
+
+    Check the data after the *last* writer. Then check all folder bindings
+    together, so losing an earlier root during a later scan also counts.
+    """
+    lost = set()
+    for cr, fd in root_fds.items():
+        if cr in result.identity_failed_roots:
+            continue
+        if not _still_pinned(cr, result.destination_identities[cr]):
+            lost.add(cr)
+            continue
+        if _drop_vanished_copies(result, cr, fd, ev):
+            # That drive's checksum lists were sealed before the loss. Keep
+            # the actual history for diagnosis and Verify Old Copies, but
+            # do not hand out stale lists in this run's receipt or GUI.
+            result.manifests = [path for path in result.manifests
+                                if not path.startswith(cr + os.sep)]
+    for cr, fd in root_fds.items():
+        if (cr in result.identity_failed_roots or cr in lost
+                or not _still_pinned(cr, result.destination_identities[cr])
+                or not _lock_is_named(fd, held_locks[cr])):
+            for fr in result.files:
+                if fr.dest_status.get(cr) in ("verified", "trusted", "skipped", "size-only"):
+                    fr.dest_status[cr] = "failed"
+                    fr.dest_identity.pop(cr, None)
+                    fr.skipped = False
+            if cr in result.identity_failed_roots:
+                continue  # The engine already reported this failure before sealing.
+            result.identity_failed_roots.append(cr)
+            reason = "the destination changed or disconnected"
+        elif cr in bindings and _ascmhl_ident(fd) != bindings[cr]:
+            reason = f"the {ASCMHL_DIRNAME}/ checksum folder was moved or replaced"
+        else:
+            continue
+        result.manifests = [path for path in result.manifests if not path.startswith(cr + os.sep)]
+        msg = f"{cr}: {reason} while finishing the job. Keep the card and offload again."
+        result.errors.append(msg)
+        ev({"event": "file_failed", "path": "(manifest)", "error": msg})
 
 
 def _dest_is_case_sensitive(path):
@@ -1596,7 +1706,7 @@ def offload(
         started_at=time.time(),
         verify_mode=verify_mode,
         source_reread_requested=bool(source_reread),
-        loose_files=bool(loose_files),
+        loose_files=bool(loose_files or selection is not None),
     )
     card_roots = [os.path.join(d, label) for d in result.destinations]
     # The initial scan is the copy PLAN — tie its identity to the pin taken
@@ -1731,6 +1841,9 @@ def offload(
             raise RuntimeError(
                 "The source changed identity between the scan and the start "
                 "(the card was swapped or remounted). Start again. Nothing was copied.")
+        result.source_identity = source_pin
+        result.whole_volume = not result.loose_files and _is_volume_root(
+            source_fd, source_root, source_pin)
         # Snapshot the source's disks while pinned, so a remount mid-job
         # cannot hide that a destination shares the card's disk.
         _src_probed = macio.physical_stores(source_root)
@@ -1773,6 +1886,7 @@ def offload(
                     f"destination card folder {cr} is the source folder "
                     "itself. Refused.")
 
+        result.destination_identities = dict(root_pins)
         # Snapshot the physical topology NOW, bracketed by pin checks —
         # attestation() must consume this snapshot, never re-resolve live
         # paths after the pinned lifetime (a post-run mount swap fabricated
@@ -1859,13 +1973,17 @@ def offload(
                                source_pin, early_camera_inventory, source_fd,
                                verify_admission, _begin_writing,
                                selection=selection)
-        # Still pinned: withdraw any share whose address turned local or whose
-        # mount changed at any point during the copy (Sol S11).
+        # Manifests and final checks run with the descriptors and job flocks
+        # still held. Keep watching shares through the manifest writes too.
+        bindings = _seal_manifests(result, card_roots, root_fds, root_pins, ev)
         for cr in share_watch.finish(root_fds):
             result.counted_shares.discard(cr)
             result.revoked_shares.add(cr)
-        # Manifests seal HERE — descriptors and job flocks still held.
-        _seal_manifests(result, card_roots, root_fds, root_pins, ev)
+        _check_sealed_copies(result, root_fds, held_locks, bindings, ev)
+        if not _still_pinned(source_root, source_pin) and not result.errors:
+            msg = "The source changed or disconnected while finishing the job. Offload again."
+            result.errors.append(msg)
+            ev({"event": "file_failed", "path": "(source)", "error": msg})
         return result
     finally:
         share_watch.halt()
@@ -2274,20 +2392,37 @@ class _VerifyCommitWorker(threading.Thread):
             if ok:
                 commit_error = self._commit(task)
                 if commit_error is None:
+                    task["committed"] = True
                     identity = task.get("committed_identity")
                     if pre_read is None or identity is None or any(
                             pre_read[k] != identity[k] for k in ("dev", "ino", "size", "mtime_ns")):
-                        identity = None  # continuity unproven: the app hashes it
+                        # Some volumes renumber files on rename. Recheck the
+                        # final name in this drive's worker while the other
+                        # drives can keep moving. Send the proven identity to
+                        # the app so neither sealing nor the app needs a third
+                        # full read. A new inode alone cannot prove continuity.
+                        beat["done"] = 0
+                        try:
+                            with self.admission.verify(cr):
+                                matched = (identity is not None and identity["size"] == entry.size
+                                           and _cold_hash(task["final"], self.result,
+                                                          progress=_verify_progress,
+                                                          dir_fd=task["leaf_fd"]) == fr.hashes["xxh64"]
+                                           and _stat_identity(task["final"], task["leaf_fd"]) == identity)
+                        except OSError as e:
+                            matched = False
+                            read_error = e
+                        if not matched:
+                            reason = str(read_error or "copy changed or disappeared after rename")
+                            with self.lock:
+                                fr.dest_status[cr] = "failed"
+                                self.result.errors.append(f"{entry.rel_path} -> {cr}: {reason}")
+                            self.ev({"event": "verification_failed", "path": entry.rel_path,
+                                     "destination": cr, "error": reason})
+                            return
                     with self.lock:
                         fr.dest_status[cr] = "verified"
-                        if identity is not None:
-                            fr.dest_identity[cr] = identity
-                        elif pre_read is not None:
-                            # Drives that renumber a file on rename give no
-                            # identity for the app; the pre-seal recheck
-                            # still compares size and mtime.
-                            fr.seal_identity[cr] = (pre_read["size"], pre_read["mtime_ns"])
-                    task["committed"] = True
+                        fr.dest_identity[cr] = identity
                 else:
                     with self.lock:
                         fr.dest_status[cr] = ("conflict"
@@ -2394,7 +2529,7 @@ def _name_key(rel):
 
 def _place_beside(root_fd, rel_path, size, want_hash, result, reserved):
     """Where a file goes when a DIFFERENT file already has its name at this
-    destination. Returns ("match", rel, (size, mtime_ns)) when an earlier run
+    destination. Returns ("match", rel, identity) when an earlier run
     already saved these exact bytes beside it, else ("free", rel, None) for
     the first numbered name nothing uses. `reserved` holds name keys that are spoken for: every
     path the source carries, and names handed out earlier in this run.
@@ -2415,11 +2550,16 @@ def _place_beside(root_fd, rel_path, size, want_hash, result, reserved):
                     and _cold_hash(candidate, result, dir_fd=leaf) == want_hash:
                 # The stat was taken before the read: the pre-seal recheck
                 # compares against it.
-                return "match", rel, (st.st_size, st.st_mtime_ns)
+                return "match", rel, _file_identity(st)
         raise OSError(errno.EEXIST, f"every name up to "
                                     f"{_beside_name(name, BESIDE_LIMIT)} is in use")
     finally:
         os.close(leaf)
+
+
+def _file_identity(st):
+    return {"dev": st.st_dev & 0xFFFFFFFF, "ino": st.st_ino, "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns, "ctime_ns": st.st_ctime_ns}
 
 
 def _stat_identity(name, leaf_fd):
@@ -2433,8 +2573,7 @@ def _stat_identity(name, leaf_fd):
         return None
     if not stat_mod.S_ISREG(st.st_mode):
         return None
-    return {"dev": st.st_dev & 0xFFFFFFFF, "ino": st.st_ino, "size": st.st_size,
-            "mtime_ns": st.st_mtime_ns, "ctime_ns": st.st_ctime_ns}
+    return _file_identity(st)
 
 
 def _file_done_event(fr, entry):
@@ -2502,15 +2641,7 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
     def _root_gone(path, pin):
         # The same identity test _source_intact and _require_pinned use: a
         # pulled card or drive fails it, one unreadable file does not.
-        if pin is None:
-            return False
-        try:
-            st = os.lstat(path)
-            return not (stat_mod.S_ISDIR(st.st_mode)
-                        and (st.st_dev, st.st_ino) == pin
-                        and os.path.realpath(path) == path)
-        except OSError:
-            return True
+        return pin is not None and not _still_pinned(path, pin)
 
     def _dead_reason(cr, err):
         # Not on ENOSPC: a full drive may still take the smaller files after
@@ -2586,8 +2717,7 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                 if (twin and hist and hist.get("size") == entry.size
                         and not reverify_existing):
                     state[cr] = "trusted"
-                    # For the pre-seal recheck: a rewrite moves the mtime.
-                    fr.seal_identity[cr] = (st.st_size, st.st_mtime_ns)
+                    fr.seal_identity[cr] = _file_identity(st)
                 elif exists:
                     state[cr] = "conflict"
                 else:
@@ -2754,7 +2884,7 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                         fr.errors.append(f"conflict read failed at {cr}: {e}")
                     if existing == fr.hashes.get("xxh64"):
                         fr.dest_status[cr] = "skipped"
-                        fr.seal_identity[cr] = (_adj_st.st_size, _adj_st.st_mtime_ns)
+                        fr.seal_identity[cr] = _file_identity(_adj_st)
                         ev({"event": "file_skipped_content_match", "path": entry.rel_path,
                             "bytes": entry.size, "destination": cr})
                     elif existing is None:
@@ -2948,13 +3078,7 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
         """The source path must still be the SAME directory it was at pin time
         — a source swapped for a symlink to a verified destination would let
         the re-read 'prove' the copy against itself (round-11 CRITICAL)."""
-        try:
-            st = os.lstat(source_root)
-            ok = (stat_mod.S_ISDIR(st.st_mode)
-                  and (st.st_dev, st.st_ino) == source_pin
-                  and os.path.realpath(source_root) == source_root)
-        except OSError:
-            ok = False
+        ok = _still_pinned(source_root, source_pin)
         if not ok:
             result.errors.append(
                 f"The source changed identity {when} (the card was swapped or "
@@ -2984,14 +3108,7 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
     # identity checks: trust must never be granted from a directory that is
     # not the pinned destination (round-9 finding 4).
     def _require_pinned(cr, when):
-        try:
-            st = os.lstat(cr)
-            ok = (stat_mod.S_ISDIR(st.st_mode)
-                  and (st.st_dev, st.st_ino) == root_pins[cr]
-                  and os.path.realpath(cr) == cr)
-        except OSError:
-            ok = False
-        if not ok:
+        if not _still_pinned(cr, root_pins[cr]):
             raise RuntimeError(
                 f"{cr}: the destination changed identity {when} (the drive was "
                 "swapped or remounted). Start again. Nothing was copied.")

@@ -19,6 +19,47 @@ enum DesktopQACheck {
         guard condition() else { fatalError(message) }
     }
 
+    @MainActor
+    private static func checkArcadeControls() {
+        // Visit the whole board from every possible first card, both ways.
+        // These walks include both directions of all 120 final pairs.
+        for start in 0..<16 {
+            for direction in [-1, 1] {
+                var visited = Set<Int>()
+                var cursor = start
+                for _ in 0..<4 {
+                    for _ in 0..<4 {
+                        visited.insert(cursor)
+                        cursor = ChecksumPairsView.nextSquare(from: cursor, dx: direction, dy: 0, count: 16)
+                    }
+                    cursor = ChecksumPairsView.nextSquare(from: cursor, dx: 0, dy: direction, count: 16)
+                }
+                require(visited == Set(0..<16) && cursor == start,
+                        "arrows must reach every final pair from square \(start)")
+            }
+        }
+        require(GravelDropView.result(score: 9, catches: 8) == "9 points · 8 clips"
+                && GravelDropView.result(score: 9, catches: 8, separator: ", ") == "9 points, 8 clips"
+                && GravelDropView.result(score: 1, catches: 1) == "1 point · 1 clip",
+                "bonus points must not inflate Gravel Drop catch counts or speech")
+
+        // At both the longest permitted frame and the normal tick, a tap
+        // needs enough time above the pothole to cross its full width.
+        for fps in [20, 60] {
+            let dt = 1 / CGFloat(fps)
+            var lift: CGFloat = 0
+            var velocity = ConvoyTuning.minJumpVelocity
+            var clearance: CGFloat = 0
+            for _ in 0..<fps {
+                (lift, velocity) = ConvoyTuning.jumpStep(lift: lift, velocity: velocity, dt: dt)
+                if lift >= 16 { clearance += dt }
+            }
+            let span = 54 + 2 * ConvoyTuning.hitHalfWidth
+            require(clearance * ConvoyTuning.baseSpeed >= span,
+                    "a short hop must clear a pothole at opening speed at \(fps) fps")
+        }
+    }
+
     struct Timeout: Error {}
 
     final class CallbackCounter: @unchecked Sendable {
@@ -102,8 +143,78 @@ enum DesktopQACheck {
     }
 
     @MainActor
+    static func verdictPresentation() {
+        let folders = ["/tmp/BackupOne/Raws", "/tmp/BackupTwo/Raws", "/tmp/Other"]
+        require(StartSummary.folderName(folders[0], among: folders) == "BackupOne/Raws"
+                && StartSummary.folderName(folders[1], among: folders) == "BackupTwo/Raws"
+                && StartSummary.folderName(folders[2], among: folders) == "Other",
+                "only colliding names should gain a parent folder")
+        let nested = ["/tmp/A/Project/Raws", "/tmp/B/Project/Raws"]
+        require(StartSummary.folderName(nested[0], among: nested) == "A/Project/Raws",
+                "shared project names need another parent")
+        let job = Job(label: "A", sourcePath: "/tmp/Card/DCIM", destinations: Array(folders.prefix(2)))
+        job.phase = .done
+        job.fullyVerified = true
+        job.wipeBlockers = ["selected folder: this run copied a folder, not a whole card"]
+        job.copiesOnSourceDisk = 2
+        require(JobHeaderBand.backupSummary(for: job) == "2 folders · 0 independent backups"
+                && JobHeaderBand.keepCardNote(for: job) == "Keep the card. Both folders are on the source disk.",
+                "two folders on the source disk should not promise an independent backup")
+        job.copiesOnSourceDisk = 0
+        require(JobHeaderBand.keepCardNote(for: job)?.contains("source disk") == false,
+                "zero independent backups alone cannot prove source-disk overlap")
+        job.physicalDevices = 2
+        require(VerdictBadge(job: job, liveClearanceNote: nil).line == "FOLDER VERIFIED · KEEP CARD"
+                && !ReceiptVisibility.isAlarm(job), "a folder copy must be clear about its scope")
+        job.filesCopied = 12
+        job.filesSkipped = 53
+        job.trustedPrior = 53
+        require(JobHeaderBand.checkedFilesLine(for: job) == "12 files checked this run. 53 earlier files skipped.",
+                "a top-up must not say earlier copies were read")
+        job.markRestoredFromJournal()
+        let ids = ReceiptVisibility.decode(ReceiptVisibility.encode([ReceiptVisibility.dismissalID(job)]))
+        require(ReceiptVisibility.isCleared(job, ids: ids), "a receipt dismissal round-trips")
+        job.custodyFailures[folders[0]] = LaterVerification(
+            date: Date(), folder: folders[0], passed: 0, failed: 1, missing: 0, new: 0,
+            unverifiable: 0, chainProblems: 0)
+        require(ReceiptVisibility.isAlarm(job) && !ReceiptVisibility.isCleared(job, ids: ids),
+                "new damage on an earlier receipt must show in Focus on Jobs and the arcade")
+
+        let quiet = (0..<5).map { index -> Job in
+            let other = Job(label: "Q\(index)", sourcePath: "/tmp/Q\(index)", destinations: folders)
+            other.phase = .done
+            other.fullyVerified = true
+            other.markRestoredFromJournal()
+            return other
+        }
+        let earlier = quiet + [job]
+        require(ReceiptVisibility.visible(earlier, focusJobs: true).map(\.id) == [job.id]
+                && ReceiptVisibility.visible(earlier, focusJobs: false).map(\.id)
+                    == quiet.prefix(3).map(\.id) + [job.id],
+                "damage stays visible even behind five more recent receipts")
+
+        let card = Job(label: "B", sourcePath: "/Volumes/B", destinations: folders)
+        card.phase = .done
+        card.fullyVerified = true
+        card.safeToWipe = true
+        card.destinationCheckPending = true
+        require(VerdictBadge(job: card, liveClearanceNote: VerdictBadge.checkingLine).line == "CHECKING · KEEP CARD"
+                && !LiveJobClearing.isClearable(card), "a pending check must not show SAFE or clear as finished")
+        card.destinationCheckPending = false
+        require(VerdictBadge(job: card, liveClearanceNote: nil).line == Job.Verdict.safeToWipe.displayLine,
+                "a successful current check should grant the SAFE badge")
+        require(VerdictBadge(job: card, liveClearanceNote: "Card changed.").line == VerdictBadge.attentionLine,
+                "a stale card must not keep the SAFE badge")
+        card.markRestoredFromJournal()
+        require(VerdictBadge(job: card, liveClearanceNote: nil).line == "VERIFIED AT OFFLOAD"
+                && VerdictBadge(job: card, liveClearanceNote: nil, datedHistory: true).line == card.verdictLine,
+                "the historical result belongs in dated History")
+    }
+
+    @MainActor
     static func run() async throws {
         dismissalRule()
+        verdictPresentation()
         let fm = FileManager.default
         let root = fm.temporaryDirectory
             .appendingPathComponent("dumptruck-desktop-qa-check-\(UUID().uuidString)")
@@ -2021,7 +2132,7 @@ enum DesktopQACheck {
         model.jobs = [unmountCase]
         require(!model.isCurrentSourceVerdict(unmountCase), "a SAFE receipt alone grants no live destination authority")
         require(model.armDestinationAuthority(for: unmountCase), "destination watchers arm on both lanes")
-        for _ in 0..<100 where !model.destinationWatchersReady(for: unmountCase) {
+        for _ in 0..<100 where unmountCase.destinationCheckPending || !model.destinationWatchersReady(for: unmountCase) {
             try await Task.sleep(nanoseconds: 100_000_000)
         }
         require(model.isCurrentSourceVerdict(unmountCase), "checked destinations make the verdict current, ready=\(model.destinationWatchersReady(for: unmountCase)), withdrawn=\(unmountCase.destinationAuthorityWithdrawn ?? "nil"), assignment=\(String(describing: unmountCase.sourceAssignmentID))/\(String(describing: model.sourceAssignmentID)), journal=\(model.journalError ?? "nil")")
@@ -2029,8 +2140,19 @@ enum DesktopQACheck {
         require(model.latestCurrentSafeJob === unmountCase
                     && model.hudPresenceLine == "\(Job.Verdict.safeToWipe.displayLine) · \(unmountCase.label)",
                 "the menu bar names the card behind a SAFE verdict")
+        // Exercise the serialized eject's last check without running diskutil.
+        let queuedVolume = Volume(path: r3Source, name: "R3", isEjectable: true, isExternal: true,
+                                  isLocal: true, totalBytes: nil, freeBytes: nil)
+        model.volumes = [queuedVolume]
+        let queuedIdentity = AppModel.mountIdentity(queuedVolume)
+        let queuedApproval = AppModel.EjectApproval.currentSource(unmountCase.id)
+        require(model.queuedEjectRefusal(queuedVolume, identity: queuedIdentity, approval: queuedApproval) == nil,
+                "automatic eject refused a current SAFE job")
         try fm.removeItem(atPath: r3DestB)   // the cable-pull stand-in
         model.refreshVolumes()
+        model.volumes = [queuedVolume]
+        require(model.queuedEjectRefusal(queuedVolume, identity: queuedIdentity, approval: queuedApproval) != nil,
+                "automatic eject ignored a copy removed while waiting")
         require(!model.isCurrentSourceVerdict(unmountCase),
                 "a destination that is gone withdraws current wipe authority")
         // The fixture deletes a folder on the boot disk: nothing was
@@ -2139,6 +2261,10 @@ enum DesktopQACheck {
             if !model.isCurrentSourceVerdict(supersededCase) { handoffRetired = true; break }
         }
         require(handoffRetired, "a write to a handed-off card retires its verdict")
+        require(VerdictBadge(job: supersededCase,
+                             liveClearanceNote: model.liveClearanceNote(for: supersededCase)).line
+                    == VerdictBadge.attentionLine,
+                "the job and arcade badge must withdraw SAFE after a write to the card")
         require(!model.destinationWatchersReady(for: supersededCase),
                 "retiring the handed-off verdict releases its destination watchers")
         try fm.removeItem(atPath: touched)
@@ -2170,9 +2296,20 @@ enum DesktopQACheck {
         // A wrap-time eject keeps the historical words beside the amber line.
         require(ejectedJob.verdictLine == Job.Verdict.safeToWipe.displayLine,
                 "an ejected drive turned the historical SAFE words into KEEP CARD")
+        checkArcadeControls()
         // The Dump Yard sheet covers the job card, so it repeats the keep-card
         // qualifiers. A routine eject stays a quiet line, not an alarm row.
         let arcadeClean = safeJob()
+        let arcadeFolders = safeJob()
+        arcadeFolders.safeToWipe = false
+        arcadeFolders.physicalDevices = 0
+        arcadeFolders.copiesOnSourceDisk = 2
+        require(ArcadeJobStatus.qualifier(arcadeFolders) == "Keep the card. Both folders are on the source disk.",
+                "the arcade must warn when neither copy is independent of the source")
+        let staleNote = model.liveClearanceNote(for: supersededCase)
+        require(staleNote != nil
+                && ArcadeJobStatus.qualifier(supersededCase, liveClearanceNote: staleNote) == staleNote,
+                "the arcade must explain a changed source just like its job card")
         require(!ArcadeJobStatus.needsAlarmRow(arcadeClean) && ArcadeJobStatus.qualifier(arcadeClean) == nil,
                 "a clean SAFE job needs no arcade alarm row or qualifier")
         arcadeClean.destinationCheckPending = true

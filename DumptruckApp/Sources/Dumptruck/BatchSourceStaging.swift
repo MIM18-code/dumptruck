@@ -99,8 +99,7 @@ public enum BatchDestinationLanePath {
     /// single-component label.  Invalid inputs return nil so UI revalidation
     /// can refuse the candidate rather than manufacture a plausible path.
     public static func make(destinationRoot: String, label: String) -> String? {
-        let trimmedRoot = destinationRoot.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedRoot.isEmpty, trimmedRoot.hasPrefix("/") else { return nil }
+        guard destinationRoot.hasPrefix("/"), !destinationRoot.contains("\0") else { return nil }
         guard !label.isEmpty,
               label != ".",
               label != "..",
@@ -109,7 +108,7 @@ public enum BatchDestinationLanePath {
               !label.contains(":"),
               !label.contains("\0") else { return nil }
 
-        let normalizedRoot = StandardPurePathNormalizer.normalize(trimmedRoot)
+        let normalizedRoot = StandardPurePathNormalizer.normalize(destinationRoot)
         guard normalizedRoot.hasPrefix("/") else { return nil }
         if normalizedRoot == "/" {
             return "/\(label)"
@@ -1002,26 +1001,27 @@ public final class BatchSourceStagingCore: Sendable {
     // MARK: - Validation & Normalization Helpers
 
     public func validateAndNormalizePath(_ rawPath: String) throws -> String {
-        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw BatchSourceStagingError.invalidPath(path: rawPath, reason: "Path cannot be empty or whitespace only.")
+        // Whitespace is part of a filename. Trimming before the identity
+        // check would pin a different sibling and approve the wrong source.
+        guard !rawPath.isEmpty, !rawPath.contains("\0") else {
+            throw BatchSourceStagingError.invalidPath(path: rawPath, reason: "Path is empty or contains a null byte.")
         }
 
-        guard trimmed.utf8.count <= options.maxPathLength else {
+        guard rawPath.utf8.count <= options.maxPathLength else {
             throw BatchSourceStagingError.pathLengthExceeded(
-                path: trimmed,
-                length: trimmed.utf8.count,
+                path: rawPath,
+                length: rawPath.utf8.count,
                 limit: options.maxPathLength
             )
         }
 
         // Path must be absolute
-        guard trimmed.hasPrefix("/") else {
+        guard rawPath.hasPrefix("/") else {
             throw BatchSourceStagingError.invalidPath(path: rawPath, reason: "Path must be an absolute path starting with '/'.")
         }
 
         // Canonical normalization without disk access (resolves ., .., repeated slashes)
-        let normalized = try fileSystem.normalizePath(trimmed)
+        let normalized = try fileSystem.normalizePath(rawPath)
         guard normalized.hasPrefix("/") else {
             throw BatchSourceStagingError.invalidPath(path: rawPath, reason: "Normalized path must be absolute.")
         }

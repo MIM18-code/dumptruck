@@ -37,6 +37,26 @@ struct VerifyCustodyCommand: View {
     }
 }
 
+/// The arcade is a sheet on the workbench. Bring that window back first
+/// when the operator invokes the command from another window.
+struct DumpYardCommand: View {
+    @ObservedObject var model: AppModel
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button("The Dump Yard") {
+            openWindow(id: "main")
+            DispatchQueue.main.async {
+                guard !model.cameraTermsShown, !model.historyShown,
+                      NSApp.mainWindow?.attachedSheet == nil else { return }
+                model.arcadeShown = true
+            }
+        }
+        .keyboardShortcut("y", modifiers: [.option, .command])
+        .disabled(model.arcadeShown || model.cameraTermsShown || model.historyShown)
+    }
+}
+
 /// Refusals from these menu items land in the main window's error strip.
 /// With that window closed or behind Settings, Batch or Verify, a refused
 /// shortcut looked ignored, so a refusal brings the main window forward.
@@ -166,6 +186,9 @@ struct DumptruckCoreApplication: App {
             CommandGroup(after: .sidebar) {
                 SimpleViewCommand()
                 FocusJobsCommand()
+            }
+            CommandGroup(after: .windowArrangement) {
+                DumpYardCommand(model: model)
             }
             CommandGroup(replacing: .importExport) {
                 Button("Job History & CSV Export…") {

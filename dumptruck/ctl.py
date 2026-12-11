@@ -169,9 +169,13 @@ def job_line(job):
         if speed:
             line += f"  {_size(speed)}/s"
     else:
-        line = head + job["verdictLine"]
-        if job.get("verdictCurrent") is False:
-            line += "  (no longer current)"
+        # The recorded verdict may predate a copy change, or still be
+        # awaiting the app's final check. Show the live state first.
+        message = job.get("liveClearanceNote")
+        if not message and job.get("verdictCurrent") is False:
+            message = job.get("verdictWithdrawn") or "Clearance is no longer current."
+            message = "KEEP CARD · " + message
+        line = head + (message or job["verdictLine"])
     if job.get("verifyMode") == "fast":
         line += "  [fast: size check only]"
     lanes = job.get("perDestination") or []

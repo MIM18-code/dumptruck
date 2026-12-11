@@ -169,7 +169,7 @@ struct GravelDropView: View {
                                                  // shipped ramp curve is intact
     @State private var combo = 0
     @State private var lives = GravelDropTuning.startingLives
-    @State private var gameOver = false
+    @State private var phase: ArcadeRunPhase = .ready
     @State private var fieldSize: CGSize = .zero
     @State private var spawnClock: Double = 0
     @State private var damageFlash: Double = 0
@@ -199,10 +199,29 @@ struct GravelDropView: View {
         min(GravelDropTuning.maxMultiplier, 1 + combo / GravelDropTuning.comboStep)
     }
 
+    /// Bonuses raise the score without adding clips to the truck.
+    static func result(score: Int, catches: Int, separator: String = " · ") -> String {
+        "\(score) \(score == 1 ? "point" : "points")"
+            + separator + "\(catches) \(catches == 1 ? "clip" : "clips")"
+    }
+
+    private var spokenResult: String {
+        Self.result(score: score, catches: catches, separator: ", ")
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             header
             field
+                .overlay {
+                    if phase == .ready {
+                        ArcadeStartPanel(title: "Gravel Drop",
+                                         goal: "Catch clips in the truck bed. Dodge the red bursts.",
+                                         controls: "Use the left and right arrows or drag to steer.",
+                                         start: restart)
+                            .disabled(paused)
+                    }
+                }
         }
         .frame(minWidth: 460, minHeight: 360)
         // controlBackgroundColor, not underPage: the mid-gray put every
@@ -218,27 +237,27 @@ struct GravelDropView: View {
         // segmented picker, which swaps the game and destroys the very run
         // pausing exists to protect.
         .onKeyPress(keys: [.leftArrow, KeyEquivalent("a")], phases: [.down, .repeat]) { _ in
-            if !paused { heldLeft = true }
+            if !paused, phase == .playing { heldLeft = true }
             return .handled
         }
         .onKeyPress(keys: [.leftArrow, KeyEquivalent("a")], phases: .up) { _ in
             heldLeft = false; return .handled
         }
         .onKeyPress(keys: [.rightArrow, KeyEquivalent("d")], phases: [.down, .repeat]) { _ in
-            if !paused { heldRight = true }
+            if !paused, phase == .playing { heldRight = true }
             return .handled
         }
         .onKeyPress(keys: [.rightArrow, KeyEquivalent("d")], phases: .up) { _ in
             heldRight = false; return .handled
         }
         .onKeyPress(.space) {
-            if !paused, gameOver { restart() }
+            if !paused, phase != .playing { restart() }
             return .handled
         }
         .onAppear {
             bestAtStart = best
             calmMotion = reduceMotion
-            if !paused, !gameOver { startTicker() }
+            if !paused, phase == .playing { startTicker() }
             // `.onKeyPress` only fires on the FOCUSED view, and nothing here
             // ever claimed focus — the arrows silently drove the sheet's
             // segmented picker instead of the truck (Opus games review,
@@ -263,10 +282,10 @@ struct GravelDropView: View {
                 // scenePhase hook does not cover; no arcade note may keep
                 // ringing over the paused overlay.
                 ArcadeSounds.stopAll()
-            } else if !gameOver || damageFlash > 0 {
+            } else {
                 // startTicker() re-seeds lastTick, so the first tick after a
                 // resume cannot compute dt from a nil clock.
-                startTicker()
+                if phase == .playing || damageFlash > 0 { startTicker() }
                 DispatchQueue.main.async { focused = true }
             }
         }
@@ -276,14 +295,14 @@ struct GravelDropView: View {
 
     private var header: some View {
         HStack(spacing: 14) {
-            Label("\(score)", systemImage: "shippingbox.fill")
+            Label("\(score) pts", systemImage: "shippingbox.fill")
                 .font(.system(size: 13, weight: .semibold, design: .rounded))
                 .foregroundStyle(Semantics.successText)
                 .monospacedDigit()
                 .contentTransition(.numericText())
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: score)
                 .accessibilityLabel("Score")
-                .accessibilityValue("\(score) clips")
+                .accessibilityValue(spokenResult)
             if multiplier > 1 {
                 Text("×\(multiplier)")
                     .font(.system(size: 11, weight: .bold, design: .rounded))
@@ -418,7 +437,7 @@ struct GravelDropView: View {
                         .accessibilityHidden(true)
                 }
 
-                if gameOver { gameOverPanel }
+                if phase == .over { gameOverPanel }
             }
             // Sprites spawn at y: -itemSize; keep game art inside the field so
             // it can never paint over the HUD — or, if itemSize grows, the
@@ -431,7 +450,7 @@ struct GravelDropView: View {
                     .onChanged { v in
                         // Belt-and-braces behind the sheet's material overlay:
                         // a paused game must not be steered.
-                        guard !paused else { return }
+                        guard !paused, phase == .playing else { return }
                         if !focused { focused = true }
                         heldLeft = false
                         heldRight = false
@@ -448,7 +467,7 @@ struct GravelDropView: View {
             Text("BED FULL OF JUNK")
                 .font(.system(size: 15, weight: .bold, design: .rounded))
                 .foregroundStyle(Semantics.dangerText)
-            Text("\(score) clips caught" + (score > bestAtStart ? "  ·  new best" : ""))
+            Text(Self.result(score: score, catches: catches) + (score > bestAtStart ? "  ·  new best" : ""))
                 .font(.system(size: 12, design: .rounded))
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
@@ -469,6 +488,7 @@ struct GravelDropView: View {
 
     private func startTicker() {
         stopTicker()
+        guard !paused, phase != .ready else { return }
         lastTick = Date()
         let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { _ in
             // Installed only on RunLoop.main; execute in-place so no queued
@@ -500,7 +520,7 @@ struct GravelDropView: View {
         if damageFlash > 0 { damageFlash = max(0, damageFlash - dt * 2.5) }
         if bedBounce > 0 { bedBounce = max(0, bedBounce - dt * 6) }
         agePops(dt)
-        guard !gameOver else {
+        guard phase == .playing else {
             // Nothing left to drive. A game-over panel left open for the rest
             // of a 40-minute offload used to burn 60 wakeups/sec doing
             // nothing. Invalidating from inside the timer's own main-thread
@@ -593,13 +613,13 @@ struct GravelDropView: View {
             ArcadeSounds.bad.play()
             if lives <= 0 {
                 lives = 0
-                gameOver = true
+                phase = .over
                 ArcadeSounds.gameOver.play()
                 // Announced alongside the cue so the end of a run is not
                 // gated on Pref.soundEffects. `bestAtStart` is read, not
                 // `best` — the record was already raised on the way here.
                 arcadeAnnounce(
-                    "Game over. \(score) clips caught."
+                    "Game over. \(spokenResult)."
                         + (score > bestAtStart ? " New best." : "")
                 )
             }
@@ -672,6 +692,7 @@ struct GravelDropView: View {
     }
 
     private func restart() {
+        guard !paused, phase != .playing else { return }
         items.removeAll()
         pops.removeAll()
         score = 0
@@ -683,15 +704,12 @@ struct GravelDropView: View {
         damageFlash = 0
         bedBounce = 0
         spawnClock = 0.4
-        gameOver = false
+        phase = .playing
         // A second run in the same session compares against the record the
         // first run may have just set.
         bestAtStart = best
         truckX = fieldSize.width / 2
-        // The Restart button's `.defaultAction` shortcut still fires under the
-        // sheet's paused overlay, so never start a loop that would then run
-        // invisibly — the paused -> live transition starts it instead.
-        if !paused { startTicker() }
+        startTicker()
         // The game-over Restart button held focus until it was torn down.
         focused = true
     }

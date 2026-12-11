@@ -140,15 +140,15 @@ struct ForceEjectSheet: View {
                     .tint(Semantics.dangerProminent)
                     .disabled(stopping)
                 } else if risky {
-                    Button("Force Eject", role: .destructive) { ejectNow() }
+                    Button("Force Eject", role: .destructive) { ejectNow(hold) }
                         .buttonStyle(.borderedProminent)
                         .tint(Semantics.dangerProminent)
                 } else if case .verifiedNotSafe = hold {
-                    Button("Eject") { ejectNow() }
+                    Button("Eject") { ejectNow(hold) }
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
                 } else {
-                    Button("Eject") { ejectNow() }
+                    Button("Eject") { ejectNow(hold) }
                         .buttonStyle(.borderedProminent)
                 }
             }
@@ -174,8 +174,10 @@ struct ForceEjectSheet: View {
         return (try? AttributedString(markdown: text)) ?? AttributedString(text)
     }
 
-    private func ejectNow() {
-        model.eject(volume, from: model.takeForceEjectInitiator(volume))
+    private func ejectNow(_ displayedHold: AppModel.EjectHold?) {
+        // The confirmation applies to the warning shown in the sheet.
+        model.eject(volume, from: model.takeForceEjectInitiator(volume),
+                    approval: displayedHold.map(AppModel.EjectApproval.confirmed) ?? .oneClick)
         dismiss()
     }
 }

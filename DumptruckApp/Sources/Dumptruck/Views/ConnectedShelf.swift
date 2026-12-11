@@ -304,10 +304,11 @@ struct ConnectedShelf: View {
         let paths = selection.contains(path)
             ? entries.map(\.id).filter { selection.contains($0) } : [path]
         let landed = RailMotion.run(reduceMotion: reduceMotion) {
-            if paths.count == 1 { return model.assign(path, as: role) }
             switch role {
             case .source: return model.stageDroppedSources(paths) != nil
-            case .destination: return model.assignDroppedDestinations(paths)
+            case .destination:
+                return paths.count == 1 ? model.assign(path, as: role)
+                                        : model.assignDroppedDestinations(paths)
             }
         }
         if landed { Haptics.alignment() } else { Haptics.level(); model.setupRefusalPlace = .shelfTile(path) }
@@ -376,7 +377,7 @@ private struct ShelfTile: View {
             HStack(spacing: 6) {
                 if canSource {
                     stageButton("Source", role: .source,
-                                help: "Copy FROM \(displayName)")
+                                help: "Add \(displayName) as a source. Unstarted cards collect in a batch.")
                 }
                 if canDestination {
                     stageButton("Destination", role: .destination,
@@ -412,6 +413,14 @@ private struct ShelfTile: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityAction(named: isSelected ? "Deselect" : "Select") { toggleSelection() }
         .contextMenu {
+            if canSource, let current = model.sourcePath, model.promotedSource == nil,
+               current != endpoint.path, !model.stagedSourceAlreadyRan {
+                Button("Replace Source with \(displayName)") {
+                    model.anchoringSetupRefusal(at: .shelfTile(endpoint.path)) {
+                        _ = model.assign(endpoint.path, as: .source)
+                    }
+                }
+            }
             if endpoint.kind == .volume {
                 folderInsideItems
             }

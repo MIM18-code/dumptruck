@@ -152,6 +152,7 @@ struct ChecksumPairsView: View {
                 if won, !winShown { glowPair = []; winShown = true }
                 bankedTime += Date().timeIntervalSince(dealtAt)
             } else {
+                focused = true
                 dealtAt = Date()
                 if locked, flipped.count == 2 { scheduleFlipBack() }
             }
@@ -366,8 +367,8 @@ struct ChecksumPairsView: View {
     }
 
     private func borderColor(_ card: PairCard, isCursor: Bool) -> Color {
+        if isCursor { return Semantics.runningText }
         if card.matched { return Semantics.success.opacity(0.8) }
-        if isCursor { return Semantics.running.opacity(0.9) }
         return Color.primary.opacity(0.10)
     }
 
@@ -411,30 +412,26 @@ struct ChecksumPairsView: View {
         dealtAt = Date()
     }
 
-    /// Row/column aware. The old flat `±1` / `±columns` arithmetic wrapped
-    /// Left at column 0 onto the previous row's last card while Up on row 0 did
-    /// nothing at all — two different edge behaviours on one grid, neither
-    /// announced. The loop is bounded by the axis length so a fully matched row
-    /// or column cannot spin forever looking for a live card.
+    /// Cross matched cards one square at a time. Skipping them could strand
+    /// the final two cards in different rows and columns.
     private func moveCursor(dx: Int, dy: Int) {
         guard !paused, !cards.isEmpty, !won else { return }
-        let start = cursor
-        var row = cursor / Self.columns
-        var col = cursor % Self.columns
-        let steps = dx != 0 ? Self.columns : Self.rows
+        cursor = Self.nextSquare(from: cursor, dx: dx, dy: dy, count: cards.count)
+        announceCursor()
+    }
+
+    static func nextSquare(from start: Int, dx: Int, dy: Int, count: Int) -> Int {
+        var row = start / columns
+        var col = start % columns
+        // Skip only empty cells in a short deal. Wrap within the same axis.
+        let steps = dx != 0 ? columns : rows
         for _ in 0..<steps {
-            col = (col + dx + Self.columns) % Self.columns
-            row = (row + dy + Self.rows) % Self.rows
-            let candidate = row * Self.columns + col
-            guard candidate < cards.count else { continue }
-            cursor = candidate
-            if !cards[candidate].matched { announceCursor(); return }
+            col = (col + dx + columns) % columns
+            row = (row + dy + rows) % rows
+            let candidate = row * columns + col
+            if candidate < count { return candidate }
         }
-        if cursor == start {
-            Haptics.level()   // nowhere to go — the app's "refused" pattern
-        } else {
-            announceCursor()
-        }
+        return start
     }
 
     private func activate() {

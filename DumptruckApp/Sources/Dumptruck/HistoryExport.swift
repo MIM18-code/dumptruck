@@ -57,7 +57,7 @@ enum JobHistoryStatusFilter: CaseIterable, Identifiable, Hashable {
             return true
         case .safeToWipe:
             return record.safeToWipe && phase == .done && record.filesFailed == 0
-                && record.fullyVerified
+                && record.fullyVerified && !HistoryExport.needsAttention(record)
         case .verifiedOnly:
             return phase == .done && record.fullyVerified && !record.safeToWipe && record.filesFailed == 0
                 && !HistoryExport.needsAttention(record)
@@ -77,7 +77,7 @@ enum JobHistoryStatusFilter: CaseIterable, Identifiable, Hashable {
             return true
         case .safeToWipe:
             // A SAFE card whose copy then changed shows KEEP CARD; it is not safe.
-            return job.verdict == .safeToWipe && !job.safeWithdrawnByCopyChange
+            return job.verdict == .safeToWipe && !job.safeWithdrawnByCopyChange && !job.destinationCheckPending
         case .verifiedOnly:
             // Amber KEEP CARD rows belong under Needs Attention, like their badge.
             return job.verdict == .verifiedKeepCard && !job.verifiedNeedsAttention
@@ -279,7 +279,8 @@ enum HistoryExport {
     /// Same rule as Job.verifiedNeedsAttention, for a record on disk. A
     /// later check that found damage counts, as it does after a restore.
     static func needsAttention(_ record: JobJournalRecord) -> Bool {
-        verdict(for: record) == .verifiedKeepCard
+        if record.recordedWithdrawal?.ejected == false { return true }
+        return verdict(for: record) == .verifiedKeepCard
             && (!(record.custodyFailures ?? [:]).isEmpty
                 || !(record.laterVerification?.isClean ?? true)
                 || record.wipeBlockers.contains { !Job.isRoutineWipeBlocker($0) })
@@ -290,6 +291,9 @@ enum HistoryExport {
     static func verdictLine(for record: JobJournalRecord) -> String {
         if needsAttention(record) { return VerdictBadge.attentionLine }
         let verdict = verdict(for: record)
+        if verdict == .verifiedKeepCard, record.wipeBlockers.contains(where: { $0.hasPrefix("selected folder:") }) {
+            return Job.folderVerifiedLine
+        }
         return record.stopRequested && verdict == .failed && record.filesFailed == 0
             ? VerdictBadge.stoppedLine : verdict.displayLine
     }
@@ -334,7 +338,7 @@ enum HistoryExport {
             boundField(record.label, maxLength: maxLabelLength),
             safePhaseText(record.phase),
             verdict,
-            record.safeToWipe ? "true" : "false",
+            (record.safeToWipe && !needsAttention(record)) ? "true" : "false",
             record.fullyVerified ? "true" : "false",
             "\(record.physicalDevices)",
             "\(record.destinations.count)",
@@ -366,7 +370,7 @@ enum HistoryExport {
             // Same words as the History badge, STOPPED included.
             job.stoppedByOperator ? VerdictBadge.stoppedLine : job.verdictLine,
             // Agrees with the words beside it: a copy that changed is not safe.
-            (job.safeToWipe && !job.safeWithdrawnByCopyChange) ? "true" : "false",
+            JobHistoryStatusFilter.safeToWipe.matches(job: job) ? "true" : "false",
             job.fullyVerified ? "true" : "false",
             "\(job.physicalDevices)",
             "\(destCount)",

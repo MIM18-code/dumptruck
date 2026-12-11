@@ -13,15 +13,10 @@ struct HelpGuideView: View {
                         .accessibilityAddTraits(.isHeader)
 
                     section("What this app does", """
-                    Dumptruck copies camera cards to your drives and proves the \
-                    copies are real. In the default Full verification, every new \
-                    file is written, flushed to the disk, then read back and \
-                    compared against the source, byte for byte. When that \
-                    passes, the job turns green and says VERIFIED. If the copies \
-                    are also on two separate drives, it adds SAFE TO CLEAR: you \
-                    can format the card.
-
-                    Dumptruck never deletes anything from a card.
+                    Dumptruck copies camera cards, folders and files to one \
+                    or more destinations. By default it reads each new copy \
+                    back and compares its checksum with the source. It never \
+                    deletes anything from the card.
 
                     Simple view (View menu, on by default) shows progress and \
                     the result and leaves out speed graphs and step-by-step \
@@ -30,20 +25,16 @@ struct HelpGuideView: View {
                     """)
 
                     section("Your first offload", """
-                    1.  Plug in a card. It appears on the Connected shelf in \
-                    the middle of the window, one tile per drive. Click Source \
-                    on its tile and it moves to the left rail as the source. \
-                    You can also drag a tile onto a rail. A folder can be a \
-                    source too, via "Choose Source Folder…" at the bottom of \
-                    the left rail or the folder button on a drive's tile or \
-                    staged source card. To copy only some clips, use "Choose \
-                    Source Files…", click the folder button on a staged source \
-                    card, or drag the files onto the left rail.
+                    1.  Plug in your card. On the Connected shelf, choose \
+                    Source under the card to copy the whole card. To copy \
+                    less, use Choose Source Folder… or Choose Source Files… \
+                    on the left. Only a whole card can earn SAFE TO CLEAR.
 
-                    2.  Click Destination on two drives' tiles. They move to \
-                    the right rail. One drive works; two separate drives are \
-                    what let Dumptruck say a card is safe to clear. Two \
-                    partitions on the same disk count as one. \
+                    2.  Choose Destination under each backup drive. One drive \
+                    works. Clearing the card requires at least two independent \
+                    backups. Two folders or partitions on one disk count as \
+                    at most one. A copy on the source disk counts as zero.
+
                     A network share (a NAS over SMB, for example) counts as \
                     one drive once its copy is verified, as long as it is \
                     another machine. For SMB, Dumptruck checks which server \
@@ -53,46 +44,43 @@ struct HelpGuideView: View {
                     For other kinds of share, connect by IP address (Go > \
                     Connect to Server) so Dumptruck can check.
 
-                    3.  Name the card. The name becomes the folder on every \
-                    destination, and that folder is where the card's future \
-                    top-ups land. Dumptruck recognizes a returning card by \
-                    the files on it, not by the name; after a match it reuses \
-                    the stored name automatically.
+                    3.  Check the card name. Dumptruck uses it for the folder \
+                    on each destination. It recognizes a returning card by its \
+                    files and suggests the name used last time.
 
-                    4.  Click Start Offload (or press \u{2318}R). The job card in the middle shows \
-                    per-drive progress, a live speed readout, and the time left.
+                    4.  Click Start Offload (⌘R). Watch the progress under each \
+                    destination. Wait for the verdict before clearing a card.
 
-                    Pause holds a transfer where it is, and Resume carries on \
-                    from the same place. Nothing is copied twice and nothing \
-                    is lost. A paused transfer still holds its card and \
-                    drives, so keep them connected. Stop Transfer is \
-                    different: it gives the transfer up. File > Pause \
-                    Transfers (\u{2325}\u{2318}P) pauses or resumes all of them at once.
+                    Keep the card and drives connected while paused. Resume \
+                    continues the transfer. File > Pause Transfers (⌥⌘P) \
+                    pauses or resumes all jobs. Stop Transfer ends the job.
                     """)
 
                     section("Reading the verdict", """
-                    VERIFIED means every file copied and read back correctly on \
-                    every drive.
+                    VERIFIED means the new copies passed their checks. A top-up \
+                    can skip earlier copies. The card shows how many files were \
+                    checked this time and how many were skipped.
 
-                    VERIFIED · SAFE TO CLEAR adds that the copies are on two or \
-                    more separate drives and the card did not change during \
-                    the copy. With "Read the card a second time" on, the two \
-                    reads must also match. You can format the card. When a verified card is \
-                    not yet clearable, "Keep the card for now" under the \
-                    verdict opens to say why, usually one drive instead of two.
+                    CHECKING · KEEP CARD means the final check is still running. \
+                    Leave the card and backup drives connected.
 
-                    VERIFIED · KEEP CARD in amber means something needs a look \
-                    even though the copies checked out, such as a file that \
-                    changed mid-copy or a later check that found damage. The \
-                    job card says what.
+                    VERIFIED · SAFE TO CLEAR applies to the whole card as it \
+                    was copied. Dumptruck confirmed at least two independent \
+                    backups and all required checks passed. Adding footage or \
+                    changing files means you need a new offload. History shows \
+                    the result at the time of each job.
 
-                    COPIED · NOT VERIFIED (Fast mode), FAILED · KEEP CARD and \
-                    STOPPED · KEEP CARD mean what they say. STOPPED means you \
-                    stopped the job, so keep the card. The job card keeps \
-                    the reason.
+                    FOLDER VERIFIED · KEEP CARD covers only the selected folder. \
+                    To back up the rest, use the folder menu on the source \
+                    and choose Use All of followed by the card name.
 
-                    The verdict comes from the copy engine's own attestation, \
-                    never from a progress bar reaching 100%.
+                    VERIFIED · KEEP CARD means a check needs attention. Read the \
+                    message under the verdict. If a backup has changed, keep \
+                    the original and check the affected drive.
+
+                    COPIED · NOT VERIFIED means Fast mode checked file sizes. \
+                    FAILED · KEEP CARD and STOPPED · KEEP CARD mean the job did \
+                    not finish successfully. Keep your originals in all three cases.
                     """)
 
                     section("Same card, more footage", """
@@ -107,48 +95,31 @@ struct HelpGuideView: View {
                     different file with the same name is there, the card's \
                     file is saved beside it with _2 added (C0001_2).
 
-                    A top-up finishes VERIFIED. SAFE TO CLEAR needs the older \
-                    files read again too, which the re-verify option (Settings \
-                    › Transfers) does.
+                    Earlier files need a fresh check before the card can earn \
+                    SAFE TO CLEAR. In Full mode, click Recheck earlier copies… \
+                    when offered. Check the staged source and destinations, \
+                    then click Start Offload. You can also enable Re-verify \
+                    previously offloaded files in Settings > Transfers before \
+                    the next offload.
                     """)
 
                     section("Batch sources", """
-                    Drag several cards onto the left rail and Start Offload \
-                    copies all of them. Review Batch is there if you want to \
-                    check or change the names first.
+                    Choose Source under each card or drag the cards to the \
+                    left rail. Review Batch… lets you check the list, change \
+                    card names or remove a source. Start Offload copies the \
+                    cards marked Ready. Any card that cannot start stays on \
+                    the list with its reason.
 
-                    A card that cannot start, one that was pulled or has an \
-                    empty name, does not hold up the others. Start Offload \
-                    copies every card marked Ready, and the one left behind \
-                    stays in the list with its reason. A card that is \
-                    already copying is never added a second time.
-
-                    "Batch Sources…" at the bottom of the left rail queues \
-                    several cards or folders in one pass. Pick the folders, \
-                    review the staged list, and Dumptruck runs one job per card \
-                    against the same destinations, all at once or one at a \
-                    time. That switch sits at the bottom of the batch window \
-                    and is the same Queueing setting as in Settings. It is \
-                    built for the end of a shoot day, when there is a pile of \
-                    cards and one pair of drives.
-
-                    Dragging works the same way. Drop several cards on the \
-                    left rail at once, or drop them one after another: a \
-                    second card joins the first in a batch list right on the \
-                    rail, and every later card joins it too. Nothing already \
-                    on the rail is replaced. Cards dropped before you pick \
-                    destinations wait, and are checked once you add drives. \
-                    "Review Batch…" under the list opens the batch window to \
-                    check labels and start.
+                    Batch Sources… lets you pick multiple folders in one pass. \
+                    Choose whether to run the jobs together or one at a time \
+                    at the bottom of the batch window or in Settings > Transfers.
                     """)
 
                     section("Picked files", """
-                    Drag clips onto the left rail, from a camera drive, \
-                    Downloads or anywhere else, and they copy like any card. \
-                    The set is named after the folder they came from; rename \
-                    it if you like. A finished set says VERIFIED when every \
-                    file checks out. A file still in iCloud has to be \
-                    downloaded first.
+                    Drag clips onto the left rail. Download any files still in \
+                    iCloud first. Dumptruck suggests the folder name for the \
+                    set. Change it if needed. The result covers only those \
+                    clips. Keep the originals.
                     """)
                 }
                 Group {
@@ -164,20 +135,20 @@ struct HelpGuideView: View {
                     """)
 
                     section("Verifying old copies", """
-                    The shield button in the toolbar re-checks a folder \
-                    Dumptruck wrote in the past. It re-reads every file named \
-                    by the sealed manifest and flags anything missing, \
-                    changed, or unmanifested. Use it before you hand a drive \
-                    to a client, or any time a drive has been out of your \
-                    sight.
+                    Use Verify Old Copies (the shield in the toolbar) to check \
+                    a backup against its saved checksums. Keep the folder idle \
+                    while the check runs. Dumptruck flags missing or changed \
+                    files and files outside the saved list.
+
+                    View checksums opens Checksums and reports. It shows the \
+                    results from the offload without reading the files again.
                     """)
 
                     section("Ejecting drives and cards", """
-                    A card that is verified, or that nothing has been copied \
-                    from yet, ejects in one click. Dumptruck only asks first \
-                    when ejecting could matter: a job is still using the \
-                    drive, the copies are unproven or damaged, or the verdict \
-                    no longer covers the card.
+                    An unused card or one with a current SAFE TO CLEAR result \
+                    can eject in one click. If a transfer still needs the card, \
+                    a copy is unverified or the verdict is stale, Dumptruck \
+                    asks first. Ejecting a card leaves its files in place.
                     """)
 
                     section("Reports", """
@@ -194,26 +165,24 @@ struct HelpGuideView: View {
                     of cards.
                     """)
 
-                    section("The fun layer", """
-                    The game controller button opens the Dump Yard, four small \
-                    games for waiting out a long copy. Trucks drive across job \
-                    cards while they run. Sounds can be turned off in Settings > General. \
-                    None of this touches the safety logic; the verdict vocabulary \
-                    stays boring on purpose.
+                    section("The Dump Yard", """
+                    Choose Window > The Dump Yard (⌥⌘Y) or click the controller \
+                    to play while files copy. The transfer status stays above \
+                    the game. Turn sounds off in Settings > General.
                     """)
 
                     section("New versions", """
                     Once a day Dumptruck asks GitHub whether a newer version \
                     is out. When one is, a line at the top of the window says \
                     so, with a Download button that opens the disk image in \
-                    your browser. Nothing installs by itself, and nothing \
-                    about your Mac or your jobs is sent. Turn it off in \
+                    your browser. The check sends your Dumptruck version. \
+                    Job details and drive names stay private. Turn it off in \
                     Settings > Display, or ask right away with Dumptruck > \
                     Check for Updates…. If you installed the public build \
                     with Homebrew, `brew upgrade --cask dumptruck` does the \
                     same job. On the private build the button opens the \
-                    release page instead; update from the private disk \
-                    image or tap.
+                    release page. Use the private disk image or tap to keep \
+                    the private build.
                     """)
 
                     section("Menu bar and Dock", """
@@ -232,42 +201,25 @@ struct HelpGuideView: View {
                         .accessibilityAddTraits(.isHeader)
 
                     section("Transfers", """
-                    Verification level. Two curated bundles and a Custom \
-                    escape hatch. Standard is the working DIT bar: the card is \
-                    read once and every destination byte is read back and \
-                    compared. That makes a fresh card eligible for SAFE TO \
-                    CLEAR; the verdict itself \
-                    still requires two separate physical drives and every \
-                    runtime check passing. Maximum turns everything on: \
-                    a second card read, prior offloads are re-read instead of trusted, and MD5, \
-                    SHA-1, SHA-256 and C4 ride along with xxHash64, recorded \
-                    in the receipt JSON. Maximum is the right level when a \
-                    delivery spec asks for specific checksums. Only its \
-                    re-verify option is needed for a continuation card to \
-                    earn SAFE TO CLEAR. Touching any individual control below switches \
-                    the level to Custom; nothing is changed behind your back.
+                    Standard reads each new file once on the card and reads \
+                    back each new copy. Maximum also reads the card again, \
+                    checks previous offloads and adds MD5, SHA-1, SHA-256 \
+                    and C4 to the receipt alongside xxHash64. Adjust individual \
+                    settings to switch to Custom.
 
                     Queueing. "Off" runs every transfer at the same time. "One \
                     at a time" makes later cards wait their turn, which keeps a \
                     spinning backup drive from thrashing between two write \
                     streams. SSDs are usually fine either way.
 
-                    Verification. "Full" re-reads every destination byte and \
-                    compares it against the source. This is the mode the whole \
-                    app is built around. "Fast" only checks file sizes; nothing \
-                    is verified, nothing is sealed, and no verdict beyond a \
-                    plain copy is possible. Fast exists for throwaway copies, \
-                    not for anything you care about.
+                    Full reads back each new copy and compares it with the \
+                    source. Fast checks sizes only and skips the checksum \
+                    manifests. A Fast copy cannot earn SAFE TO CLEAR.
 
-                    Read the card a second time. A second pass over every \
-                    source file read this run, compared against the first \
-                    read; with re-verify on, that covers the whole card. It \
-                    is what catches \
-                    a dying card or a flaky reader that returns different bytes \
-                    on different reads. It's off by default because it doubles \
-                    the card time whenever the card is slower than the drives; \
-                    a card can still earn SAFE TO CLEAR without it. A second \
-                    read that disagrees with the first always fails the job.
+                    Read the card a second time. Dumptruck compares two reads \
+                    of every source file used in this run. A mismatch fails \
+                    the job. This option takes longer on slow cards and is \
+                    off by default.
 
                     Re-verify previously offloaded files. On a top-up, re-read \
                     the old files at the destinations instead of trusting the \
@@ -283,10 +235,8 @@ struct HelpGuideView: View {
                     each offload's receipt JSON in Reports/, which is saved \
                     after every offload whether or not reports are on.
 
-                    Auto-eject. Ejects the card by itself, but only after the \
-                    full SAFE TO CLEAR bar: complete verification on two or more \
-                    physical devices. Any lesser outcome leaves the card \
-                    mounted.
+                    Auto-eject. Dumptruck ejects a card only while the whole \
+                    card has a current SAFE TO CLEAR result.
                     """)
 
                     section("Organize", """
@@ -318,20 +268,17 @@ struct HelpGuideView: View {
                     """)
 
                     section("Reports", """
-                    Generate report: writes the HTML and PDF report after \
-                    each offload (the checksum receipt JSON is always \
-                    written), to Reports/ on each destination and a local \
-                    library copy, best effort per target and never inside the \
-                    sealed card folder. The PDF requires Chrome or Chromium; \
-                    without one, or for a very large card, you get HTML only.
+                    With reports on, Dumptruck saves an HTML report and a PDF \
+                    when available. PDFs need Chrome or Chromium. Large reports \
+                    may be HTML only. With reports off, Dumptruck still saves \
+                    the checksum receipt on this Mac and under Reports on each \
+                    destination when those locations are available.
 
-                    Clip thumbnails: first, middle and last frame per clip \
-                    when the toggle is on; clips the probe cannot decode get \
-                    an honest placeholder instead. \
-                    "First thumbnail from frame 0" is for productions that \
-                    slate at the head of the take, so the report shows the \
-                    slate. "Open the report when the offload finishes" does \
-                    what it says.
+                    Include clip thumbnails in reports. Most clips get three \
+                    previews. Choose Use the first frame for slate logging to \
+                    include frame zero in those previews. Camera RAW clips may \
+                    get one preview. The RED and Blackmagic RAW helpers can \
+                    still decode a frame for metadata with thumbnails off.
                     """)
 
                     section("General", """
@@ -361,8 +308,8 @@ struct HelpGuideView: View {
                     the truck in the menu bar. Simple view (also in the View \
                     menu) hides speed graphs and step detail. "Tell me when a \
                     newer version is out" checks GitHub once a day and shows \
-                    a line in the window; nothing about your Mac or jobs is \
-                    sent.
+                    a line in the window. The request includes the Dumptruck \
+                    version and omits job and drive details.
                     """)
 
                     section("Engine", """

@@ -7,16 +7,20 @@ Reports live in <dest>/Reports/<label>/ — NEVER inside the sealed card folder.
 PDF renders via headless Chrome when present; HTML is the canonical artifact.
 """
 
+from contextlib import ExitStack, contextmanager
 import datetime
 import getpass
 import html
+import io
 import json
 import math
 import os
 import platform
+import shutil
 import socket
 import stat
 import subprocess
+import tempfile
 import uuid as uuid_mod
 
 from . import TOOL_NAME, __version__
@@ -284,7 +288,7 @@ def _is_routine_blocker(blocker):
     """Mirrors Job.isRoutineWipeBlocker in the Swift app. A routine reason
     only describes how the run went. Anything else, including a reason added
     later, keeps the amber KEEP CARD headline."""
-    return (blocker.startswith(("picked files:", "copies span only ",
+    return (blocker.startswith(("picked files:", "selected folder:", "copies span only ",
                                 "SAFE TO WIPE needs verified copies on 2 separate drives"))
             or blocker == "no consistent second source read this run"
             or blocker.endswith("(--reverify-existing re-reads them)"))
@@ -295,8 +299,12 @@ def _plain_blocker(b):
     the two together. A routine reason in plain words for the client-facing
     report; anything unrecognized shows as written. The receipt keeps the
     engine's wording, which other code matches on."""
+    if b.startswith("selected folder:"):
+        return "Only the selected folder was copied. Keep the card."
+    if b.startswith("picked files:"):
+        return "Picked files, not a whole card."
     if b.startswith("copies span only 1 known physical device(s); 2+ required"):
-        return "Only one separate drive has a verified copy. Add a second drive to clear this card."
+        return "Only one separate drive has a verified copy. Clearing a card requires two."
     if b.startswith("copies span only 0 "):
         return "Dumptruck couldn't confirm these drives are separate disks."
     if b == "no consistent second source read this run":
@@ -350,6 +358,8 @@ def verdict_display_line(*, ok, fully_verified, safe_to_wipe, blockers=()):
     if safe_to_wipe:
         return "VERIFIED · SAFE TO CLEAR", "ok"
     if all(_is_routine_blocker(b) for b in blockers):
+        if any(b.startswith("selected folder:") for b in blockers):
+            return "FOLDER VERIFIED · KEEP CARD", "ok"
         return "VERIFIED", "ok"
     return "VERIFIED · KEEP CARD", "warn"
 
@@ -365,16 +375,65 @@ def _audio_spec(a):
     return " ".join(parts)
 
 
-def build_report(result, att, card_info, media_info, dataset=None):
-    """Returns (html_string, receipt_dict)."""
+def build_report(result, att, card_info, media_info, dataset=None, *, html=True):
+    """Return the optional HTML and the checksum receipt for the same job."""
     now = datetime.datetime.now().astimezone()
     job_id = str(uuid_mod.uuid4())
     files = result.files
     copied = [f for f in files if f.outcome() in ("verified", "size-only")]
-    skipped = [f for f in files if f.outcome() == "skipped"]
-    total_bytes = sum(f.size for f in files)
     copied_bytes = sum(f.size for f in copied)
 
+    verdict, vclass = verdict_display_line(
+        ok=result.ok,
+        fully_verified=result.fully_verified,
+        safe_to_wipe=att["safe_to_wipe_source"],
+        blockers=att.get("safe_to_wipe_blockers", ()))
+
+    receipt = {
+        "job_id": job_id,
+        "tool": f"{TOOL_NAME} {__version__}",
+        "generated": now.isoformat(),
+        "operator": getpass.getuser(),
+        "host": socket.gethostname(),
+        "label": result.label,
+        # These are source facts captured at the time of the immutable
+        # receipt.  Reel is camera-reported when available; it is never
+        # guessed from a path or label.
+        "reel": getattr(card_info, "reel_name", None),
+        "runtime_seconds": max(0.0, float(result.finished_at - result.started_at)),
+        "source": result.source,
+        "destinations": result.destinations,
+        "verdict": verdict,
+        "attestation": att,
+        # The manifests that were ACTUALLY sealed — never assume both formats
+        # exist (a legacy-write failure can leave ASC-only; round-13).
+        "manifests": list(getattr(result, "manifests", [])),
+        "files_total": len(files),
+        "files_copied": len(copied),
+        "bytes_copied": copied_bytes,
+        "errors": _receipt_errors(result.errors),
+        # Why full_flush_before_close is false, in words a wrap report can
+        # show beside a verdict that may still be SAFE (network shares).
+        "durability_notes": sorted(set(getattr(result, "flush_failures", {}).values())),
+        # Which network shares counted as the one shared drive (0.5.14).
+        "network_shares": _share_lists(result),
+        # Per-file hash table: this is where requested extra checksums
+        # (sha256/md5/sha1/c4) actually ship — manifests seal xxh64 only.
+        # "saved_as" appears only on a file that was saved beside an
+        # existing different file of the same name: card folder -> the path
+        # it has there.
+        "files": [
+            {"path": f.rel_path, "size": f.size, "outcome": f.outcome(),
+             "hashes": f.hashes or {}, "status": f.dest_status,
+             **({"saved_as": dict(f.dest_names)} if getattr(f, "dest_names", None) else {})}
+            for f in result.files
+        ],
+    }
+    if not html:
+        return None, receipt
+
+    skipped = [f for f in files if f.outcome() == "skipped"]
+    total_bytes = sum(f.size for f in files)
     n_video = sum(1 for rel, m in media_info.items() if m["probe"].get("video"))
     n_audio = sum(1 for rel, m in media_info.items()
                   if m["probe"].get("audio") and not m["probe"].get("video"))
@@ -391,12 +450,6 @@ def build_report(result, att, card_info, media_info, dataset=None):
         else:
             continue
         formats[key] = formats.get(key, 0) + 1
-
-    verdict, vclass = verdict_display_line(
-        ok=result.ok,
-        fully_verified=result.fully_verified,
-        safe_to_wipe=att["safe_to_wipe_source"],
-        blockers=att.get("safe_to_wipe_blockers", ()))
 
     rows = []
     for f in sorted(files, key=lambda f: f.rel_path):
@@ -476,9 +529,11 @@ def build_report(result, att, card_info, media_info, dataset=None):
                 f'<td>{_esc(parts or "no files this run")}</td></tr>')
     dest_rows = "".join(_dest_row(d) for d in result.destinations)
 
+    folder = att.get("source_scope") == "folder"
     seen = ""
     if dataset:
-        seen = (f' · card seen {dataset.get("mounts", "?")}x since '
+        kind = "folder" if folder else "card"
+        seen = (f' · {kind} seen {dataset.get("mounts", "?")}x since '
                 f'{datetime.datetime.fromtimestamp(dataset.get("first_seen", 0)).strftime("%Y-%m-%d")}')
 
     # Truthful per-destination manifest inventory (round-14 finding 5): one
@@ -508,10 +563,17 @@ def build_report(result, att, card_info, media_info, dataset=None):
                        + " · ".join(manifest_bits)) if manifest_bits else \
         "manifests: NONE — not written (see errors)"
 
-    # Picked files are not a card, and "on card" would overstate the set.
+    # Match the summary to the scope of this offload.
     loose = getattr(card_info, "format_id", None) == "loose"
-    sub_kind = _esc(card_info.format_name) + ("" if loose else " card")
-    on_what = "picked" if loose else "on card"
+    sub_kind = _esc(card_info.format_name)
+    if loose:
+        on_what = "picked"
+    elif folder:
+        sub_kind += " folder"
+        on_what = "in folder"
+    else:
+        sub_kind += " card"
+        on_what = "on card"
 
     doc = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <title>{_esc(result.label)} offload report</title><style>{_CSS}</style></head><body>
@@ -571,46 +633,6 @@ def build_report(result, att, card_info, media_info, dataset=None):
  · {_esc(manifest_footer)}</div>
 </body></html>"""
 
-    receipt = {
-        "job_id": job_id,
-        "tool": f"{TOOL_NAME} {__version__}",
-        "generated": now.isoformat(),
-        "operator": getpass.getuser(),
-        "host": socket.gethostname(),
-        "label": result.label,
-        # These are source facts captured at the time of the immutable
-        # receipt.  Reel is camera-reported when available; it is never
-        # guessed from a path or label.
-        "reel": getattr(card_info, "reel_name", None),
-        "runtime_seconds": max(0.0, float(result.finished_at - result.started_at)),
-        "source": result.source,
-        "destinations": result.destinations,
-        "verdict": verdict,
-        "attestation": att,
-        # The manifests that were ACTUALLY sealed — never assume both formats
-        # exist (a legacy-write failure can leave ASC-only; round-13).
-        "manifests": list(getattr(result, "manifests", [])),
-        "files_total": len(files),
-        "files_copied": len(copied),
-        "bytes_copied": copied_bytes,
-        "errors": _receipt_errors(result.errors),
-        # Why full_flush_before_close is false, in words a wrap report can
-        # show beside a verdict that may still be SAFE (network shares).
-        "durability_notes": sorted(set(getattr(result, "flush_failures", {}).values())),
-        # Which network shares counted as the one shared drive (0.5.14).
-        "network_shares": _share_lists(result),
-        # Per-file hash table: this is where requested extra checksums
-        # (sha256/md5/sha1/c4) actually ship — manifests seal xxh64 only.
-        # "saved_as" appears only on a file that was saved beside an
-        # existing different file of the same name: card folder -> the path
-        # it has there.
-        "files": [
-            {"path": f.rel_path, "size": f.size, "outcome": f.outcome(),
-             "hashes": f.hashes or {}, "status": f.dest_status,
-             **({"saved_as": dict(f.dest_names)} if getattr(f, "dest_names", None) else {})}
-            for f in result.files
-        ],
-    }
     return doc, receipt
 
 
@@ -669,74 +691,188 @@ def write_report(result, att, card_info, media_info, dataset=None, html=True):
                                      html=html)[0]
 
 
+def _directory_id(st):
+    return st.st_dev, st.st_ino
+
+
+def _protected_report_roots(result):
+    # The copy has already closed its descriptors. Protect both the original
+    # trees (even if renamed) and any replacements now at the same paths.
+    pins = {**result.destination_identities, result.source: result.source_identity}
+    protected = set(pins.values())
+    for path, pin in pins.items():
+        try:
+            protected.add(_directory_id(os.stat(path)))
+        except OSError:
+            if pin is None:
+                raise
+    return protected
+
+
+def _check_report_directory(folder, real, fd):
+    if (os.path.realpath(folder) != real
+            or not os.path.samestat(os.fstat(fd), os.stat(folder))):
+        raise OSError("the report folder changed during delivery")
+
+
+@contextmanager
+def _report_directory(folder, destination, result, protected):
+    """Resolve an intentional shared Reports link once. Open its actual path
+    one component at a time, never following another link. Check each parent
+    before creating any child, including the first missing directory."""
+    from .engine import _open_dir_nofollow
+
+    if destination:
+        # Never recreate a vanished /Volumes path on the system disk.
+        card = os.path.join(destination, result.label)
+        if _directory_id(os.lstat(card)) != result.destination_identities.get(card):
+            raise OSError("the destination changed since the copy")
+
+    existing = os.path.abspath(folder)
+    missing = []
+    while True:
+        try:
+            resolved = os.path.realpath(existing, strict=True)
+            break
+        except FileNotFoundError:
+            if existing in (destination, os.sep) or os.path.islink(existing):
+                raise
+            existing, part = os.path.split(existing)
+            missing.append(part)
+
+    real = os.path.join(resolved, *reversed(missing))
+    for root in (result.source, *result.destination_identities):
+        if os.path.commonpath([real, root]) == root:
+            raise OSError("the report folder is inside the source or a sealed copy")
+
+    fd = _open_dir_nofollow(os.sep)
+    try:
+        parts = [p for p in resolved.split(os.sep) if p]
+        for index, part in enumerate(parts + missing[::-1]):
+            if _directory_id(os.fstat(fd)) in protected:
+                raise OSError("the report folder is inside the source or a sealed copy")
+            if index >= len(parts):
+                try:
+                    os.mkdir(part, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            child = _open_dir_nofollow(part, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        if _directory_id(os.fstat(fd)) in protected:
+            raise OSError("the report folder is inside the source or a sealed copy")
+        _check_report_directory(folder, real, fd)
+        yield fd, real
+    finally:
+        os.close(fd)
+
+
+def _write_artifact(directory, name, content):
+    """Create a fresh file relative to the held folder. All three formats
+    use the same exclusive, no-follow open, including copies of the PDF."""
+    folder, real, fd = directory
+    _check_report_directory(folder, real, fd)
+
+    def create(leaf, flags):
+        return os.open(leaf, flags | os.O_NOFOLLOW, dir_fd=fd)
+
+    if isinstance(content, str):
+        with open(name, "x", encoding="utf-8", opener=create) as out:
+            out.write(content)
+    else:
+        content.seek(0)
+        with open(name, "xb", opener=create) as out:
+            shutil.copyfileobj(content, out, length=1024 * 1024)
+    _check_report_directory(folder, real, fd)
+    return os.path.join(folder, name)
+
+
+def _write_pdfs(result, directories, doc, stem):
+    # Chrome accepts paths, not a directory descriptor. Never give it a path
+    # on a destination that can be redirected mid-render. Use the original
+    # HTML in a private directory, then distribute through the held folders.
+    first = None
+    try:
+        # A large thumbnail table can exceed the PDF cap many times over.
+        # Reject it before making a second copy, even on the local disk.
+        if len(doc) > MAX_PDF_HTML_BYTES or len(doc.encode("utf-8")) > MAX_PDF_HTML_BYTES:
+            raise OSError(f"HTML exceeds the {MAX_PDF_HTML_BYTES // (1024 * 1024)} MB PDF limit")
+        with tempfile.TemporaryDirectory(prefix="dumptruck-pdf-") as scratch:
+            page = os.path.join(scratch, "report.html")
+            pdf = os.path.join(scratch, "report.pdf")
+            with open(page, "x", encoding="utf-8") as f:
+                f.write(doc)
+            ok, detail = html_to_pdf_detail(page, pdf)
+            if not ok:
+                raise OSError(detail)
+            with open(pdf, "rb") as data:
+                for directory in directories:
+                    try:
+                        path = _write_artifact(directory, stem + ".pdf", data)
+                        first = first or path
+                    except OSError as e:
+                        result.warnings.append(
+                            f"PDF report not generated in {directory[0]} ({e.strerror or e})")
+    except OSError as e:
+        result.warnings.append(
+            f"PDF report not generated ({e.strerror or e}). The HTML report and "
+            "receipt are complete.")
+    return first
+
+
 def write_receipts_and_report(result, att, card_info, media_info, dataset=None,
                               html=True):
-    """Returns (report_paths, receipt_paths). The checksum receipt is the
-    evidence the app inspects and the wrap report aggregates, so it is
-    written whether or not the operator wants an HTML/PDF report (desktop
-    QA round 6, R6-01: reports off left no receipt at all)."""
-    doc, receipt = build_report(result, att, card_info, media_info, dataset)
-    # Job UUID + microseconds makes every delivery name fresh; exclusive opens
-    # enforce the rule even if clocks repeat or an orphaned artifact exists.
+    """Return (report_paths, receipt_paths). Receipts are always written,
+    even with HTML and PDF off. Each destination can fail independently."""
+    if result.label != os.path.basename(result.label) or result.label in ("", ".", ".."):
+        raise ValueError("Report name must be a single folder name")
+    doc, receipt = build_report(result, att, card_info, media_info, dataset, html=html)
     stamp = (datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
              + "_" + receipt["job_id"][:8])
-    written = []
-
-    targets = [os.path.join(d, "Reports", result.label) for d in result.destinations]
-    local = os.path.join(
-        os.environ.get("DUMPTRUCK_HOME")
-        or os.path.expanduser("~/Library/Application Support/Dumptruck"),
-        "reports", result.label)
-    receipts = []
-    target_dests = {os.path.join(d, "Reports", result.label): d
-                    for d in result.destinations}
-    for tdir in targets + [local]:
-        try:
-            os.makedirs(tdir, exist_ok=True)
-            # A linked Reports folder may be deliberate (a shared review
-            # folder), so keep writing but say where the files really went.
-            # Compare against the resolved drive so /tmp-style links above
-            # the destination do not count.
-            real = os.path.realpath(tdir)
-            if tdir in target_dests and real != os.path.join(
-                    os.path.realpath(target_dests[tdir]), "Reports", result.label):
+    stem = f"{result.label}_offload_{stamp}"
+    targets = [(os.path.join(d, "Reports", result.label), d) for d in result.destinations]
+    home = (os.environ.get("DUMPTRUCK_HOME")
+            or os.path.expanduser("~/Library/Application Support/Dumptruck"))
+    targets.append((os.path.join(home, "reports", result.label), None))
+    written, receipts, directories = [], [], []
+    protected = _protected_report_roots(result)
+    # Serialize once. Spill large receipts to a private temporary file
+    # instead of keeping a second card-sized object in memory.
+    with ExitStack() as stack:
+        data = stack.enter_context(tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024))
+        stream = stack.enter_context(io.TextIOWrapper(data, encoding="utf-8"))
+        json.dump(receipt, stream, indent=2)
+        stream.flush()
+        del receipt
+        for folder, destination in targets:
+            try:
+                fd, real = stack.enter_context(
+                    _report_directory(folder, destination, result, protected))
+                directory = folder, real, fd
+                receipts.append(_write_artifact(directory, stem + ".receipt.json", data))
+                if destination and real != os.path.join(
+                        os.path.realpath(destination), "Reports", result.label):
+                    result.warnings.append(
+                        f"Report folder {folder} is a link. The receipt is in {real}.")
+                if html:
+                    written.append(_write_artifact(directory, stem + ".html", doc))
+                    directories.append(directory)
+            except OSError as e:
                 result.warnings.append(
-                    f"Report folder {tdir} is a link; the receipt and report "
-                    f"were written to {real}")
-            rpath = os.path.join(tdir, f"{result.label}_offload_{stamp}.receipt.json")
-            with open(rpath, "x") as f:
-                json.dump(receipt, f, indent=2)
-            receipts.append(rpath)
-            if html:
-                hpath = os.path.join(tdir, f"{result.label}_offload_{stamp}.html")
-                with open(hpath, "x") as f:
-                    f.write(doc)
-                written.append(hpath)
-        except OSError as e:
-            # Report failure never affects copy state, but say where it is missing.
-            result.warnings.append(
-                f"Report not written to {tdir} ({e.strerror or e}); the copy and "
-                "its verification are unaffected")
-            continue
-    if written:
-        base, _ext = os.path.splitext(written[0])
-        pdf = base + ".pdf"
-        ok, detail = html_to_pdf_detail(written[0], pdf)
-        if not ok:
-            result.warnings.append(
-                f"PDF report not generated ({detail}); the HTML report and the "
-                "receipt are complete")
-        if ok:
-            written.append(pdf)
-            # copy the pdf to the other targets cheaply
-            for other in list(written):
-                if other.endswith(".html") and other != written[0]:
-                    try:
-                        import shutil
-                        obase, _ = os.path.splitext(other)
-                        shutil.copyfile(pdf, obase + ".pdf")
-                    except OSError:
-                        pass
+                    f"Report not written to {folder} ({e.strerror or e}). The copy and "
+                    "its verification are unaffected.")
+        if directories:
+            pdf = _write_pdfs(result, directories, doc, stem)
+            if pdf:
+                written.append(pdf)
+            # Rendering can take minutes. Do not hand the app a stale path
+            # after a folder has moved or a drive has disconnected.
+            for folder, real, fd in directories:
+                try:
+                    _check_report_directory(folder, real, fd)
+                except OSError:
+                    receipts = [p for p in receipts if os.path.dirname(p) != folder]
+                    written = [p for p in written if os.path.dirname(p) != folder]
     return written, receipts
 
 
@@ -792,6 +928,8 @@ def validate_receipt_dict(d, filepath="<memory>"):
     for field in _ATTESTATION_INT_FIELDS:
         if field in att:
             _bounded_integer(att[field], f"attestation.{field}", maximum=MAX_FILES_PER_RECEIPT)
+    if "source_scope" in att and att["source_scope"] not in ("whole_volume", "folder", "picked_files"):
+        raise ValueError(f"Malformed receipt '{filepath}': invalid attestation.source_scope")
     if "safe_to_wipe_blockers" in att:
         blockers = att["safe_to_wipe_blockers"]
         if not isinstance(blockers, list) or len(blockers) > MAX_ERRORS_PER_RECEIPT:

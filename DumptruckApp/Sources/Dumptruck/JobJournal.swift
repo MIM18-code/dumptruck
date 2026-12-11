@@ -69,6 +69,7 @@ struct JobJournalRecord: Codable, Identifiable, Hashable {
     let fullyVerified: Bool
     let safeToWipe: Bool
     let physicalDevices: Int
+    let copiesOnSourceDisk: Int?
     /// Optional and additive: journals written before it decode unchanged.
     let mediaFlushConfirmed: Bool?
     /// Optional and additive: journals written before it decode unchanged.
@@ -97,12 +98,29 @@ struct JobJournalRecord: Codable, Identifiable, Hashable {
     /// Optional and additive: journals written before it decode unchanged.
     let laterVerification: LaterVerification?
     let custodyFailures: [String: LaterVerification]?
+    /// Separate from safeToWipe, which records what the offload proved.
+    /// Optional so histories from before this field still load.
+    let destinationWithdrawal: DestinationWithdrawal?
     let createdDate: Date
     /// The job's real message totals; `messages` keeps only the first
     /// ones. Optional and additive: journals written before it decode
     /// unchanged and count their stored messages instead.
     let errorTotal: Int?
     let warningTotal: Int?
+
+    /// Older versions wrote only this warning. Recover a known problem
+    /// when the line survived the message cap. Never infer a path from text.
+    var recordedWithdrawal: DestinationWithdrawal? {
+        if let destinationWithdrawal { return destinationWithdrawal }
+        let prefix = "current clearing permission withdrawn: "
+        let suffix = ". The verdict above records what this run proved; verify the copies again before clearing."
+        guard safeToWipe, let message = messages.first(where: {
+            $0.severity == "warning" && $0.text.hasPrefix(prefix) && $0.text.hasSuffix(suffix)
+        }) else { return nil }
+        let reason = String(message.text.dropFirst(prefix.count).dropLast(suffix.count))
+        guard !reason.isEmpty, !reason.hasSuffix(" is no longer mounted") else { return nil }
+        return DestinationWithdrawal(reason: reason, root: nil, ejected: false)
+    }
 
     /// Messages one record keeps in the journal. The whole journal is
     /// rewritten on the main actor at every save, and a failed card with
@@ -158,6 +176,7 @@ struct JobJournalRecord: Codable, Identifiable, Hashable {
         fullyVerified = job.fullyVerified
         safeToWipe = job.safeToWipe
         physicalDevices = job.physicalDevices
+        copiesOnSourceDisk = job.copiesOnSourceDisk
         mediaFlushConfirmed = job.mediaFlushConfirmed
         sourceReadCount = job.sourceReadCount
         wipeBlockers = job.wipeBlockers
@@ -182,6 +201,7 @@ struct JobJournalRecord: Codable, Identifiable, Hashable {
         stopRequested = job.stopRequested
         laterVerification = job.laterVerification
         custodyFailures = job.custodyFailures
+        destinationWithdrawal = job.destinationWithdrawal
         self.plan = plan
         self.createdDate = createdDate ?? job.createdDate
     }
@@ -600,6 +620,7 @@ final class JobJournal {
               !record.label.isEmpty,
               !containsControl(record.label),
               !record.destinations.isEmpty,
+              (0...record.destinations.count).contains(record.copiesOnSourceDisk ?? 0),
               record.destinations.allSatisfy(isSafeAbsolutePath),
               Set(record.destinations).count == record.destinations.count,
               laneRootsAreValid,
@@ -619,6 +640,11 @@ final class JobJournal {
                 reportPaths: record.reportPaths ?? [],
                 manifestPaths: record.manifestPaths ?? [],
                 receiptPath: record.receiptPath) else { return false }
+        if let withdrawal = record.destinationWithdrawal {
+            guard phase == .done, record.fullyVerified, !withdrawal.reason.isEmpty,
+                  withdrawal.root.map(allowedProgressRoots.contains) ?? !withdrawal.ejected
+            else { return false }
+        }
         if record.safeToWipe {
             guard (record.custodyFailures ?? [:]).isEmpty,
                   phase == .done, record.fullyVerified, record.filesFailed == 0,

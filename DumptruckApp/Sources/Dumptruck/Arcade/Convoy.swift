@@ -34,7 +34,7 @@ private struct ConvoyPuff: Identifiable {
     var life: CGFloat
 }
 
-private enum ConvoyTuning {
+enum ConvoyTuning {
     static let truckWidth: CGFloat = 72
     static let truckHeight: CGFloat = 48
     /// Distance from the field's LEFT edge to the truck. Classic runner
@@ -56,11 +56,17 @@ private enum ConvoyTuning {
     static let roadHeight: CGFloat = 40
     static let gravity: CGFloat = 2300           // pt/sec^2
     static let jumpVelocity: CGFloat = 780       // pt/sec
-    /// Release-cut floor: letting go early clips the rise, which shortens the
-    /// hop and buys a faster landing. Recovery control only — a quick tap
-    /// still peaks around 92 pt, far above either clearance, so this never
-    /// changes WHAT a hop can clear.
-    static let minJumpVelocity: CGFloat = 430
+    /// A quick tap clears the 88 pt combined pothole and truck hitbox at
+    /// opening speed, with about 0.1 seconds of timing margin.
+    static let minJumpVelocity: CGFloat = 585
+
+    /// Use the average velocity over the frame. Applying gravity for the
+    /// full frame before moving made a short hop lower during heavy I/O.
+    static func jumpStep(lift: CGFloat, velocity: CGFloat, dt: CGFloat) -> (CGFloat, CGFloat) {
+        let nextVelocity = velocity - gravity * dt
+        return (lift + (velocity + nextVelocity) * 0.5 * dt, nextVelocity)
+    }
+
     static let baseSpeed: CGFloat = 250          // pt/sec
     static let maxSpeed: CGFloat = 560
     static let speedRamp: CGFloat = 0.011        // speed gained per pt travelled
@@ -146,7 +152,7 @@ struct ConvoyView: View {
     @State private var vy: CGFloat = 0
     @State private var travelled: CGFloat = 0
     @State private var meters: Int = 0
-    @State private var gameOver = false
+    @State private var phase: ArcadeRunPhase = .ready
     @State private var fieldSize: CGSize = .zero
     @State private var dashPhase: CGFloat = 0
     @State private var puffClock: CGFloat = 0
@@ -193,6 +199,15 @@ struct ConvoyView: View {
         VStack(spacing: 0) {
             header
             field
+                .overlay {
+                    if phase == .ready {
+                        ArcadeStartPanel(title: "Convoy",
+                                         goal: "Jump over the cones and potholes.",
+                                         controls: "Tap Space for a short hop. Hold it to jump higher.",
+                                         start: restart)
+                            .disabled(paused)
+                    }
+                }
         }
         .frame(minWidth: 460, minHeight: 360)
         // controlBackgroundColor, not underPage: the mid-gray put every
@@ -219,7 +234,8 @@ struct ConvoyView: View {
                     phases: [.down, .repeat, .up]) { _ in .handled }
         .onAppear {
             calmMotion = reduceMotion
-            restart()
+            if phase == .ready { runBest = best }
+            if phase == .playing { startTicker() }
             // The sheet is still attaching when this fires; defer like
             // ArcadeSheet's own window-resolution hop, or the assignment
             // lands before the view joins the responder chain and "SPACE to
@@ -235,10 +251,11 @@ struct ConvoyView: View {
         .onChange(of: paused) { _, isPaused in
             if isPaused {
                 stopTicker()
+                holding = false
+                jumpBufferedAt = nil
                 commitBest()
             } else {
-                lastTick = Date()
-                startTicker()
+                if phase == .playing || impactFlash > 0 { startTicker() }
                 focused = true
             }
         }
@@ -276,9 +293,9 @@ struct ConvoyView: View {
                                 : AnyTransition.scale.combined(with: .opacity))
             }
             Spacer()
-            Text("SPACE to hop")
+            Text("Tap Space to hop · Hold to jump higher")
                 .font(.system(size: 10, weight: .medium, design: .rounded))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
@@ -363,7 +380,7 @@ struct ConvoyView: View {
                 }
 
                 // Let the hit land before the panel covers it.
-                if gameOver && impactFlash < 0.35 { gameOverPanel }
+                if phase == .over && impactFlash < 0.35 { gameOverPanel }
             }
             .clipped()
             .contentShape(Rectangle())
@@ -372,7 +389,7 @@ struct ConvoyView: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { _ in
-                        guard !paused else { return }
+                        guard !paused, phase != .ready else { return }
                         if !holding {
                             holding = true
                             focused = true       // a click on the field restores keyboard control
@@ -384,7 +401,10 @@ struct ConvoyView: View {
                         releaseCut()
                     }
             )
-            .onAppear { fieldSize = geo.size }
+            .onAppear {
+                fieldSize = geo.size
+                if phase == .ready { topUpProps(width: geo.size.width) }
+            }
             .onChange(of: geo.size) { _, new in fieldSize = new }
         }
     }
@@ -488,7 +508,11 @@ struct ConvoyView: View {
 
     private func press() {
         guard !paused else { return }
-        if gameOver {
+        if phase == .ready {
+            restart()
+            return
+        }
+        if phase == .over {
             // A runner trains the player to mash the hop key, so the press
             // arriving 30-100 ms after the crash used to wipe the score panel
             // before it could be read. Fail OPEN if `diedAt` is somehow nil so
@@ -511,7 +535,7 @@ struct ConvoyView: View {
     /// descending `vy < 0`, so neither case can be boosted by this, and a
     /// key-up arriving after a restart is a no-op.
     private func releaseCut() {
-        guard !paused, !gameOver else { return }
+        guard !paused, phase == .playing else { return }
         if vy > ConvoyTuning.minJumpVelocity { vy = ConvoyTuning.minJumpVelocity }
     }
 
@@ -519,9 +543,7 @@ struct ConvoyView: View {
 
     private func startTicker() {
         stopTicker()
-        // Never run a loop behind the pause overlay: restart() and .onAppear
-        // both route through here.
-        guard !paused else { return }
+        guard !paused, phase != .ready else { return }
         lastTick = Date()
         let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { _ in
             // This timer is installed exclusively on RunLoop.main below.
@@ -559,7 +581,7 @@ struct ConvoyView: View {
             pendingGameOverSound = false
             ArcadeSounds.gameOver.play()
         }
-        if gameOver {
+        if phase == .over {
             // The RUN ENDED panel is static. Once the impact has finished,
             // nothing needs a tick until restart(), which owns starting the
             // ticker again (matching GravelDrop). Leaving it running was an
@@ -597,8 +619,7 @@ struct ConvoyView: View {
         dashPhase = (dashPhase - speed * dt).truncatingRemainder(dividingBy: ConvoyTuning.dashSpacing)
 
         // Hop physics.
-        vy -= ConvoyTuning.gravity * dt
-        truckLift += vy * dt
+        (truckLift, vy) = ConvoyTuning.jumpStep(lift: truckLift, velocity: vy, dt: dt)
         if truckLift <= 0 {
             truckLift = 0
             vy = 0
@@ -622,7 +643,7 @@ struct ConvoyView: View {
             // (2026-08-28 forgiveness pass) — a tyre grazing the cone tip
             // reads as a clear, not a crash.
             if oRight > left, oLeft < right, truckLift < ob.clearance - 4 {
-                gameOver = true
+                phase = .over
                 isNewBest = meters > runBest && meters > 0
                 commitBest()
                 diedAt = Date()
@@ -761,6 +782,7 @@ struct ConvoyView: View {
     // MARK: Reset
 
     private func restart() {
+        guard !paused, phase != .playing else { return }
         obstacles.removeAll()
         farProps.removeAll()
         nearProps.removeAll()
@@ -771,7 +793,7 @@ struct ConvoyView: View {
         meters = 0
         dashPhase = 0
         puffClock = 0
-        gameOver = false
+        phase = .playing
         isNewBest = false
         runBest = best
         diedAt = nil
@@ -784,11 +806,7 @@ struct ConvoyView: View {
         flashMilestone = nil
         flashUntil = 0
         spawnCountdown = ConvoyTuning.firstGapSeconds
-        // No-op on the very first open (fieldSize is still .zero because the
-        // view's .onAppear fires before the GeometryReader's), and the first
-        // step frame then fills the backdrop in one pass.
         topUpProps(width: fieldSize.width)
-        lastTick = Date()
         focused = true
         // restart() owns the ticker, matching GravelDrop — the two siblings
         // must not disagree about who restarts it. startTicker() begins with

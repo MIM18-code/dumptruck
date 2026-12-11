@@ -143,8 +143,9 @@ struct MenuBarHUDPanel: View {
                     // The tint follows the words: a SAFE whose copy changed
                     // reads KEEP CARD, in amber.
                     .foregroundStyle(verdictTint)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                    // Preserve the verdict at the start of a long card name.
+                    .lineLimit(2)
+                    .truncationMode(.tail)
                     .help(verdictLine ?? verdict.displayLine)
             }
         }

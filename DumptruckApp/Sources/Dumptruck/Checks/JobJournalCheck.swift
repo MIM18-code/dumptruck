@@ -7,10 +7,65 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
 }
 
 @MainActor
+static func checkWithdrawalAfterRelaunch(in root: URL) throws {
+    let url = root.appendingPathComponent("withdrawal-jobs.json")
+    let destA = root.appendingPathComponent("A").path
+    let destB = root.appendingPathComponent("B").path
+    func safeJob(_ label: String) -> Job {
+        let job = Job(label: label, sourcePath: root.appendingPathComponent(label).path,
+                      destinations: [destA, destB])
+        job.phase = .done
+        job.fullyVerified = true
+        job.safeToWipe = true
+        job.physicalDevices = 2
+        return job
+    }
+    let changed = safeJob("MISSING")
+    // Force the warning past the journal's message cap.
+    for _ in 0...JobJournalRecord.maximumStoredMessages { changed.warn("earlier warning") }
+    changed.withdrawDestinationAuthority("a verified file is missing", root: destA + "/MISSING")
+    let ejected = safeJob("EJECTED")
+    ejected.withdrawDestinationAuthority("destination B is no longer mounted",
+                                          root: destB + "/EJECTED", ejected: true)
+    let saved = [changed, ejected].map { JobJournalRecord(job: $0, plan: nil) }
+    require(JobJournal(url: url).save(records: saved).isSuccess, "could not save the two withdrawals")
+    let restored = AppModel(journal: JobJournal(url: url))
+    guard let missing = restored.jobs.first(where: { $0.id == changed.id }),
+          let offline = restored.jobs.first(where: { $0.id == ejected.id }) else {
+        fatalError("withdrawals did not reload: \(restored.journalError ?? "missing jobs")")
+    }
+    require(missing.destinationWithdrawal == changed.destinationWithdrawal
+            && missing.warningCount == changed.warningCount && missing.verdict == .safeToWipe
+            && missing.safeWithdrawnByCopyChange && HistoryExport.fields(for: missing)[9] == "false"
+            && JobHistoryStatusFilter.failedOrUnverified.matches(job: missing),
+            "a missing file must still withdraw the original result after relaunch")
+    require(offline.destinationWithdrawal == ejected.destinationWithdrawal
+            && !offline.safeWithdrawnByCopyChange && !restored.isCurrentSourceVerdict(offline)
+            && restored.liveClearanceNote(for: offline) == nil,
+            "an ordinary backup eject must neither flag damage nor restore live permission")
+    let invalid = safeJob("WRONG_LANE")
+    invalid.withdrawDestinationAuthority("copy changed", root: destA + "/OTHER")
+    require(!JobJournal.recordShapeIsValid(JobJournalRecord(job: invalid, plan: nil)),
+            "a withdrawal cannot name another card's copy")
+
+    // Older journals have only the warning. Recover it when present.
+    let old = safeJob("LEGACY")
+    old.withdrawDestinationAuthority("destination A changed after verification")
+    let encoded = try JSONEncoder().encode(JobJournalRecord(job: old, plan: nil))
+    var object = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
+    object.removeValue(forKey: "destinationWithdrawal")
+    object.removeValue(forKey: "copiesOnSourceDisk")
+    let legacy = try JSONDecoder().decode(JobJournalRecord.self, from: JSONSerialization.data(withJSONObject: object))
+    require(HistoryExport.needsAttention(legacy) && HistoryExport.fields(for: legacy)[9] == "false",
+            "an older withdrawal warning was silently forgotten")
+}
+
+@MainActor
 static func run() throws {
 let root = URL(fileURLWithPath: "/tmp/dumptruck-job-journal-check-\(UUID().uuidString)")
 try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 defer { try? FileManager.default.removeItem(at: root) }
+try checkWithdrawalAfterRelaunch(in: root)
 
 let journalURL = root.appendingPathComponent("jobs.json")
 let journal = JobJournal(url: journalURL, historyLimit: 2)

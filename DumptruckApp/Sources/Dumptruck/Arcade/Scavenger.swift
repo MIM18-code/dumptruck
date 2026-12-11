@@ -109,8 +109,6 @@ private struct ScrapFlyer {
     let kind: ScrapKind
 }
 
-private enum ScavengerPhase { case ready, playing, over }
-
 private enum ScavengerTuning {
     static let capacity = 8                      // loads per bed; hoisted so the
                                                  // HUD pips, the bed grid and
@@ -321,7 +319,7 @@ struct ScavengerView: View {
     @AppStorage("arcade.scavenger.best") private var best: Int = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var phase: ScavengerPhase = .ready
+    @State private var phase: ArcadeRunPhase = .ready
     @State private var scraps: [ScrapPiece] = []
     @State private var bugs: [ScrapBug] = []
     @State private var puddles: [ScrapPuddle] = []
@@ -449,10 +447,10 @@ struct ScavengerView: View {
             if p {
                 stopTicker()
                 ArcadeSounds.stopAll()
-            } else if phase == .playing || effectsPending {
+            } else {
                 // startTicker() re-seeds lastTick, so the first tick after a
                 // resume cannot see the pause as elapsed time.
-                startTicker()
+                if phase == .playing || effectsPending { startTicker() }
                 DispatchQueue.main.async { focused = true }
             }
         }
@@ -1320,7 +1318,7 @@ struct ScavengerView: View {
     // MARK: Run lifecycle
 
     private func begin() {
-        guard phase != .playing else { return }
+        guard !paused, phase != .playing else { return }
         // A key still being mashed as the tank ran dry must not wipe the
         // result panel before it can be read (Convoy's 0.5 s rule).
         if let e = endedAt, Date().timeIntervalSince(e) < 0.6 { return }
@@ -1354,9 +1352,6 @@ struct ScavengerView: View {
         truckPos = CGPoint(x: bayRect.midX, y: bayRect.midY)
         seedField()
         phase = .playing
-        // The Start/Restart button's `.defaultAction` shortcut still fires
-        // under the sheet's paused overlay; startTicker() refuses to run
-        // behind it, and the paused -> live transition starts it instead.
         startTicker()
         focused = true
     }

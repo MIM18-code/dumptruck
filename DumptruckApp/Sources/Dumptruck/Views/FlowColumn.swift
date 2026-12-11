@@ -70,7 +70,8 @@ struct FlowColumn: View {
             if model.sourcePath == nil && shownLiveJobs.isEmpty {
                 IdleStage(staging: model.batchStagingModel)
             } else {
-                if model.sourcePath != nil {
+                // Once the card joins the batch, Review Batch owns its name.
+                if model.sourcePath != nil, model.promotedSource == nil {
                     BenchCard()
                         .padding(.horizontal, 14).padding(.top, 12)
                 }
@@ -301,6 +302,11 @@ struct BatchBenchCard: View {
     @ViewBuilder
     private var footer: some View {
         if let reason = model.batchStartBlockedReason {
+            if startsSeparateSource {
+                Label("Start Offload will start only \(separateSource).", systemImage: "checkmark.circle")
+                    .font(Typo.safety)
+                    .foregroundStyle(.secondary)
+            }
             if AppModel.isNextStepReason(reason) || reason.hasPrefix(AppModel.batchWaitingPrefix) {
                 Label(reason, systemImage: "info.circle")
                     .font(Typo.safety)
@@ -322,9 +328,21 @@ struct BatchBenchCard: View {
         }
     }
 
+    private var startsSeparateSource: Bool {
+        model.stagedCardStartsBesideBatch && model.startBlockedReason == nil
+    }
+
+    private var separateSource: String {
+        model.stagedRetryLabel.map { "the retry for \($0)" } ?? model.label
+    }
+
     private var readyLine: String {
         let ready = staging.readyCount
         let held = staging.candidates.count - ready
+        if startsSeparateSource {
+            let batch = ready == 1 ? "1 ready batch card" : "\(ready) ready batch cards"
+            return "Start Offload starts \(ready + 1) jobs, including \(separateSource) and \(batch)."
+        }
         if held == 0 {
             return ready == 1 ? "Ready. Start Offload copies this card."
                               : "Ready. Start Offload copies all \(ready) cards."
@@ -400,8 +418,30 @@ enum StartSummary {
     /// "SHUTTLE_A + SHUTTLE_B", or a count once the names stop fitting.
     @MainActor
     static func destinationNames(_ model: AppModel) -> String {
-        let names = model.destinationPaths.map(model.endpointDisplayName)
-        return names.count <= 3 ? names.joined(separator: " + ") : "\(names.count) destinations"
+        let paths = model.destinationPaths
+        guard paths.count <= 3 else { return destinationCount(paths.count) }
+        return paths.map { destinationName($0, in: model) }.joined(separator: " + ")
+    }
+
+    @MainActor
+    static func destinationName(_ path: String, in model: AppModel) -> String {
+        if path.hasPrefix("/Volumes/") { return model.endpointDisplayName(path) }
+        return folderName(path, among: model.destinationPaths)
+    }
+
+    /// Include as much of the parent path as is needed to tell two folders
+    /// apart. This is purely lexical, including when the drive has gone.
+    static func folderName(_ path: String, among paths: [String]) -> String {
+        let parts = path.split(separator: "/")
+        guard !parts.isEmpty else { return path }
+        let peers = paths.filter { $0 != path }.map { $0.split(separator: "/") }
+        for n in 1...parts.count {
+            let suffix = parts.suffix(n)
+            if !peers.contains(where: { $0.suffix(n).elementsEqual(suffix) }) {
+                return suffix.joined(separator: "/")
+            }
+        }
+        return path
     }
 
     static func destinationCount(_ n: Int) -> String {
@@ -434,12 +474,15 @@ struct EmptyFlowState: View {
             // rail, step 2 used to keep asking for them (2026-11-11).
             let staged = model.destinationPaths.count
             VStack(alignment: .leading, spacing: 8) {
-                step(1, "Insert a card and it appears on the shelf below")
-                step(2, staged == 0 ? "Stage two drives as destinations"
-                        : staged == 1 ? "1 destination staged. Add a second drive to clear cards"
-                        : "\(staged) destinations staged",
-                     done: staged >= 2)
-                step(3, "Name the card, then Start Offload")
+                step(1, "Insert a card. Choose Source under it.")
+                step(2, staged == 0 ? "Choose Destination under each backup drive."
+                        : staged == 1 ? "1 destination selected." : "\(staged) destinations selected.",
+                     done: staged > 0)
+                step(3, "Check the card name and click Start Offload.")
+                Text("One drive works. Clearing a card requires two independent backups of the whole card.")
+                    .font(Typo.evidenceQuiet)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .font(.callout)
             .frame(maxWidth: 320, alignment: .leading)
@@ -447,7 +490,7 @@ struct EmptyFlowState: View {
         } actions: {
             Button("Choose Source Folder…") { model.chooseFolder(as: "source") }
                 .buttonStyle(BrandProminentButtonStyle())
-                .help("Copy from any folder, not just a whole card")
+                .help("Copy a folder. Select the entire card to check it for clearing.")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -500,8 +543,39 @@ enum ReceiptVisibility {
         ids.sorted().joined(separator: ",")
     }
 
-    static func isCleared(_ job: Job, raw: String) -> Bool {
-        job.restoredFromJournal && decode(raw).contains(job.id.uuidString)
+    /// A later check can find new damage on a previously hidden receipt.
+    /// Invalidate that dismissal without putting folder paths in defaults.
+    static func dismissalID(_ job: Job) -> String {
+        var id = job.id.uuidString
+        if job.destinationWithdrawal?.ejected == false { id += ":withdrawn" }
+        for date in job.custodyFailures.values.map(\.date).sorted() {
+            // Journal dates round-trip at second precision.
+            id += ":\(date.timeIntervalSince1970.rounded(.down))"
+        }
+        return id
+    }
+
+    static func isCleared(_ job: Job, ids: Set<String>) -> Bool {
+        job.restoredFromJournal && ids.contains(dismissalID(job))
+    }
+
+    /// Used by Focus on Jobs, the three-receipt limit, and the arcade.
+    static func isAlarm(_ job: Job) -> Bool {
+        job.verdict == .failed || job.verdict == .unverified
+            || job.verifiedNeedsAttention || job.hasCustodyFailure
+            || (job.destinationAuthorityWithdrawn != nil
+                && !job.destinationAuthorityWithdrawnByEjection)
+    }
+
+    /// Preserve date order and exempt alarms from the quiet-row limit.
+    static func visible(_ ordered: [Job], focusJobs: Bool) -> [Job] {
+        var remaining = focusJobs ? 0 : 3
+        return ordered.filter { job in
+            if isAlarm(job) { return true }
+            guard remaining > 0 else { return false }
+            remaining -= 1
+            return true
+        }
     }
 }
 
@@ -517,7 +591,7 @@ enum LiveJobClearing {
     static func isClearable(_ job: Job) -> Bool {
         // A transfer the operator stopped is their own choice, not an alarm.
         if !job.restoredFromJournal, !job.isRunning, job.stoppedByOperator { return true }
-        guard !job.restoredFromJournal, !job.isRunning,
+        guard !job.restoredFromJournal, !job.isRunning, !job.destinationCheckPending,
               // A Fast-mode copy is the result the operator asked for; with
               // Fast mode on it is every result, so it clears too.
               job.verdict == .safeToWipe || job.verdict == .verifiedKeepCard
@@ -554,12 +628,11 @@ struct ReceiptStrip: View {
     @AppStorage(ReceiptVisibility.clearedIDsKey) private var clearedIDsRaw = ""
     @State private var expandedIDs: Set<Job.ID> = []
 
-    private static let shownCount = 3
-
     private var receipts: [Job] {
-        model.jobs.filter {
+        let ids = ReceiptVisibility.decode(clearedIDsRaw)
+        return model.jobs.filter {
             $0.restoredFromJournal && !$0.isRunning
-                && !ReceiptVisibility.isCleared($0, raw: clearedIDsRaw)
+                && !ReceiptVisibility.isCleared($0, ids: ids)
         }
         .sorted { receiptDate($0) > receiptDate($1) }
     }
@@ -575,30 +648,8 @@ struct ReceiptStrip: View {
         return job.finishedDate ?? job.startedDate ?? job.createdDate
     }
 
-    /// A standing DO-NOT-WIPE record is never invisible: every failed or
-    /// unverified receipt renders — beyond the newest-3 cap, and even in
-    /// Focus on Jobs, which collapses chrome, not alarms (facelift review).
-    private func isAlarm(_ job: Job) -> Bool {
-        job.verdict == .failed || job.verdict == .unverified
-    }
-
-    private var visibleReceipts: [Job] {
-        let all = receipts
-        let alarms = all.filter(isAlarm)
-        if focusJobs { return alarms }
-        // Alarms are EXEMPT from the cap, not charged against it: the
-        // newest-3 budget belongs to the quiet successful receipts.
-        var shown = alarms
-        var quiet = 0
-        for job in all where !isAlarm(job) && quiet < Self.shownCount {
-            shown.append(job)
-            quiet += 1
-        }
-        return shown.sorted { receiptDate($0) > receiptDate($1) }
-    }
-
     var body: some View {
-        let shown = visibleReceipts
+        let shown = ReceiptVisibility.visible(receipts, focusJobs: focusJobs)
         if !shown.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
@@ -611,10 +662,10 @@ struct ReceiptStrip: View {
                         // Record the receipts ON SCREEN NOW (all of them,
                         // not just the visible cap), pruned to jobs that
                         // still exist so the set stays bounded.
-                        let current = Set(model.jobs.map { $0.id.uuidString })
+                        let current = Set(model.jobs.map(ReceiptVisibility.dismissalID))
                         var ids = ReceiptVisibility.decode(clearedIDsRaw)
                             .intersection(current)
-                        ids.formUnion(receipts.map { $0.id.uuidString })
+                        ids.formUnion(receipts.map(ReceiptVisibility.dismissalID))
                         clearedIDsRaw = ReceiptVisibility.encode(ids)
                         expandedIDs.removeAll()
                     }
@@ -651,9 +702,9 @@ struct ReceiptStrip: View {
 
     /// One receipt off the strip, by the same ID rule as Clear.
     private func hide(_ job: Job) {
-        let current = Set(model.jobs.map { $0.id.uuidString })
+        let current = Set(model.jobs.map(ReceiptVisibility.dismissalID))
         var ids = ReceiptVisibility.decode(clearedIDsRaw).intersection(current)
-        ids.insert(job.id.uuidString)
+        ids.insert(ReceiptVisibility.dismissalID(job))
         clearedIDsRaw = ReceiptVisibility.encode(ids)
         expandedIDs.remove(job.id)
     }
@@ -742,7 +793,7 @@ struct ReceiptRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(HoverHighlightButtonStyle())
-            .accessibilityLabel("\(job.label), \(job.displayVerdictLine)"
+            .accessibilityLabel("\(job.label), \(dateText), \(VerdictBadge(job: job, liveClearanceNote: nil).line)"
                 + (job.laterVerification.map { ", \($0.line)" } ?? "")
                 + ", \(expanded ? "expanded" : "collapsed")")
             .accessibilityHint(expanded ? "Collapses this prior job"
@@ -782,11 +833,7 @@ struct ReceiptRow: View {
                     .foregroundStyle(Semantics.dangerText)
                     .help(later.line)
             }
-            VerdictBadge(verdict: job.verdict, phaseText: job.phase.displayName,
-                         authorityWithdrawn: job.destinationAuthorityWithdrawn != nil,
-                         copyChanged: job.safeWithdrawnByCopyChange,
-                         needsAttention: job.verifiedNeedsAttention,
-                         stopped: job.stoppedByOperator, compact: true)
+            VerdictBadge(job: job, liveClearanceNote: nil, compact: true)
                 .lineLimit(1).fixedSize()
                 .layoutPriority(2)
         }
@@ -936,8 +983,10 @@ struct BenchCard: View {
         if let ins = model.inspection {
             parts.append("\(fileCount(ins.files)) · \(bytesString(ins.bytes))")
         }
-        let names = proposal.anchors.map(model.endpointDisplayName)
-            .joined(separator: " + ")
+        let names = proposal.anchors.map { path in
+            path.hasPrefix("/Volumes/") ? model.endpointDisplayName(path)
+                : StartSummary.folderName(path, among: proposal.anchors)
+        }.joined(separator: " + ")
         parts.append("→ \(names), into its existing card folder")
         return parts.joined(separator: " ")
     }
@@ -1275,20 +1324,6 @@ struct JobCard: View {
         VStack(alignment: .leading, spacing: 10) {
             JobHeaderBand(job: job)
             FlowLaneGroup(job: job)
-            if job.destinationCheckPending {
-                // Work in progress, not a warning: the post-SAFE re-check of
-                // the copies normally takes seconds. Amber text beside the
-                // green verdict read as a problem (Joshua, 2026-09-28).
-                HStack(spacing: 6) {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .accessibilityHidden(true)
-                    Text(VerdictBadge.checkingLine)
-                        .font(Typo.safetyBody)
-                        .foregroundStyle(Semantics.runningText)
-                }
-                .accessibilityElement(children: .combine)
-            }
             messagesBlock
         }
         .padding(14)
@@ -1308,7 +1343,7 @@ struct JobCard: View {
         Button {
             evidenceSheetShown = true
         } label: {
-            Label("Inspect Checksums & Evidence…", systemImage: "doc.text.magnifyingglass")
+            Label("View checksums", systemImage: "doc.text.magnifyingglass")
         }
 
         let reports = JobEvidenceParser.validatedReportPaths(for: job) ?? []
@@ -1496,6 +1531,7 @@ struct JobHeaderBand: View {
     /// This card's Eject Source button, so its refusal shows here.
     @State private var receiptEjectControl = UUID()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(Pref.verifyMode) private var verifyMode = "full"
     @AppStorage(Pref.simpleView) private var simpleView = true
 
     /// Drives the rolling-digit readouts. nil under Reduce Motion.
@@ -1504,6 +1540,7 @@ struct JobHeaderBand: View {
     }
 
     var body: some View {
+        let liveNote = model.liveClearanceNote(for: job)
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 // Card labels are names, not identifiers — system face
@@ -1516,12 +1553,7 @@ struct JobHeaderBand: View {
                     .font(.headline)
                     .lineLimit(1).truncationMode(.middle)
                 Spacer()
-                VerdictBadge(verdict: job.verdict, phaseText: job.activityText,
-                             paused: job.isPaused,
-                             authorityWithdrawn: job.destinationAuthorityWithdrawn != nil,
-                             copyChanged: job.safeWithdrawnByCopyChange,
-                             needsAttention: job.verifiedNeedsAttention,
-                         stopped: job.stoppedByOperator)
+                VerdictBadge(job: job, liveClearanceNote: liveNote)
                     .layoutPriority(1)
                 // A real close button on every finished card (Joshua,
                 // 2026-11-03: the X's on a failed card looked clickable and
@@ -1582,7 +1614,7 @@ struct JobHeaderBand: View {
             if job.isRunning {
                 runningBody
             } else {
-                finishedBody
+                finishedBody(liveNote: liveNote)
             }
         }
         // Phase swaps (queued -> copying -> re-read -> sealing -> verdict)
@@ -1669,7 +1701,7 @@ struct JobHeaderBand: View {
             // bar here measures report work only.
             PhaseBar(fraction: Double(job.reportDone) / Double(max(job.reportTotal, 1)),
                      tint: Semantics.running)
-            Text("Making report: clip \(job.reportDone) of \(job.reportTotal)")
+            Text("Making report · file \(job.reportDone) of \(job.reportTotal)")
                 .font(.caption).foregroundStyle(.secondary)
             if !simpleView { sealingChecklist }
         } else if job.phase == .reports {
@@ -2036,23 +2068,46 @@ struct JobHeaderBand: View {
         return parts.joined(separator: " · ")
     }
 
-    /// Files picked off a drive or dropped from the Mac: there is no whole
-    /// card behind the job, so it never carries "keep the card" advice.
-    private var isPickedFiles: Bool { LooseSourceStaging.isStagedSet(job.sourcePath) }
+    /// These counts come only from the engine. Two destination folders can
+    /// share a disk, or both can be on the disk holding the source.
+    static func backupSummary(for job: Job) -> String {
+        let count = job.laneRoots.isEmpty ? job.destinations.count : job.laneRoots.count
+        let folders = count == 1 ? "1 folder" : "\(count) folders"
+        let backups = job.physicalDevices
+        return folders + (backups == 1 ? " · 1 independent backup" : " · \(backups) independent backups")
+    }
+
+    /// One line of advice on the card and in the arcade. Do not infer
+    /// source-disk overlap from a zero count (e.g. unknown topology).
+    static func keepCardNote(for job: Job) -> String? {
+        guard job.verdict == .verifiedKeepCard, !job.verifiedNeedsAttention else { return nil }
+        if job.wipeBlockers.contains(where: { $0.hasPrefix("picked files:") }) {
+            return "Keep the originals. This job covered only the selected files."
+        }
+        let count = job.laneRoots.isEmpty ? job.destinations.count : job.laneRoots.count
+        let onSource = job.copiesOnSourceDisk
+        if onSource > 0 {
+            if onSource == 2 && count == 2 { return "Keep the card. Both folders are on the source disk." }
+            if onSource == 1 { return "Keep the card. One folder is on the source disk." }
+            return "Keep the card. \(onSource) folders are on the source disk."
+        }
+        if job.trustedPrior > 0 { return "Keep the card. Earlier copies still need checking." }
+        if job.isFolderOffload { return "Keep the card. This job covered only the selected folder." }
+        if job.physicalDevices < 2 { return "Keep the card. Clearing it requires two independent backups." }
+        return "Keep the card."
+    }
+
+    static func checkedFilesLine(for job: Job) -> String {
+        let earlier = job.trustedPrior
+        let checked = max(0, job.filesCopied + job.filesSkipped - earlier)
+        let skipped = earlier == 1 ? "1 earlier file skipped." : "\(earlier.formatted()) earlier files skipped."
+        return "\(fileCount(checked)) checked this run. \(skipped)"
+    }
 
     private var verifiedHeadline: String {
         if job.verdict == .safeToWipe { return "Verified. Safe to clear the card." }
-        // Trusted files were accepted on recorded history and not read this
-        // run, so they are never part of a "verified" count.
-        let trusted = job.trustedPrior
-        let checked = max(0, job.filesCopied + job.filesSkipped - trusted)
-        let files = fileCount(checked)
-        if trusted > 0 {
-            return "Verified \(files). \(trusted.formatted()) from earlier offloads weren't re-read."
-        }
-        if checked == 0 { return "Verified." }
-        return checked == 1 ? "Verified. The file is on every drive."
-                            : "Verified. All \(checked.formatted()) files are on every drive."
+        if job.trustedPrior > 0 { return Self.checkedFilesLine(for: job) }
+        return Self.backupSummary(for: job)
     }
 
     /// Why a verified card is not yet clearable, collapsed by default. The
@@ -2073,19 +2128,34 @@ struct JobHeaderBand: View {
             Text(title)
                 .font(Typo.safetyBody)
                 .foregroundStyle(tint)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
     @ViewBuilder
-    private var finishedBody: some View {
-        if job.verdict == .safeToWipe, job.destinationAuthorityWithdrawn != nil {
-            // Historical proof, no mascot: the copies it describes are no
-            // longer where the verdict left them.
-            Label("Historical: \(proofLine)",
+    private func finishedBody(liveNote: String?) -> some View {
+        if let liveNote {
+            HStack(spacing: 6) {
+                if job.destinationCheckPending {
+                    ProgressView().controlSize(.mini).accessibilityHidden(true)
+                }
+                Text(liveNote)
+                    .font(Typo.safetyBody)
+                    .foregroundStyle(job.destinationCheckPending ? Semantics.runningText : Semantics.warningText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityElement(children: .combine)
+        } else if job.verdict == .safeToWipe,
+                  job.destinationAuthorityWithdrawn != nil || job.restoredFromJournal {
+            // The earlier checks describe the copies at offload time only.
+            Label("At offload · \(proofLine)",
                   systemImage: "clock.arrow.circlepath")
                 .font(Typo.safetyBody)
                 .foregroundStyle(.secondary)
         } else if job.verifiedNeedsAttention {
+            if job.trustedPrior > 0 {
+                Text(Self.checkedFilesLine(for: job)).font(Typo.safetyBody)
+            }
             // Not plain good news, and on picked files too: a file changed
             // or left behind matters whatever the source was. No mascot, and
             // the reasons stay open. (A custody failure already has its red
@@ -2111,9 +2181,12 @@ struct JobHeaderBand: View {
                             .font(Typo.evidenceQuiet)
                             .foregroundStyle(.secondary)
                     }
-                    if job.verdict == .verifiedKeepCard, !isPickedFiles,
-                       !job.wipeBlockers.isEmpty {
-                        reasonsDisclosure("Keep the card for now", tint: .secondary)
+                    if let note = Self.keepCardNote(for: job) {
+                        if job.wipeBlockers.isEmpty {
+                            Text(note).font(Typo.safetyBody)
+                        } else {
+                            reasonsDisclosure(note, tint: .primary)
+                        }
                     }
                 }
                 Spacer()
@@ -2173,6 +2246,8 @@ struct JobHeaderBand: View {
             ejectLabel: ejectableSourceLabel,
             reportPaths: shownReportPaths,
             canRetry: job.launchPlanSnapshot != nil,
+            recheckEarlier: job.verdict == .verifiedKeepCard && job.trustedPrior > 0
+                && verifyMode == "full",
             retryRefusal: model.retryRefusals[job.id],
             dismissRetryRefusal: { [job, model] in model.dismissRetryRefusal(job.id) },
             ejectRefusal: model.volumes.first(where: { $0.path == job.sourcePath }).flatMap {
@@ -2421,8 +2496,9 @@ struct DestinationLane: View {
                     .frame(height: 6)
                 Text(laneDisplayName)
                     .font(Typo.evidence.monospaced())
-                    .lineLimit(1).truncationMode(.middle)
-                    .frame(width: 120, alignment: .leading)
+                    .lineLimit(2).truncationMode(.middle)
+                    .frame(width: 136, alignment: .leading)
+                    .help(root)
                 Image(systemName: terminusSymbol)
                     .imageScale(.small)
                     .foregroundStyle(terminusColor)
@@ -2486,7 +2562,7 @@ struct DestinationLane: View {
             Button {
                 evidenceSheetShown = true
             } label: {
-                Label("Inspect Checksums & Evidence…", systemImage: "doc.text.magnifyingglass")
+                Label("View checksums", systemImage: "doc.text.magnifyingglass")
             }
             Button("Copy Destination Path") {
                 FinderEvidenceActions.copyToPasteboard(root)
@@ -2513,7 +2589,9 @@ struct DestinationLane: View {
             return Self.laneDisplayName(root: root, laneRoots: job.laneRoots,
                                         volumePath: "/Volumes/" + name, volumeName: name)
         }
-        return ((root as NSString).deletingLastPathComponent as NSString).lastPathComponent
+        let folder = (root as NSString).deletingLastPathComponent
+        let peers = job.laneRoots.map { ($0 as NSString).deletingLastPathComponent }
+        return StartSummary.folderName(folder, among: peers)
     }
 
     /// Two folder endpoints on one physical drive otherwise render as
@@ -2761,6 +2839,7 @@ private struct ReceiptActionRow: View, Equatable {
     let ejectLabel: String?
     let reportPaths: [String]
     let canRetry: Bool
+    let recheckEarlier: Bool
     /// Why the last Stage Retry click here was refused, shown on this card.
     let retryRefusal: String?
     let dismissRetryRefusal: () -> Void
@@ -2780,6 +2859,7 @@ private struct ReceiptActionRow: View, Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.jobID == rhs.jobID && lhs.ejectLabel == rhs.ejectLabel
             && lhs.reportPaths == rhs.reportPaths && lhs.canRetry == rhs.canRetry
+            && lhs.recheckEarlier == rhs.recheckEarlier
             && lhs.retryRefusal == rhs.retryRefusal && lhs.evidenceNote == rhs.evidenceNote
             && lhs.ejectRefusal == rhs.ejectRefusal
     }
@@ -2888,11 +2968,11 @@ private struct ReceiptActionRow: View, Equatable {
 
     private var evidenceButton: some View {
         Button(action: showEvidence) {
-            Label("Evidence", systemImage: "doc.text.magnifyingglass")
+            Label("View checksums", systemImage: "doc.text.magnifyingglass")
         }
         .controlSize(.small)
         .fixedSize()
-        .help("Inspect recorded checksums, ASC MHL manifests, and emitted reports")
+        .help("See the checksums, ASC MHL manifests and reports from this offload")
     }
 
     @ViewBuilder
@@ -2926,11 +3006,11 @@ private struct ReceiptActionRow: View, Equatable {
     private var stageRetryButton: some View {
         if canRetry {
             Button(action: retry) {
-                Label("Stage Retry", systemImage: "arrow.clockwise")
+                Label(recheckEarlier ? "Recheck earlier copies…" : "Stage Retry", systemImage: "arrow.clockwise")
             }
             .controlSize(.small)
             .fixedSize()
-            .help("Restore the original source, destinations, and rendered folder. With current settings the retry copies what is missing and re-reads the copies already there; Start remains manual")
+            .help("Stage the original source and destinations. Click Start Offload to copy missing files and recheck existing copies with Full verification.")
         }
     }
 }
