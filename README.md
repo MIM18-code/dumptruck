@@ -22,6 +22,22 @@ drag the app to Applications, or run
 `brew install --cask mim18-code/dumptruck/dumptruck`. To update a cask
 install, run `brew upgrade --cask dumptruck`. The cask installs the app only.
 
+## Update the app
+
+From 0.6.9 on, choose **Dumptruck > Check for Updates…**. Click **Download
+Update**, then **Install and Relaunch** when the queue is empty and verification
+and drive ejections have finished. The daily check can be turned off in
+**Settings > Display**. It never installs an update on its own.
+
+Use a standalone copy of Dumptruck.app in Applications. A private copy stays
+private. For a private download, sign in to the GitHub CLI with access to
+the private release or use **Choose Disk Image…** to open the matching private
+installer. If you built from source, update from source. For Homebrew installs,
+use Homebrew to keep its version record current.
+
+Earlier versions need one manual update to get the installer. Download the
+matching edition and replace the app when all transfers have finished.
+
 ## Build from source
 
 Requires macOS 14 or later, Xcode Command Line Tools, Python 3.13, and Homebrew.

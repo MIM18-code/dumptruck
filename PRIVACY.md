@@ -13,6 +13,15 @@ name and version. The request includes no user name, job, drive or file
 details. You choose when to download an update. Turn off automatic checks
 in Settings > Display.
 
+Choosing Download Update requests the installer from GitHub. GitHub sees
+your connection and the release you request. Private downloads use the
+signed-in GitHub CLI on this Mac and require access to the private release.
+You can choose a private disk image already on your Mac instead. Dumptruck
+checks downloaded files against the release checksum and asks macOS to
+verify the disk image and app before installation. No footage, job history
+or drive list goes into the update request. Installation requires a separate
+click on Install and Relaunch.
+
 Remote webhook notifications are optional. When enabled, the app sends the
 configured HTTPS endpoint a job ID, job label, verdict, phase, verification
 flags, timestamps, and aggregate counts. The job label may contain client or

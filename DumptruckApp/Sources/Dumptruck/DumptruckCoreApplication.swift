@@ -140,9 +140,7 @@ struct DumptruckCoreApplication: App {
                 Button("About Dumptruck") {
                     CameraComponents.showAboutPanel(engineRoot: model.engineRoot)
                 }
-                Button("Check for Updates…") {
-                    model.checkForUpdates(userAsked: true)
-                }
+                CheckForUpdatesButton(title: "Check for Updates…", model: model)
                 if CameraComponentTerms.status(engineRoot: model.engineRoot) != .notApplicable {
                     Button("Camera Component Terms…") { model.cameraTermsShown = true }
                 }
@@ -238,8 +236,14 @@ struct DumptruckCoreApplication: App {
         .defaultSize(width: 760, height: 560)
         .windowResizability(.contentMinSize)
 
+        Window("Software Update", id: "updates") {
+            UpdateView(model: model, verification: existingVerificationModel)
+                .textScaled()
+        }
+        .windowResizability(.contentSize)
+
         Settings {
-            SettingsView()
+            SettingsView(model: model)
         }
 
         MenuBarExtra(isInserted: $menuBarHUD) {

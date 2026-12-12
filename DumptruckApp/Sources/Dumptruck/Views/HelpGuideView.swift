@@ -171,18 +171,25 @@ struct HelpGuideView: View {
                     the game. Turn sounds off in Settings > General.
                     """)
 
-                    section("New versions", """
-                    Once a day Dumptruck asks GitHub whether a newer version \
-                    is out. When one is, a line at the top of the window says \
-                    so, with a Download button that opens the disk image in \
-                    your browser. The check sends your Dumptruck version. \
-                    Job details and drive names stay private. Turn it off in \
-                    Settings > Display, or ask right away with Dumptruck > \
-                    Check for Updates…. If you installed the public build \
-                    with Homebrew, `brew upgrade --cask dumptruck` does the \
-                    same job. On the private build the button opens the \
-                    release page. Use the private disk image or tap to keep \
-                    the private build.
+                    section("Software updates", """
+                    Choose Check for Updates… in the Dumptruck menu, or click \
+                    Update… above the jobs when a new version is available. \
+                    What's New opens the release notes on GitHub.
+
+                    Download Update saves and verifies the new version. You \
+                    choose when to click Install and Relaunch. Finish queued \
+                    jobs and active transfers first. Dumptruck also waits for \
+                    checks, scans and ejects to finish. Choose Later to return \
+                    to work, or Discard to remove the staged update.
+
+                    To update in the app, run Dumptruck.app from Applications \
+                    on this Mac or in your home folder. If your copy uses an \
+                    external engine, use the original installation method.
+
+                    Private builds stay private. To download a private update, \
+                    sign in to the GitHub CLI (gh) with an account that has \
+                    access. If you already have the matching private disk \
+                    image, use Choose Disk Image… in Software Update.
                     """)
 
                     section("Menu bar and Dock", """
@@ -306,10 +313,12 @@ struct HelpGuideView: View {
                     included. Column widths stay put, so very long names \
                     truncate rather than reflow. The menu bar toggle controls \
                     the truck in the menu bar. Simple view (also in the View \
-                    menu) hides speed graphs and step detail. "Tell me when a \
-                    newer version is out" checks GitHub once a day and shows \
-                    a line in the window. The request includes the Dumptruck \
-                    version and omits job and drive details.
+                    menu) hides speed graphs and step detail.
+
+                    Check for updates daily asks GitHub once a day and shows \
+                    a notice above the jobs when an update is available. The \
+                    request includes the Dumptruck version and omits job and \
+                    drive details. Check Now works even with daily checks off.
                     """)
 
                     section("Engine", """

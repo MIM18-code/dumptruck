@@ -149,6 +149,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate,
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let model = Self.model, model.updateRelaunchRequested {
+            return model.commitUpdateOnQuit(verifying: Self.verification?.isRunning == true)
+                ? .terminateNow : .terminateCancel
+        }
+        if let model = Self.model, let worker = model.updateTask, model.updatePhase != .checking {
+            model.cancelUpdate()
+            Task { @MainActor in
+                await worker.value
+                sender.reply(toApplicationShouldTerminate: self.normalQuitDecision() == .terminateNow)
+            }
+            return .terminateLater
+        }
+        return normalQuitDecision()
+    }
+
+    private func normalQuitDecision() -> NSApplication.TerminateReply {
         // Same question the verify window asks before it closes: an
         // hours-long re-read must not end on a stray Command-Q.
         if let verification = Self.verification, verification.isRunning {
@@ -204,6 +220,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate,
     func applicationWillTerminate(_ notification: Notification) {
         // Also covers a harmless in-flight inspection when no transfer was
         // running (applicationShouldTerminate returns immediately in that case).
+        Self.model?.cancelUpdate()
         Self.verification?.cancelVerification()
         Self.model?.terminateAllEngines()
         ControlChannel.stop()

@@ -6,7 +6,7 @@ Requires a candidate built with DUMPTRUCK_CAMERA_HELPERS=1.
 executables, a stapled notarization ticket, and Gatekeeper acceptance.
 """
 from pathlib import Path
-import hashlib,json,os,shutil,subprocess,tempfile,sys
+import hashlib,json,os,plistlib,shutil,subprocess,tempfile,sys
 root=Path(__file__).resolve().parent.parent
 args=sys.argv[1:];release='--release' in args;args=[a for a in args if a!='--release']
 if len(args) != 1:
@@ -83,21 +83,32 @@ try:
  reported=subprocess.check_output([str(bin/'python'),'-m','dumptruck.cli','--version'],cwd=engine,env=env,text=True).split()[1]
  plist=subprocess.check_output(['defaults','read',str(app/'Contents/Info.plist'),'CFBundleShortVersionString'],text=True).strip()
  assert plist==reported,('Info.plist version',plist,'engine version',reported)
- # A leaked private flag would make the public app's update notice skip the download.
+ # A public install must never consult a private release feed or external engine.
+ assert 'DumptruckUpdateRepository' not in plistlib.loads((app/'Contents/Info.plist').read_bytes())
+ assert not (app/'Contents/Resources/engine_root.txt').exists()
  channel=subprocess.check_output(['defaults','read',str(app/'Contents/Info.plist'),'DumptruckChannel'],text=True).strip()
  assert channel=='public',('Info.plist DumptruckChannel',channel)
  # The agent CLI ships in the engine and runs on the bundled Python. With no
  # app answering on the socket it must say so and exit 3.
  ctl=subprocess.run([str(bin/'python'),str(engine/'dumptruck/ctl.py'),'--socket',str(work/'none.sock'),'status'],env=env,capture_output=True,text=True)
  assert ctl.returncode==3 and 'not answering' in ctl.stderr,('dumptruck-ctl',ctl.returncode,ctl.stderr)
- # A real input is unavailable locally; exercise SDK initialization with deliberate corrupt data.
+ # A bundled-only regression check. A Reference Tool fallback would hide
+ # a broken display transform on older ALEXA Mini clips.
+ sample=os.environ.get('DUMPTRUCK_ARRI_SAMPLE')
+ if sample:
+  preview=work/'arri-preview.jpg'
+  meta=json.loads(subprocess.check_output([str(engine/'tools/arri-probe'),sample,str(preview)],env=env,timeout=180))
+  assert meta['resolution']['width']>0 and meta['thumbnail']['width']>0
+  assert preview.read_bytes().startswith(b'\xff\xd8') and preview.stat().st_size>1024
+  print('Bundled ARRI helper produced a JPEG directly from the sample.')
+ # Also check that the other helpers reject corrupt input.
  bad=work/'invalid.r3d';bad.write_bytes(b'not a camera clip\n'*256)
  for name,expected in [('r3d-probe',6),('braw-probe',5)]:
   result=subprocess.run([str(engine/'tools'/name),str(bad),str(work/(name+'.jpg'))],capture_output=True,text=True,env=env)
   assert result.returncode==expected,(name,result.returncode,result.stderr)
   print(name,'initialized and rejected corrupt input without crashing')
  print('Mounted DMG passed signatures, vendor hashes, artwork/sounds, offline notices, bundled Python, FFmpeg metadata and JPEG checks.')
- print('No real RED/ARRI/BRAW clip decode was tested in this run.')
+ print('No real RED or BRAW clip was tested in this run.' if sample else 'No real RED/ARRI/BRAW clip decode was tested in this run.')
 finally:
  subprocess.run(['hdiutil','detach',str(mount)],check=True,stdout=subprocess.DEVNULL)
  mount.rmdir()

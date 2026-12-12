@@ -62,6 +62,7 @@ private func settingRow<Content: View>(caption: String,
 }
 
 struct SettingsView: View {
+    let model: AppModel
     @AppStorage(Pref.textScale) private var textScaleRaw = TextScale.standard.rawValue
 
     var body: some View {
@@ -76,7 +77,7 @@ struct SettingsView: View {
                 .tabItem { Label("Reports", systemImage: "doc.text.image") }
             CardSettings()
                 .tabItem { Label("General", systemImage: "gearshape") }
-            DisplaySettings()
+            DisplaySettings(model: model)
                 .tabItem { Label("Display", systemImage: "textformat.size") }
             EngineSettings()
                 .tabItem { Label("Engine", systemImage: "gearshape.2") }
@@ -758,6 +759,7 @@ private struct CardSettings: View {
 // MARK: - Display
 
 private struct DisplaySettings: View {
+    let model: AppModel
     @AppStorage(Pref.textScale) private var textScaleRaw = TextScale.standard.rawValue
     @AppStorage(Pref.menuBarHUD) private var menuBarHUD = true
     @AppStorage(Pref.simpleView) private var simpleView = true
@@ -784,8 +786,13 @@ private struct DisplaySettings: View {
                 }
             }
             Section {
-                settingRow(caption: "Checks GitHub once a day using your Dumptruck version. No job or drive details are sent. You choose when to download an update. To check now, choose Dumptruck > Check for Updates…") {
-                    Toggle("Tell me when a newer version is out", isOn: $checkForUpdates)
+                settingRow(caption: "The daily check sends GitHub your Dumptruck version. It omits job and drive details. You choose when to download and install.") {
+                    HStack {
+                        Toggle("Check for updates daily", isOn: $checkForUpdates)
+                        Spacer()
+                        CheckForUpdatesButton(title: "Check Now", model: model)
+                            .buttonStyle(.bordered)
+                    }
                 }
             }
         }

@@ -2532,6 +2532,30 @@ final class AppModel: ObservableObject {
     @Published var availableUpdate: AvailableUpdate?
     /// The answer to a check the operator asked for, when there is no update.
     @Published var updateNotice: String?
+    @Published var updatePhase: UpdatePhase = .idle
+    var updateTask: Task<Void, Never>?
+    var manualUpdateCheck = false
+    var stagedUpdate: StagedUpdate?
+    var updateRelaunchRequested = false
+
+    // This must also run in the quit delegate. A control-socket command
+    // or an automatic eject can start while the update window is open.
+    func updateBlocker(verifying: Bool) -> String? {
+        // A recovered card can show FAILED while its old engine still writes.
+        if let reason = orphanRecoveryBlockedReason { return reason }
+        if jobs.contains(where: Self.mayStillBeWriting) || !runningProcesses.isEmpty {
+            return "Finish queued and active transfers before restarting."
+        }
+        if verifying || !pendingDestinationNotifications.isEmpty
+            || jobs.contains(where: { $0.destinationCheckPending }) {
+            return "Wait for verification to finish before restarting."
+        }
+        if inspecting { return "Wait for the source scan to finish." }
+        if !ejectingVolumePaths.isEmpty || !diskutilInFlightPaths.isEmpty {
+            return "Wait for the drive to finish ejecting."
+        }
+        return nil
+    }
 
     var queuedJobs: [Job] {
         jobs.filter { $0.phase == .queued }

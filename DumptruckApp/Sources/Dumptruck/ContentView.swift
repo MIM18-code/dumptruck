@@ -163,58 +163,43 @@ struct ContentView: View {
     }
 
     private func updateLine(_ update: AvailableUpdate) -> String {
-        guard let current = AppModel.runningVersion else { return "\(update.name) is available." }
-        return "\(update.name) is available. This is \(current)."
+        switch model.updatePhase {
+        case .downloading: return "Downloading Dumptruck \(update.version)…"
+        case .verifying: return "Verifying Dumptruck \(update.version)…"
+        case .cancelling: return "Cancelling the update…"
+        case .ready: return "Dumptruck \(update.version) is ready to install."
+        default: return "Dumptruck \(update.version) is available."
+        }
     }
 
     /// Setup/eject problems surface over the center, where the eye already
     /// is — the rails stay clean for state.
     @ViewBuilder
     private var errorStrip: some View {
-        // News, not a fault: neutral ground, one line, and it never moves
-        // a transfer. Download opens the disk image in the browser.
+        // Manual check results belong in Software Update. Reopening it
+        // from here must not replace the release or interrupt a download.
         if let update = model.availableUpdate {
             HStack(spacing: 10) {
                 Label(updateLine(update), systemImage: "arrow.down.circle")
                     .font(Typo.safety)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Button(AppModel.isPrivateBuild ? "Release Page" : "Download") { model.openUpdateDownload() }
+                Button("Update…") { openWindow(id: "updates") }
                     .controlSize(.small)
-                    .help(model.updateDownloadHelp)
-                Button("What's New") { NSWorkspace.shared.open(update.pageURL) }
-                    .buttonStyle(.link)
-                    .font(.caption)
-                Button {
-                    model.hideAvailableUpdate()
-                } label: {
-                    Image(systemName: "xmark")
+                    .help("Open Software Update")
+                if model.updatePhase.canHide {
+                    Button {
+                        model.hideAvailableUpdate()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .buttonStyle(HoverHighlightButtonStyle())
+                    .foregroundStyle(.secondary)
+                    .help("Hide this until the next version")
+                    .accessibilityLabel("Hide the update notice until the next version")
                 }
-                .buttonStyle(HoverHighlightButtonStyle())
-                .foregroundStyle(.secondary)
-                .help("Hide this until the next version")
-                .accessibilityLabel("Hide the update notice until the next version")
             }
             .padding(.horizontal, 14).padding(.vertical, 5)
             .background(Brand.amber.opacity(Semantics.chip))
-        }
-        if let notice = model.updateNotice {
-            HStack(spacing: 8) {
-                Label(notice, systemImage: UpdateCheck.isFailure(notice) ? "exclamationmark.circle" : "checkmark.circle")
-                    .font(Typo.safetyBody)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button {
-                    model.updateNotice = nil
-                } label: {
-                    Image(systemName: "xmark")
-                }
-                .buttonStyle(HoverHighlightButtonStyle())
-                .foregroundStyle(.secondary)
-                .help("Dismiss this message")
-                .accessibilityLabel("Dismiss message")
-            }
-            .padding(.horizontal, 14).padding(.vertical, 5)
-            .background(.background.secondary)
         }
         if let err = model.engineConfigurationError,
            model.lastSetupError != err {

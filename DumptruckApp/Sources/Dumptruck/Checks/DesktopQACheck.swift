@@ -1408,9 +1408,6 @@ enum DesktopQACheck {
         require(updateRequest.value(forHTTPHeaderField: "User-Agent") == "Dumptruck/0.6.6"
                     && updateRequest.value(forHTTPHeaderField: "Accept") == "application/vnd.github+json",
                 "update request must carry only the app version as User-Agent")
-        require(UpdateCheck.isFailure(UpdateCheck.unreachableNotice) && UpdateCheck.isFailure(UpdateCheck.noVersionNotice)
-                    && !UpdateCheck.isFailure("Dumptruck 0.6.6 is the newest version."),
-                "a failed update check is not drawn as a success")
         // The Start tooltip must not promise a verify in Fast mode.
         require(ContentView.startHelp(batch: false, fast: true).contains("not verified")
                     && ContentView.startHelp(batch: true, fast: true).contains("not verified")
@@ -1425,7 +1422,7 @@ enum DesktopQACheck {
                     {"name":"Dumptruck-0.5.22-beta-arm64.dmg","browser_download_url":"https://github.com/MIM18-code/dumptruck/releases/download/v0.5.22-beta/Dumptruck-0.5.22-beta-arm64.dmg"}]},
          {"tag_name":"v0.6.0-beta","draft":false,"name":"Dumptruck 0.6.0 beta",
           "html_url":"https://github.com/MIM18-code/dumptruck/releases/tag/v0.6.0-beta",
-          "assets":[{"name":"Dumptruck-0.6.0-beta-arm64.dmg","browser_download_url":"https://evil.example/Dumptruck.dmg"}]},
+          "assets":[{"name":"Dumptruck-0.6.0-beta-arm64.dmg","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","browser_download_url":"https://evil.example/Dumptruck.dmg"}]},
          {"tag_name":"v0.7.0","draft":false,"name":"Elsewhere","html_url":"https://github.com/someone-else/dumptruck/releases/tag/v0.7.0","assets":[]},
          {"tag_name":"v0.5.21-beta","draft":false,"name":"Dumptruck 0.5.21 beta","html_url":"https://github.com/MIM18-code/dumptruck/releases/tag/v0.5.21-beta","assets":[]}]
         """.data(using: .utf8)!
@@ -1464,11 +1461,46 @@ enum DesktopQACheck {
         }
         require(dmgRelease?.downloadURL?.lastPathComponent == "Dumptruck-0.6.0-beta-arm64.dmg",
                 "the project's own disk image is the download")
-        if let dmgRelease {
-            require(UpdateCheck.downloadTarget(dmgRelease, isPrivate: false) == dmgRelease.downloadURL
-                        && UpdateCheck.downloadTarget(dmgRelease, isPrivate: true) == dmgRelease.pageURL,
-                    "a private build opens the release page, never the public disk image")
-        }
+        require(dmgRelease?.digest == String(repeating: "0123456789abcdef", count: 4),
+                "the checksum travels with the matching disk image")
+        // Use the same system temporary directory as the updater. Using
+        // a test folder in Library/Caches previously hid the /var alias.
+        do {
+            let fm = FileManager.default
+            let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try fm.createDirectory(at: folder, withIntermediateDirectories: false,
+                                   attributes: [.posixPermissions: 0o700])
+            defer { try? fm.removeItem(at: folder) }
+            let physical = try UpdateInstaller.imageDirectory(folder)
+            require(physical.isCurrent && physical.url.lastPathComponent == folder.lastPathComponent,
+                    "the updater can pin the actual macOS temporary directory")
+            if folder.path.hasPrefix("/var/") {
+                require(physical.url.path.hasPrefix("/private/var/"),
+                        "the updater must retain the physical spelling of /var")
+            }
+        } catch { fatalError("update folder unavailable: \(error)") }
+        let pendingUpdateJob = Job(label: "Wait", sourcePath: "/card", destinations: ["/drive"])
+        pendingUpdateJob.phase = .queued
+        model.jobs = [pendingUpdateJob]
+        require(model.updateBlocker(verifying: false) != nil,
+                "an update cannot abandon a queued transfer")
+        pendingUpdateJob.phase = .done
+        pendingUpdateJob.destinationCheckPending = true
+        require(model.updateBlocker(verifying: false) != nil,
+                "an update cannot interrupt the last check of a destination")
+        pendingUpdateJob.destinationCheckPending = false
+        model.jobs = []
+        require(model.updateBlocker(verifying: true) != nil,
+                "an independent old-copy check holds an update")
+        model.updatePhase = .ready
+        model.availableUpdate = dmgRelease
+        model.hideAvailableUpdate()
+        require(model.availableUpdate == dmgRelease, "a staged update cannot be hidden by the banner")
+        model.cancelUpdate()
+        require(model.updatePhase == .idle, "discard returns the updater to idle")
+        require(UpdatePhase.failed("offline").canHide && !UpdatePhase.downloading.canHide,
+                "failed downloads can be hidden without losing an active download")
+        model.availableUpdate = nil
         require(!AppModel.isPrivateBuild, "outside an app bundle the build is not private")
         // Hiding a version keeps the automatic check quiet about it; asking
         // by hand shows it again, and a newer version shows either way.
@@ -2088,11 +2120,15 @@ enum DesktopQACheck {
         let r7Held = r7Blocked.jobs.first { $0.label == "R7_HELD" }
         require(r7Blocked.orphanRecoveryError != nil && r7Held?.unresolvedRecoveryPhase != nil,
                 "Check Again cleared a card it cannot rule out")
+        require(r7Blocked.updateBlocker(verifying: false)?.contains("Check Again") == true,
+                "an update cannot replace the engine of an unresolved transfer")
         r7Holder.terminate()
         r7Holder.waitUntilExit()
         r7Blocked.retryOrphanRecovery()
         require(r7Held?.unresolvedRecoveryPhase == nil && r7Blocked.orphanRecoveryError == nil,
                 "Check Again did not clear a card whose engine is gone")
+        require(r7Blocked.updateBlocker(verifying: false) == nil,
+                "the update remains blocked after recovery resolved")
         require(r7Blocked.startBlockedReason?.contains("Check Again") != true,
                 "Start still asked for Check Again after it cleared: "
                 + String(describing: r7Blocked.startBlockedReason))

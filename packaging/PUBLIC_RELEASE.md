@@ -64,6 +64,19 @@ Camera-component terms still need review before each release. Existing installat
 Reference Tool and REDline remain usable. The original full FFmpeg ZIP inputs
 are no longer used by this recipe.
 
+## In-app updates
+
+For a public beta, attach the final signed and stapled candidate to the
+`v<version>-beta` GitHub release as `Dumptruck-<version>-beta-arm64.dmg`.
+Rename the file only after signing. The updater checks the GitHub asset
+digest, the original signed image identifier, the Developer ID, notarization,
+app identifier, channel and version. Keep the timestamped candidate naming
+in the build script. Test the actual download before announcing the release.
+
+Set `DUMPTRUCK_ARRI_SAMPLE` to the path of a local ARRIRAW MXF to include a
+direct native thumbnail test in the public bundle checks. No sample footage
+belongs in the export.
+
 ## Source installation through Homebrew
 
 The formula installs Python and FFmpeg separately and builds the open core.

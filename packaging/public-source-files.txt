@@ -56,6 +56,9 @@ DumptruckApp/Sources/Dumptruck/SettingsView.swift
 DumptruckApp/Sources/Dumptruck/SourceMutationMonitor.swift
 DumptruckApp/Sources/Dumptruck/TemplateRenderer.swift
 DumptruckApp/Sources/Dumptruck/UpdateCheck.swift
+DumptruckApp/Sources/Dumptruck/UpdateDownload.swift
+DumptruckApp/Sources/Dumptruck/UpdateInstaller.swift
+DumptruckApp/Sources/Dumptruck/UpdateView.swift
 DumptruckApp/Sources/Dumptruck/Views/BatchSourceStagingView.swift
 DumptruckApp/Sources/Dumptruck/Views/CapacityGauge.swift
 DumptruckApp/Sources/Dumptruck/Views/ConnectedShelf.swift
