@@ -18,8 +18,10 @@ import stat
 import sys
 import time
 import unicodedata
+import uuid
 
 from . import PROTOCOL_VERSION, __version__, cards, engine, hasher, identity, macio, media, mhl, report
+from .receipts import original_files
 from .ignore import is_junk
 
 
@@ -406,12 +408,19 @@ def cmd_offload(args):
     picked = bool(getattr(args, "selection", False))
     loose = picked or bool(getattr(args, "loose_files", False))
     source, selection = args.source, None
+    original = None
     try:
+        run = str(uuid.UUID(args.gui_run_id)) if args.gui_run_id else str(uuid.uuid4())
+        if args.secondary_of and (loose or args.fast or args.no_source_verify or len(args.destinations) != 1):
+            raise ValueError("An archive transfer requires one whole roll and full verification.")
         if picked:
             # The set folder holds a list of files picked on a drive; the
             # drive folder is the real source and only those files copy.
             source, selection = engine.load_selection(args.source)
-        if loose:
+        if args.secondary_of:
+            card = cards.CardInfo("archive", "Secondary backup")
+            known, vol, ambiguous, start_anchors = None, None, False, None
+        elif loose:
             # A GUI-staged folder of clones. It is not a card: no format
             # signature, no dataset identity, no label memory, no continuation.
             card = cards.CardInfo("loose", "Picked files")
@@ -452,6 +461,10 @@ def cmd_offload(args):
 
     dataset_id = None if loose else (known["id"] if known else None)
     try:
+        if args.secondary_of:
+            original = original_files(os.path.realpath(source), label, args.secondary_of)
+            if os.path.lexists(os.path.join(args.destinations[0], label)):
+                raise ValueError("Choose a fresh archive folder. This roll name is already present.")
         # The app hides engine stderr, so a reset registry is told as a warning.
         notice = identity.recovery_notice()
         if notice:
@@ -554,7 +567,15 @@ def cmd_offload(args):
             event=ev,
             loose_files=loose,
             selection=selection,
+            required_copies=args.min_copies,
+            require_qc=args.hold_for_qc,
+            require_editorial=args.hold_for_editorial,
+            project=args.project,
+            shoot_day=args.shoot_day,
+            original=original,
         )
+        result.run_id = run
+        result.secondary_of = str(uuid.UUID(args.secondary_of)) if args.secondary_of else ""
     except Exception as e:  # noqa: BLE001 — the GUI must always get a reason
         if args.json:
             print(json.dumps({"event": "job_failed", "error": str(e)}), flush=True)
@@ -573,7 +594,7 @@ def cmd_offload(args):
     # process failure: guard it, and ALWAYS reach the terminal event.
     dataset = None
     try:
-        if not loose:
+        if not loose and not args.secondary_of:
             dataset = identity.record_offload(args.source, label, card, result,
                                               known_id=known["id"] if known else None, vol=vol,
                                               fallback_anchors=start_anchors)
@@ -678,6 +699,34 @@ def cmd_offload(args):
 
 
 def cmd_verify(args):
+    summary, exit_code = verify_folder(args.folder, args.allow_new)
+    manifest_count = (summary["passed"] + summary["failed_count"] + summary["missing_count"]
+                      + summary["unverifiable_count"])
+    if args.json:
+        print(json.dumps(summary), flush=True)
+    else:
+        for rel in summary["failed"]:
+            print(f"  !! FAILED {rel}", file=sys.stderr)
+        for p in summary["chain_problems"]:
+            print(f"  !! CHAIN: {p}", file=sys.stderr)
+        for p in summary["missing"]:
+            print(f"  !! MISSING {p}", file=sys.stderr)
+        for p in summary["unverifiable"]:
+            print(f"  !! COULD NOT VERIFY {p}", file=sys.stderr)
+        print(f"Checksums matched for {summary['passed']}/{manifest_count} files "
+              f"in {summary['seconds']}s; {summary['failed_count']} failed, "
+              f"{summary['missing_count']} missing, {summary['new_count']} new"
+              f"{', ' + str(summary['unverifiable_count']) + ' unverifiable' if summary['unverifiable_count'] else ''}; "
+              f"F_NOCACHE={'established' if summary['f_nocache'] else 'not established'}")
+        if summary["new"] and not args.allow_new:
+            print("  NOTE: unmanifested new files make this card INCOMPLETE as sealed "
+                  "(--allow-new to accept)", file=sys.stderr)
+        if summary["unverifiable"]:
+            print("  Keep the card. Check the listed files and verify again "
+                  "when the folder is idle.", file=sys.stderr)
+    return exit_code
+
+def verify_folder(folder, allow_new=False, *, expected_pin=None, repairs=None):
     """Re-read checksums against a card folder's ASC MHL history.
 
     The selected root is opened once with O_NOFOLLOW and all media reads and
@@ -685,7 +734,7 @@ def cmd_verify(args):
     replacement is reported as unverifiable; it can never produce authority
     for a source card or a Job verdict.
     """
-    card_root = os.path.normpath(args.folder)
+    card_root = os.path.normpath(folder)
     t0 = time.time()
     passed = 0
     pending = {}
@@ -693,34 +742,10 @@ def cmd_verify(args):
     chain_problems, new = [], []
     f_nocache_all = True
     hashed_count = 0
-    manifest_count = 0
     root_fd = None
     root_pin = None
     history_pin = None
     root_path = os.path.abspath(card_root)
-
-    def emit(summary, exit_code):
-        if args.json:
-            print(json.dumps(summary), flush=True)
-        else:
-            for p in summary["chain_problems"]:
-                print(f"  !! CHAIN: {p}", file=sys.stderr)
-            for p in summary["missing"]:
-                print(f"  !! MISSING {p}", file=sys.stderr)
-            for p in summary["unverifiable"]:
-                print(f"  !! COULD NOT VERIFY {p}", file=sys.stderr)
-            print(f"Checksums matched for {summary['passed']}/{manifest_count} files "
-                  f"in {summary['seconds']}s; {summary['failed_count']} failed, "
-                  f"{summary['missing_count']} missing, {summary['new_count']} new"
-                  f"{', ' + str(summary['unverifiable_count']) + ' unverifiable' if summary['unverifiable_count'] else ''}; "
-                  f"F_NOCACHE={'established' if summary['f_nocache'] else 'not established'}")
-            if summary["new"] and not args.allow_new:
-                print("  NOTE: unmanifested new files make this card INCOMPLETE as sealed "
-                      "(--allow-new to accept)", file=sys.stderr)
-            if summary["unverifiable"]:
-                print("  Keep the card. Check the listed files and verify again "
-                      "when the folder is idle.", file=sys.stderr)
-        return exit_code
 
     def card_folder_hint(problems):
         # Picking the drive or a parent folder is the usual mistake: name
@@ -751,11 +776,13 @@ def cmd_verify(args):
     try:
         try:
             root_path, root_fd, root_pin = _open_verify_root(card_root)
+            if expected_pin is not None and root_pin != expected_pin:
+                raise OSError("Selected roll changed since discovery")
         except (OSError, ValueError) as e:
             msg = str(e)
             summary = _verify_done(chain_problems=[msg], seconds=time.time() - t0,
                                    f_nocache=False)
-            return emit(summary, 1)
+            return summary, 1
 
         try:
             # ONE locked snapshot: chain validation and history parsing stay
@@ -767,7 +794,7 @@ def cmd_verify(args):
                 # the app's per-item size limit and make the result unreadable.
                 summary = _verify_done(chain_problems=card_folder_hint(chain_problems),
                                        seconds=time.time() - t0, f_nocache=False)
-                return emit(summary, 1)
+                return summary, 1
             if not _verify_root_still_bound(root_path, root_fd, root_pin):
                 raise RuntimeError("selected verify root was replaced while reading history")
             if not _verify_history_still_bound(root_fd, history_pin):
@@ -777,9 +804,8 @@ def cmd_verify(args):
             chain_problems = card_folder_hint(chain_problems)
             summary = _verify_done(chain_problems=chain_problems,
                                    seconds=time.time() - t0, f_nocache=False)
-            return emit(summary, 1)
+            return summary, 1
 
-        manifest_count = len(manifest)
         for rel, info in sorted(manifest.items()):
             if not isinstance(rel, str) or len(rel.encode("utf-8")) > hasher.MAX_RELATIVE_PATH_BYTES:
                 unverifiable.append(str(rel))
@@ -797,6 +823,8 @@ def cmd_verify(args):
                 f_nocache_all = f_nocache_all and nocache
             except FileNotFoundError:
                 missing.append(rel)
+                if repairs is not None:
+                    repairs[rel] = None
                 continue
             except (OSError, ValueError):
                 # Do not follow intermediate symlinks with a path-based stat
@@ -807,8 +835,8 @@ def cmd_verify(args):
                 pending[rel] = identity_at_read
             else:
                 failed.append(rel)
-                if not args.json:
-                    print(f"  !! FAILED {rel}", file=sys.stderr)
+                if repairs is not None:
+                    repairs[rel] = identity_at_read
 
         # Reuse the final walk's metadata reads. A checksum match alone
         # cannot confirm that an earlier clip survived the rest of the run.
@@ -871,18 +899,18 @@ def cmd_verify(args):
         # only damage or a crafted reseal produces it) must not read as a
         # verified card just because nothing contradicted it (Ox L4).
         if (not failed and not missing and not chain_problems
-                and not unverifiable and (not new or args.allow_new)):
+                and not unverifiable and (not new or allow_new)):
             chain_problems = ["sealed history contains no verifiable hash "
                               "entries — nothing was re-read, so nothing "
                               "is verified"]
     complete_ok = (not failed and not missing and not chain_problems
-                   and not unverifiable and (not new or args.allow_new))
+                   and not unverifiable and (not new or allow_new))
     summary = _verify_done(passed=passed, failed=failed, missing=missing,
                            new=new, unverifiable=unverifiable,
                            chain_problems=chain_problems,
                            seconds=time.time() - t0,
                            f_nocache=f_nocache_all)
-    return emit(summary, 0 if complete_ok else 1)
+    return summary, 0 if complete_ok else 1
 
 
 def cmd_inspect(args):
@@ -1029,6 +1057,14 @@ def main(argv=None):
     o.add_argument("source")
     o.add_argument("destinations", nargs="+")
     o.add_argument("--label", help="card name (default: remembered/reel/source folder name)")
+    o.add_argument("--project", default="", help="project name for the local clip catalog")
+    o.add_argument("--shoot-day", default="", help="shoot day for reports and clip search")
+    o.add_argument("--secondary-of", help="verify an archive transfer against this original receipt ID")
+    o.add_argument("--min-copies", type=int, choices=(2, 3), default=2,
+                   help="independent verified devices required for release")
+    o.add_argument("--hold-for-qc", action="store_true", help="require recorded QC approval in the app")
+    o.add_argument("--hold-for-editorial", action="store_true",
+                   help="require recorded editorial approval in the app")
     o.add_argument("--force-label", action="store_true",
                    help="override the different-card-owns-this-name refusal")
     o.add_argument("--hash", help="comma list of extra hashes (md5,sha1,sha256,sha512,c4,xxh3,xxh128)")

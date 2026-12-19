@@ -57,6 +57,14 @@ struct DumpYardCommand: View {
     }
 }
 
+struct ShootDayCommand: View {
+    @Environment(\.openWindow) private var openWindow
+    var body: some View {
+        Button("Shoot Day…") { openWindow(id: "shoot") }
+            .keyboardShortcut("d", modifiers: [.command, .shift])
+    }
+}
+
 /// Refusals from these menu items land in the main window's error strip.
 /// With that window closed or behind Settings, Batch or Verify, a refused
 /// shortcut looked ignored, so a refusal brings the main window forward.
@@ -189,6 +197,7 @@ struct DumptruckCoreApplication: App {
                 DumpYardCommand(model: model)
             }
             CommandGroup(replacing: .importExport) {
+                ShootDayCommand()
                 Button("Job History & CSV Export…") {
                     model.historyShown = true
                 }
@@ -205,6 +214,7 @@ struct DumptruckCoreApplication: App {
         // first (ExistingVerificationView).
         Window("Verify Old Copies", id: "verify") {
             ExistingVerificationView(model: existingVerificationModel)
+                .environmentObject(model)
                 .onAppear {
                     // Every run starts from this window, so wiring here always
                     // precedes the first result.
@@ -216,6 +226,15 @@ struct DumptruckCoreApplication: App {
                 .textScaled()
         }
         .defaultSize(width: 760, height: 620)
+        .windowResizability(.contentMinSize)
+
+        Window("Shoot Day", id: "shoot") {
+            ShootDayView(book: model.shootBook)
+                .environmentObject(model)
+                .textScaled()
+                .frame(minWidth: 980, minHeight: 610)
+        }
+        .defaultSize(width: 1180, height: 745)
         .windowResizability(.contentMinSize)
 
         Window("Dumptruck Help", id: "help") {

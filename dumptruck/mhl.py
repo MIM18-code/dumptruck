@@ -29,6 +29,7 @@ import re
 import socket
 import stat as stat_mod
 import threading
+import time
 import uuid as uuid_mod
 import warnings as warnings_mod
 import xml.etree.ElementTree as ET
@@ -835,6 +836,32 @@ def load_validated_history(card_root, root_fd=None):
     return (problems, history)
 
 
+@contextlib.contextmanager
+def _read_lock(mhl_fd):
+    """Share an existing writer lock. Verification never creates a file on
+    a source, including a locked card or a third-party manifest directory.
+    A producer without a lock is checked by snapshotting its chain twice.
+    """
+    try:
+        lock = _open_reg_fd(".dumptruck-lock", mhl_fd)
+    except FileNotFoundError:
+        yield False
+        return
+    try:
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("The checksum history is still being written. Check again when idle.")
+                time.sleep(0.05)
+        yield True
+    finally:
+        os.close(lock)
+
+
 def load_validated_history_bound(card_root, root_fd=None):
     """load_validated_history plus the validated ascmhl/ directory's identity.
     Taken separately, a concurrent writer can publish a generation between the
@@ -850,7 +877,8 @@ def load_validated_history_bound(card_root, root_fd=None):
         with _mhl_ctx(card_root, root_fd) as (_rfd, mhl_fd):
             if not _generations_fd(mhl_fd):
                 return ([f"no {ASCMHL_DIR}/ generations found"], {}, None)
-            with _ChainLock(mhl_fd):
+            with _read_lock(mhl_fd) as locked:
+                before = None if locked else _read_chain_fd(mhl_fd)
                 problems = _verify_chain_fd(mhl_fd)
                 if problems:
                     return (problems, {}, None)
@@ -859,6 +887,9 @@ def load_validated_history_bound(card_root, root_fd=None):
                 except (FileNotFoundError, RuntimeError, OSError, ET.ParseError,
                         ValueError, TypeError, AttributeError, KeyError) as e:
                     return ([f"sealed history unreadable: {e}"], {}, None)
+                if not locked and (before != _read_chain_fd(mhl_fd)
+                                   or _verify_chain_fd(mhl_fd)):
+                    return (["ASC MHL history changed while it was read"], {}, None)
                 if not _mhl_still_bound(_rfd, mhl_fd):
                     return ([f"{ASCMHL_DIR}/ was renamed or replaced while its "
                              "history was being read — not trusted"], {}, None)

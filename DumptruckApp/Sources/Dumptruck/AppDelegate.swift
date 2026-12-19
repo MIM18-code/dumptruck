@@ -149,6 +149,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate,
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let model = Self.model, !model.mediaTasks.isEmpty {
+            let alert = NSAlert()
+            alert.messageText = "Shoot Day is still checking media"
+            alert.informativeText = "Finish the check or stop it in Shoot Day before quitting."
+            alert.addButton(withTitle: "Keep Running")
+            alert.runModal()
+            return .terminateCancel
+        }
         if let model = Self.model, model.updateRelaunchRequested {
             return model.commitUpdateOnQuit(verifying: Self.verification?.isRunning == true)
                 ? .terminateNow : .terminateCancel

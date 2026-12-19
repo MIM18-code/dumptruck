@@ -60,11 +60,14 @@ _ATTESTATION_BOOL_FIELDS = {
     "destination_readback", "write_fd_nocache", "verify_fd_nocache",
     "full_flush_before_close", "source_grew_after_scan", "safe_to_wipe_source",
     "camera_history_failed", "source_reread_requested",
+    "incoming_failed", "eligible_for_approval", "requires_qc",
+    "requires_editorial",
 }
 _ATTESTATION_INT_FIELDS = {
     "source_read_count", "independently_verified_destinations",
     "distinct_physical_devices", "files_trusted_from_prior_generations",
     "uncopied_source_objects",
+    "incoming_manifests", "incoming_files", "damaged_destinations", "required_copies",
 }
 
 
@@ -289,6 +292,7 @@ def _is_routine_blocker(blocker):
     only describes how the run went. Anything else, including a reason added
     later, keeps the amber KEEP CARD headline."""
     return (blocker.startswith(("picked files:", "selected folder:", "copies span only ",
+                                "Pending approval:", "Project requires 3 independent copies.",
                                 "SAFE TO WIPE needs verified copies on 2 separate drives"))
             or blocker == "no consistent second source read this run"
             or blocker.endswith("(--reverify-existing re-reads them)"))
@@ -378,7 +382,7 @@ def _audio_spec(a):
 def build_report(result, att, card_info, media_info, dataset=None, *, html=True):
     """Return the optional HTML and the checksum receipt for the same job."""
     now = datetime.datetime.now().astimezone()
-    job_id = str(uuid_mod.uuid4())
+    job_id = result.run_id or str(uuid_mod.uuid4())
     files = result.files
     copied = [f for f in files if f.outcome() in ("verified", "size-only")]
     copied_bytes = sum(f.size for f in copied)
@@ -396,6 +400,10 @@ def build_report(result, att, card_info, media_info, dataset=None, *, html=True)
         "operator": getpass.getuser(),
         "host": socket.gethostname(),
         "label": result.label,
+        "project": result.project,
+        "shoot_day": result.shoot_day,
+        "secondary_of": result.secondary_of or None,
+        "camera": getattr(card_info, "format_name", None),
         # These are source facts captured at the time of the immutable
         # receipt.  Reel is camera-reported when available; it is never
         # guessed from a path or label.
@@ -403,6 +411,7 @@ def build_report(result, att, card_info, media_info, dataset=None, *, html=True)
         "runtime_seconds": max(0.0, float(result.finished_at - result.started_at)),
         "source": result.source,
         "destinations": result.destinations,
+        **({"retained_files": result.retained_files} if result.retained_files else {}),
         "verdict": verdict,
         "attestation": att,
         # The manifests that were ACTUALLY sealed — never assume both formats
@@ -425,6 +434,8 @@ def build_report(result, att, card_info, media_info, dataset=None, *, html=True)
         "files": [
             {"path": f.rel_path, "size": f.size, "outcome": f.outcome(),
              "hashes": f.hashes or {}, "status": f.dest_status,
+             **({"media": media_info[f.rel_path]["probe"]}
+                if media_info.get(f.rel_path, {}).get("probe") else {}),
              **({"saved_as": dict(f.dest_names)} if getattr(f, "dest_names", None) else {})}
             for f in result.files
         ],
@@ -593,6 +604,8 @@ def build_report(result, att, card_info, media_info, dataset=None, *, html=True)
 </table>
 
 <h2>Verification attestation</h2>
+<p>{_esc(result.project)} {_esc(result.shoot_day)} · {result.required_copies} independent copies required. Approvals are recorded separately in Shoot Day.</p>
+<p>Incoming ASC MHL: {len(result.incoming.scopes)} roll(s), {len(result.incoming.expected)} file(s).{' Verification failed.' if result.incoming_failed else ''}</p>
 <table class="kv">
 <tr><td>Verification mode</td><td>{'full destination readback' if result.verify_mode == 'full'
  else '<span class="warn">FAST — size check only, DESTINATION NOT VERIFIED</span>'}</td></tr>

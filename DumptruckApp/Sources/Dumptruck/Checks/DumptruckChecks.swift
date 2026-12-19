@@ -1,6 +1,13 @@
+import Foundation
+
 package enum DumptruckChecks {
     @MainActor
     package static func runAll() async throws {
+        if CommandLine.arguments.contains("--shoot-day") {
+            try await ShootDayCheck.run()
+            print("ShootDayCheck: PASS")
+            return
+        }
         await BatchSourceStagingCheck.run()
         print("BatchSourceStagingCheck: PASS")
 
@@ -40,6 +47,9 @@ package enum DumptruckChecks {
         try SourceDropRoutingCheck.run()
         print("SourceDropRoutingCheck: PASS")
 
+        try await ShootDayCheck.run()
+        print("ShootDayCheck: PASS")
+
         try await SetupFlowCheck.run()
         print("SetupFlowCheck: PASS")
 
@@ -58,6 +68,6 @@ package enum DumptruckChecks {
         try await WebhookNotificationCheck.run()
         print("WebhookNotificationCheck: PASS")
 
-        print("All 19 check suites passed.")
+        print("All registered check suites passed.")
     }
 }

@@ -23,6 +23,7 @@ cd "$SCRIPT_DIR"
 mkdir -p "$HOME/Library/Caches"
 DUMPTRUCK_HOME="$(mktemp -d "$HOME/Library/Caches/dumptruck-checks.XXXXXX")"
 export DUMPTRUCK_HOME
+export DUMPTRUCK_JOB_JOURNAL="$DUMPTRUCK_HOME/jobs.json"
 trap 'rm -rf "$DUMPTRUCK_HOME"; defaults delete ChecksRunner 2>/dev/null || true' EXIT
 defaults delete ChecksRunner 2>/dev/null || true
 out="$(mktemp "$DUMPTRUCK_HOME/runner.XXXXXX")"
@@ -34,3 +35,4 @@ if [ "$passed" != "$declared" ]; then
   echo "run_checks.sh: $declared Check suites declared but $passed reported PASS. Register the new suite in DumptruckChecks.runAll." >&2
   exit 1
 fi
+echo "All $passed check suites passed."

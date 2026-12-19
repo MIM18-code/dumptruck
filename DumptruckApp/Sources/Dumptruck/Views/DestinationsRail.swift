@@ -95,7 +95,7 @@ struct DestinationsRail: View {
                         .foregroundStyle(.secondary)
                         .accessibilityLabel(StartSummary.destinationCount(model.destinationPaths.count))
                         .accessibilityHint("Check the finished job for the number of independent backups.")
-                        .help("Clearing a whole card requires two independent backups. The finished job shows how many qualified.")
+                        .help("Clearing a whole card requires at least two independent backups. The finished job shows how many qualified.")
                 }
                 Text(model.destinationPaths.count == 1 ? "Destination" : "Destinations")
                     .font(.caption.weight(.semibold))
@@ -125,7 +125,7 @@ struct DestinationsRail: View {
             // Empty means invitation — and the safety sentence stays: it is
             // the one line a first-time operator must read.
             RailDropSlot(title: "Drop drives here",
-                         subtitle: "One drive works. Clearing a card requires two independent backups.",
+                         subtitle: "One drive works. Clearing a card requires at least two independent backups.",
                          tint: Semantics.destination)
         } else {
             let sameDrive = model.sameDriveDestinationPaths

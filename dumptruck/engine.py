@@ -34,7 +34,7 @@ import time
 import unicodedata
 from dataclasses import dataclass, field
 
-from . import hasher, macio
+from . import custody, hasher, macio
 from .ignore import is_junk
 
 # Chunks in flight per destination. 32 x 4 MiB = 128 MiB of write buffer per
@@ -250,6 +250,22 @@ class OffloadResult:
     # Keep the identities, not open descriptors, for the report writer.
     source_identity: tuple[int, int] | None = None
     destination_identities: dict = field(default_factory=dict)
+    incoming: custody.SourceProof = field(default_factory=custody.SourceProof, repr=False)
+    incoming_unusable: bool = False
+    incoming_mismatches: set = field(default_factory=set)
+    retained_files: dict = field(default_factory=dict)
+    damaged_roots: set = field(default_factory=set)
+    required_copies: int = 2
+    require_qc: bool = False
+    require_editorial: bool = False
+    project: str = ""
+    shoot_day: str = ""
+    run_id: str = ""
+    secondary_of: str = ""
+
+    @property
+    def incoming_failed(self):
+        return self.incoming_unusable or bool(self.incoming_mismatches)
 
     @property
     def ok(self) -> bool:
@@ -287,7 +303,8 @@ class OffloadResult:
             if cr in self.identity_failed_roots:
                 continue
             statuses = [f.dest_status.get(cr) for f in self.files if not f.skipped]
-            if (statuses and not any(f.skipped for f in self.files)
+            if (cr not in self.damaged_roots and not self.incoming_failed
+                    and statuses and not any(f.skipped for f in self.files)
                     and all(s in ("verified", "skipped") for s in statuses)):
                 verified_roots.append(cr)
         # Two volumes on one SSD/RAID are ONE copy: count PHYSICAL devices,
@@ -345,9 +362,9 @@ class OffloadResult:
         reread_ok = (self.source_reread_ok is True
                      or (self.source_reread_ok is None
                          and not self.source_reread_requested))
-        safe = (
+        eligible = (
             self.fully_verified
-            and len(devices) >= 2
+            and len(devices) >= self.required_copies
             and reread_ok
             and self.io_nocache_all
             and flush_ok
@@ -358,12 +375,29 @@ class OffloadResult:
             and self.trusted_prior_files == 0
             and self.whole_volume
             and not self.loose_files
+            and not self.incoming.opaque
+            and not self.damaged_roots
+            and not self.incoming_failed
         )
+        safe = eligible and not self.require_qc and not self.require_editorial
         blockers = []
+        if self.require_qc:
+            blockers.append("Pending approval: picture and sound QC")
+        if self.require_editorial:
+            blockers.append("Pending approval: editorial sign-off")
+        if self.required_copies == 3 and len(devices) < 3:
+            blockers.append(f"Project requires 3 independent copies. {len(devices)} verified.")
         if self.loose_files:
             blockers.append("picked files: this run copied chosen files, not a whole card")
         elif not self.whole_volume:
             blockers.append("selected folder: this run copied a folder, not a whole card")
+        if self.incoming.opaque:
+            blockers.append("An incoming checksum history could not be validated. Keep the source.")
+        if self.incoming_failed:
+            blockers.append("The source failed its incoming ASC MHL check. Keep the source.")
+        if self.damaged_roots:
+            blockers.append("A damaged or inconsistent file remains at its original name. "
+                            "Keep the card and repair the damaged copy before handoff.")
         if not self.fully_verified:
             blockers.append("copy is not fully verified")
         revoked = sorted({self.network_roots[cr] for cr in verified_roots
@@ -460,6 +494,14 @@ class OffloadResult:
             "source_grew_after_scan": self.source_grew_after_scan,
             "uncopied_source_objects": self.uncopied_source_objects,
             "codec_validation": "not performed",
+            "incoming_manifests": len(self.incoming.scopes),
+            "incoming_files": len(self.incoming.expected),
+            "incoming_failed": self.incoming_failed,
+            "damaged_destinations": len(self.damaged_roots),
+            "required_copies": self.required_copies,
+            "requires_qc": self.require_qc,
+            "requires_editorial": self.require_editorial,
+            "eligible_for_approval": eligible,
             "files_trusted_from_prior_generations": self.trusted_prior_files,
             "independently_verified_destinations": len(verified_roots),
             "distinct_physical_devices": len(devices),
@@ -1246,16 +1288,16 @@ def _camera_history_inventory(src_history, hash_fn=None):
 
 
 def _preserve_camera_history(src_history, card_root, root_fd, result,
-                             source_fd=None):
+                             source_fd=None, archive=CAMERA_MHL_QUARANTINE):
     """Verified, no-overwrite preservation into ascmhl_camera/ through the
     pinned destination descriptor. Existing identical files are retained;
     divergent files are evidence of a custody conflict and fail closed."""
     initial_files, dirs = _camera_history_inventory(src_history)
     hist_hashes = {}  # rel -> verified source content hash (round-13 finding 2)
-    qfd = _ensure_dir_tree(root_fd, CAMERA_MHL_QUARANTINE)
+    qfd = _ensure_dir_tree(root_fd, archive)
     os.close(qfd)
     for rel_dir in dirs:
-        fd = _ensure_dir_tree(root_fd, os.path.join(CAMERA_MHL_QUARANTINE, rel_dir))
+        fd = _ensure_dir_tree(root_fd, os.path.join(archive, rel_dir))
         os.close(fd)
 
     def _hist_hash(rel):
@@ -1272,7 +1314,7 @@ def _preserve_camera_history(src_history, card_root, root_fd, result,
 
     for rel, size, mtime_ns in initial_files:
         source_file = os.path.join(src_history, rel)
-        dest_rel = os.path.join(CAMERA_MHL_QUARANTINE, rel)
+        dest_rel = os.path.join(archive, rel)
         leaf_fd = _secure_leaf_fd(root_fd, os.path.dirname(dest_rel))
         name = os.path.basename(dest_rel)
         try:
@@ -1410,7 +1452,7 @@ def _is_volume_root(source_fd, source_root, source_pin):
     """
     if macio.IS_MACOS:
         volume = macio.describe_volume(source_fd)
-        if not volume or not os.path.isabs(volume[0]):
+        if not volume or not volume[2] or volume[0] == "/" or not os.path.isabs(volume[0]):
             return False
         mount = volume[0]
     else:
@@ -1641,11 +1683,15 @@ def offload(
     event=None,  # callback(dict) for progress/JSON-lines
     loose_files=False,  # GUI-staged clones of loose files: never wipe-authorized
     selection=None,  # rel paths under source_root: copy only these files
+    required_copies=2, require_qc=False, require_editorial=False,
+    project="", shoot_day="", original=None,
 ):
     """Offload source_root into <dest_root>/<label>/ for each destination.
     With `selection`, only those files (and the folders leading to them)
     are planned, rescanned and copied. Returns OffloadResult."""
     ev = event or (lambda d: None)
+    if required_copies not in (2, 3):
+        raise ValueError("Card release requires two or three independent copies.")
     if "xxh64" not in hash_formats:
         hash_formats = ("xxh64", *hash_formats)
     if label != os.path.basename(label) or os.path.isabs(label) or label in ("", ".", ".."):
@@ -1707,6 +1753,8 @@ def offload(
         verify_mode=verify_mode,
         source_reread_requested=bool(source_reread),
         loose_files=bool(loose_files or selection is not None),
+        required_copies=required_copies, require_qc=require_qc,
+        require_editorial=require_editorial, project=project, shoot_day=shoot_day,
     )
     card_roots = [os.path.join(d, label) for d in result.destinations]
     # The initial scan is the copy PLAN — tie its identity to the pin taken
@@ -1842,8 +1890,27 @@ def offload(
                 "The source changed identity between the scan and the start "
                 "(the card was swapped or remounted). Start again. Nothing was copied.")
         result.source_identity = source_pin
-        result.whole_volume = not result.loose_files and _is_volume_root(
+        result.whole_volume = original is None and not result.loose_files and _is_volume_root(
             source_fd, source_root, source_pin)
+        try:
+            result.incoming = custody.source_proof(
+                source_fd, entries, source_dirs, early_camera_inventory is not None,
+                _secure_leaf_fd, source_root, partial=selection is not None)
+        except (OSError, RuntimeError) as exc:
+            if not result.whole_volume:
+                raise
+            # A camera may be the only copy in existence. Save its readable
+            # files, but never certify a new baseline from an unusable history.
+            result.incoming_unusable = True
+            message = (f"Cannot verify the incoming ASC MHL: {exc} "
+                       "Copying for recovery only. Keep the card.")
+            result.errors.append(message)
+            ev({"event": "source_warning", "message": message})
+        if result.incoming.scopes or result.incoming_unusable:
+            reverify_existing = True
+            hash_formats = tuple(dict.fromkeys((*hash_formats, *sorted(result.incoming.formats))))
+        if original is not None:
+            result.incoming.require_original(original, entries)
         # Snapshot the source's disks while pinned, so a remount mid-job
         # cannot hide that a destination shares the card's disk.
         _src_probed = macio.physical_stores(source_root)
@@ -1975,7 +2042,9 @@ def offload(
                                selection=selection)
         # Manifests and final checks run with the descriptors and job flocks
         # still held. Keep watching shares through the manifest writes too.
-        bindings = _seal_manifests(result, card_roots, root_fds, root_pins, ev)
+        bindings = {}
+        if not result.incoming_unusable and (result.whole_volume or not result.incoming_mismatches):
+            bindings = _seal_manifests(result, card_roots, root_fds, root_pins, ev)
         for cr in share_watch.finish(root_fds):
             result.counted_shares.discard(cr)
             result.revoked_shares.add(cr)
@@ -2421,8 +2490,13 @@ class _VerifyCommitWorker(threading.Thread):
                                      "destination": cr, "error": reason})
                             return
                     with self.lock:
-                        fr.dest_status[cr] = "verified"
-                        fr.dest_identity[cr] = identity
+                        if task.get("recovery"):
+                            # Readback confirms what was rescued, not the
+                            # original recorded by the camera. Never seal it.
+                            fr.dest_status[cr] = "failed"
+                        else:
+                            fr.dest_status[cr] = "verified"
+                            fr.dest_identity[cr] = identity
                 else:
                     with self.lock:
                         fr.dest_status[cr] = ("conflict"
@@ -2527,7 +2601,7 @@ def _name_key(rel):
     return unicodedata.normalize("NFC", rel.replace(os.sep, "/")).casefold()
 
 
-def _place_beside(root_fd, rel_path, size, want_hash, result, reserved):
+def _place_beside(root_fd, rel_path, size, want_hash, result, reserved, *, recovery=False):
     """Where a file goes when a DIFFERENT file already has its name at this
     destination. Returns ("match", rel, identity) when an earlier run
     already saved these exact bytes beside it, else ("free", rel, None) for
@@ -2537,8 +2611,12 @@ def _place_beside(root_fd, rel_path, size, want_hash, result, reserved):
     rel_dir, name = os.path.dirname(rel_path), os.path.basename(rel_path)
     leaf = _secure_leaf_fd(root_fd, rel_dir)
     try:
-        for n in range(2, BESIDE_LIMIT + 1):
-            candidate = _beside_name(name, n)
+        for n in range(1 if recovery else 2, BESIDE_LIMIT + 1):
+            if recovery:
+                suffix = ".mismatch" if n == 1 else f"_{n}.mismatch"
+                candidate = name.encode("utf-8")[:255 - len(suffix)].decode("utf-8", "ignore") + suffix
+            else:
+                candidate = _beside_name(name, n)
             rel = os.path.join(rel_dir, candidate) if rel_dir else candidate
             if _name_key(rel) in reserved:
                 continue
@@ -2822,6 +2900,18 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                     _not_copied(entries[i + 1:], "the card was removed")
                     break
                 continue
+            mismatch = result.incoming.compare(entry.rel_path, fr_hashes)
+            if mismatch:
+                result.incoming_mismatches.add(entry.rel_path)
+                if result.whole_volume:
+                    mismatch += " Saving available bytes separately with a .mismatch suffix."
+                fr.errors.append(mismatch)
+                result.errors.append(mismatch)
+                ev({"event": "file_failed", "path": entry.rel_path, "error": mismatch})
+                if not result.whole_volume:
+                    fr.dest_status = {cr: "failed" for cr in card_roots}
+                    ev(_file_done_event(fr, entry))
+                    continue
             fr.hashes = fr_hashes
             if on_source_hashed is not None:
                 on_source_hashed(fr)
@@ -2831,7 +2921,9 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
             differs = []  # destinations holding a DIFFERENT file under this name
             damaged = {}  # cr -> why the file already there looks damaged
             for cr, st_ in state.items():
-                if st_ == "dead":
+                if mismatch and st_ in ("absent", "conflict"):
+                    differs.append(cr)
+                elif st_ == "dead":
                     fr.dest_status[cr] = "failed"
                     fr.errors.append(f"not copied to {cr}: {dead[cr]}")
                 elif st_ == "too_big":
@@ -2905,13 +2997,22 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                         # has the card file's exact size and date but other
                         # bytes, is damage, and the operator is told.
                         sealed = (history[cr].get(histkey) or {}).get("hashes", {}).get("xxh64")
-                        if sealed and sealed != existing:
+                        if ASCMHL_DIRNAME in entry.rel_path.casefold().split("/")[:-1]:
+                            damaged[cr] = ("is part of a different checksum history. "
+                                           "Choose a new shuttle label")
+                        elif sealed and sealed != existing:
                             damaged[cr] = ("no longer matches its own checksum record, "
                                            "so it is damaged")
                         elif cr in twins:
                             damaged[cr] = ("has the same size and date as the card's file "
                                            "but different contents, so one of the two is damaged")
+                        elif not sealed:
+                            damaged[cr] = ("has no original checksum to confirm that it is "
+                                           "an intact earlier version")
 
+            # Saving the good bytes beside a damaged prior copy protects
+            # them, but the original path is still wrong for editorial.
+            result.damaged_roots.update(damaged)
             # A different file already has this name. Nothing is overwritten
             # and the copy does not stop: this file is saved beside it under
             # the next free number ("C0001_2.MP4"). Cameras rewrite their index
@@ -2925,8 +3026,9 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                 try:
                     kind, rel, matched = _place_beside(
                         root_fds[cr], entry.rel_path, entry.size,
-                        fr.hashes.get("xxh64"), result, reserved_names)
+                        fr.hashes.get("xxh64"), result, reserved_names, recovery=bool(mismatch))
                 except OSError as e:
+                    to_write.pop(cr, None)
                     fr.dest_status[cr] = "conflict"
                     with iolock:
                         result.errors.append(
@@ -2938,7 +3040,14 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                         "reason": "no_free_name"})
                     continue
                 fr.dest_names[cr] = rel
-                if kind == "match":
+                if mismatch and kind == "match":
+                    to_write.pop(cr, None)
+                    fr.dest_status[cr] = "failed"
+                elif mismatch and cr in to_write:
+                    # Already staged in this directory. Commit to the recovery
+                    # name without asking the camera to read the file again.
+                    continue
+                elif kind == "match":
                     fr.dest_status[cr] = "skipped"
                     fr.seal_identity[cr] = matched
                     ev({"event": "file_skipped_content_match", "path": entry.rel_path,
@@ -2954,6 +3063,8 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                         ev({"event": "source_warning", "message": note})
                 else:
                     beside[cr] = (os.path.join(cr, rel), rel)
+            if mismatch:
+                reserved_names.update(_name_key(rel) for rel in fr.dest_names.values())
             if beside:
                 with verify_admission.writes({cr: df for cr, (df, _rel) in beside.items()}):
                     again, _staged, again_error, again_flags = _copy_one(
@@ -3036,7 +3147,8 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                             "fr": fr, "entry": entry, "cr": cr,
                             "tmp": tmp, "leaf_fd": leaf_fd,
                             "final": os.path.basename(fr.dest_rel(cr)),
-                            "verify_mode": verify_mode, "pending": pending})
+                            "verify_mode": "full" if mismatch else verify_mode,
+                            "recovery": bool(mismatch), "pending": pending})
                         # The worker now owns this temp and descriptor.
                         write_errors[to_write[cr]] = (None, tmp, None)
                 if result.verify_schedule == "per_file":
@@ -3129,6 +3241,10 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
             # replaced at any point before sealing completes. A post-return
             # stat here would already be too late — it could pin an impostor.
             result.history_binding_by_root[cr] = _hist_ident
+
+    # A numbered chain file would leave a nested roll unreadable. Check every
+    # drive before adding a new take or generation to any existing shuttle.
+    custody.check_shuttle_chains(source_fd, entries, root_fds)
 
     # Free-space preflight: refuse before the first byte, not at ENOSPC.
     # Files not there yet consume space, and so do files saved beside a
@@ -3316,13 +3432,25 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
         result.camera_history_failed = True
         _hist_now = False
     if _hist_now:
+        # On a third hop the previous quarantine is already part of the
+        # payload. Keep this hop's chain alongside it without overwriting
+        # any earlier history. Retries pick the same unused source name.
+        archive = CAMERA_MHL_QUARANTINE
+        if archive in initial_dirs:
+            names = {item.casefold() for item in initial_dirs}
+            names.update(item.rel_path.casefold() for item in entries)
+            for n in itertools.count(1):
+                candidate = os.path.join(archive, f"transfer-{n:04d}")
+                if candidate.casefold() not in names:
+                    archive = candidate
+                    break
         for cr in card_roots:
             if cr in result.identity_failed_roots:
                 result.camera_history_failed = True
                 continue
             try:
                 snapshot = _preserve_camera_history(src_history, cr, root_fds[cr],
-                                                    result, source_fd=source_fd)
+                                                    result, source_fd=source_fd, archive=archive)
                 if camera_history_snapshot is None:
                     camera_history_snapshot = snapshot
                 elif camera_history_snapshot != snapshot:
@@ -3338,7 +3466,7 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
                         "initial scan and preservation — custody evidence is "
                         "not the scan-time evidence; do not wipe.")
                 result.warnings.append(
-                    f"camera-written {ASCMHL_DIRNAME}/ preserved as {CAMERA_MHL_QUARANTINE}/ at {cr}")
+                    f"camera-written {ASCMHL_DIRNAME}/ preserved as {archive}/ at {cr}")
             except (OSError, RuntimeError) as e:
                 result.camera_history_failed = True
                 result.warnings.append(f"could not preserve camera MHL history at {cr}: {e}")
@@ -3454,6 +3582,16 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
             final_entries, final_dirs, final_warnings = scan_source(source_root)
         if not _source_intact("after the final source rescan"):
             raise RuntimeError("source identity lost during the final rescan")
+        if result.incoming.scopes:
+            try:
+                again = custody.source_proof(
+                    source_fd, final_entries, final_dirs, early_camera_inventory is not None,
+                    _secure_leaf_fd, source_root, partial=selection is not None)
+                if again != result.incoming:
+                    raise RuntimeError("incoming checksums changed during transfer")
+            except (OSError, RuntimeError) as e:
+                result.incoming_unusable = True
+                result.errors.append(f"Incoming ASC MHL recheck failed: {e}")
         initial = {e.rel_path: (e.size, e.mtime_ns) for e in entries}
         changed, appeared, removed = [], [], []
         final_map = {e.rel_path: (e.size, e.mtime_ns) for e in final_entries}
@@ -3528,10 +3666,25 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
                 result.warnings.append(
                     "camera-written ascmhl/ changed after it was preserved — "
                     "run the offload again before wiping the source")
-    except RuntimeError as e:
+    except (OSError, RuntimeError) as e:
+        if result.incoming.scopes:
+            result.incoming_unusable = True
+            result.errors.append(f"Could not recheck incoming ASC MHL: {e}")
         result.source_grew_after_scan = True
         result.warnings.append(f"final source rescan failed: {e}")
 
+    # A camera index rewritten at wrap can leave both versions in a roll.
+    # Keep the older sealed records separate from this run's verified files.
+    # Archiving the roll must account for both, without accepting later edits.
+    if result.fully_verified:
+        for cr, previous in history.items():
+            if not previous:
+                continue
+            current = {custody.key(fr.dest_rel(cr)) for fr in result.files}
+            retained = {path: (info["size"], info["hashes"].get("xxh64"))
+                        for path, info in previous.items() if custody.key(path) not in current}
+            if retained:
+                result.retained_files[cr] = retained
     result.finished_at = time.time()
     # The app stops an engine whose line passes 16 MiB, and a failing
     # 100k-file card has that many errors. The receipt keeps the full lists.

@@ -14,6 +14,70 @@ invalidate that result. Check the current card status, your copies and your
 backup requirements before erasing any original media. The software is
 provided without warranty under the terms of [Apache-2.0](LICENSE).
 
+## Shoot Day
+
+Open **Shoot Day** with **Shift-Command-D**. Set the project name in
+**Settings > Organize**. Use today's date or set a fixed date for an
+overnight shoot.
+
+- **Project settings** lets you require two or three independent verified
+  copies, picture and sound QC, and editorial sign-off. Each job keeps the
+  rules it started with. Record each reviewer's name while the original
+  card and backups are still connected. Approval records are local operator
+  entries. They cannot override a failed check or release a historical job.
+  If you quit before sign-off, offload the card again to start a fresh review.
+- **Roll call** groups expected rolls by camera or sound unit. Enter the
+  labels you expect, mark arrivals, and use the same labels for offloads.
+  Track missing cards, record who received each drive and log the return
+  of a cleared card. The list and CSV distinguish whole cards from folders
+  and selected files. Send the CSV with the original receipts to include
+  archive locations, later approvals and handoffs.
+- **Clips** searches local receipts across shoot days, including disconnected
+  backups and files saved under numbered names. Select a mounted copy to
+  play or scrub supported picture and sound, use Quick Look, flag a take
+  or add notes. A listed path is historical evidence. Run a check to
+  confirm the bytes currently at that location.
+- **Verify and repair** scans the ASC MHL rolls under a drive or project
+  folder. Select a damaged roll, choose a verified donor and confirm the
+  repair. Dumptruck checks each replacement against the original record,
+  preserves displaced files outside the outermost roll and verifies the
+  repaired roll again. Allow free space for all replacements. Interrupted repairs
+  can leave a partially restored roll. Recheck it before use. Filesystems
+  without atomic replacement support may require a fresh copy instead.
+- **Backup queue** can copy newly verified rolls to a separate drive or
+  mounted network share. Choose an archive folder to opt in. Dumptruck
+  waits for the saved folders and an idle transfer queue while the app is
+  open. Automatic backups turn on rechecking of existing files for new
+  offloads. The archive job checks the source against the original local
+  receipt and ASC MHL, then verifies the archive. This later transfer cannot
+  release a card.
+
+For technical QC, choose **Check clip** or **Check roll** in Clips. Dumptruck
+compares recorded checksums, decodes supported picture and audio, and flags
+read errors, short streams, timestamp gaps, changes in format or frame rate,
+and timecode jumps in recognized continuous segments. Roll checks can spot
+numbering gaps in RED and GoPro segments and numbered frame sequences. They
+cannot infer missing independent takes or missing material at the end of
+a recording. Check unsupported RAW formats with the camera software.
+Review focus, exposure, sound and content before approving QC.
+
+Dumptruck compares incoming ASC MHL records with the source, including
+nested rolls and selected clips. A mismatch on a shuttle or folder prevents
+a new seal. For a whole card, Dumptruck also tries to recover the readable
+bytes of a conflicting clip into a separate file ending in `.mismatch`.
+The file fails verification and stays out of new checksum records. If the
+whole card's history is unreadable, Dumptruck copies for recovery without
+issuing a new seal. Keep the card in either case.
+
+When a camera rewrites a file at wrap, Dumptruck keeps both versions.
+The older version must still match its own checksum record. A damaged
+original or one with no prior record holds the card even if the newer
+numbered copy verifies.
+
+If a roll on a shuttle has a newer ASC MHL history than a previous copy,
+use a new shuttle label. Dumptruck checks the nested checksum lists before
+copying so both versions can verify independently.
+
 ## Install
 
 Download `Dumptruck-<version>-arm64.dmg` from the
@@ -141,6 +205,7 @@ The adversarial suite also uses ASC's separately installed schema validator.
 .venv/bin/python -m pip install ascmhl==1.2
 .venv/bin/python tests/adversarial.py
 .venv/bin/python tests/cards_and_identity.py
+.venv/bin/python -m unittest discover -s tests -p 'test_*.py'
 DumptruckApp/run_checks.sh
 cd DumptruckApp
 swift build -c release
