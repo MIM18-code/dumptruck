@@ -1266,7 +1266,6 @@ struct PlannedLaneGroup: View {
 
 struct JobCard: View {
     @EnvironmentObject var model: AppModel
-    @Environment(\.openWindow) private var openWindow
     @ObservedObject var job: Job
     @State private var evidenceSheetShown = false
     @State private var quickLookURL: URL?
@@ -1525,6 +1524,7 @@ private struct JobMessagesView: View {
 /// card face — once, not twice (2026-08-26 facelift).
 struct JobHeaderBand: View {
     @EnvironmentObject var model: AppModel
+    @Environment(\.openWindow) private var openWindow
     @ObservedObject var job: Job
     @State private var stopConfirmation = false
     @State private var evidenceSheetShown = false

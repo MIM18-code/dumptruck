@@ -214,6 +214,7 @@ struct DumptruckCoreApplication: App {
         // first (ExistingVerificationView).
         Window("Verify Old Copies", id: "verify") {
             ExistingVerificationView(model: existingVerificationModel)
+                .environmentObject(model)
                 .onAppear {
                     // Every run starts from this window, so wiring here always
                     // precedes the first result.

@@ -6378,9 +6378,13 @@ else:
         engine._cold_hash = real_hash88
 
     print("[99] --selection: picked files copy straight from their drive folder, nothing else")
-    drive90 = os.path.join(base, "DRIVE90")
-    make_card(drive90, {"A001/x.braw": 64 * 1024, "A001/y.braw": 32 * 1024,
-                        "B001/z.braw": 16 * 1024, "ascmhl/0001_A001.mhl": 256})
+    original90, shuttle90 = os.path.join(base, "CARD90"), os.path.join(base, "SHUTTLE90")
+    make_card(original90, {"A001/x.braw": 64 * 1024, "A001/y.braw": 32 * 1024,
+                           "B001/z.braw": 16 * 1024})
+    os.makedirs(shuttle90)
+    sealed90 = engine.offload(original90, [shuttle90], "DRIVE90")
+    check("the picked files belong to a verified roll", sealed90.fully_verified)
+    drive90 = os.path.join(shuttle90, "DRIVE90")
     locked90 = os.path.join(drive90, "Locked")
     os.makedirs(locked90)
     os.chmod(locked90, 0)

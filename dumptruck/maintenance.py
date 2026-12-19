@@ -1,0 +1,299 @@
+"""Read-only drive audits and operator-initiated, checksum-bound repairs."""
+
+import argparse
+from contextlib import ExitStack, contextmanager
+import ctypes
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import stat
+import sys
+from uuid import uuid4
+
+from . import cli, engine, hasher, macio, mhl
+from .ignore import is_junk
+
+
+def emit(event, **fields):
+    print(json.dumps(dict(event=event, **fields), allow_nan=False), flush=True)
+
+
+@contextmanager
+def directory(path):
+    # Anchor every component, including the parent of a roll being repaired.
+    path = os.path.abspath(path)
+    # Foundation shortens /private/var to /var in file URLs.
+    if sys.platform == "darwin" and path.startswith("/var/") and os.path.realpath("/var") == "/private/var":
+        path = "/private" + path
+    fd = engine._open_dir_nofollow("/")
+    try:
+        for name in path.split("/"):
+            if not name:
+                continue
+            child = engine._open_dir_nofollow(name, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _bound(folder, fd):
+    if not os.path.samestat(os.lstat(folder), os.fstat(fd)):
+        raise RuntimeError(f"Folder was replaced or disconnected: {folder}")
+
+
+def _discover(root, fd):
+    """Find active histories. Record inaccessible trees instead of skipping them."""
+    rolls, problems = {}, []
+    count = 0
+    device = os.fstat(fd).st_dev
+
+    def visit(path, current, depth):
+        nonlocal count
+        if depth > cli._VERIFY_MAX_DEPTH:
+            raise RuntimeError(f"Folder depth limit reached at {path}")
+        names = sorted(os.listdir(current))
+        count += len(names)
+        if count > cli._VERIFY_MAX_TREE_ENTRIES:
+            raise RuntimeError("This tree is too large. Choose one project folder at a time.")
+        if any(name.casefold() == mhl.ASCMHL_DIR for name in names):
+            info = os.fstat(current)
+            rolls[path] = (info.st_dev, info.st_ino)
+        for name in names:
+            if is_junk(name) or name.casefold() in (mhl.ASCMHL_DIR, engine.CAMERA_MHL_QUARANTINE):
+                continue
+            child_path = os.path.join(path, name)
+            try:
+                st = os.lstat(name, dir_fd=current)
+                if stat.S_ISLNK(st.st_mode):
+                    problems.append(f"Skipped link: {child_path}")
+                elif stat.S_ISDIR(st.st_mode):
+                    if st.st_dev != device:
+                        problems.append(f"Separate mount: {child_path}")
+                        continue
+                    child = engine._open_dir_nofollow(name, dir_fd=current)
+                    try:
+                        if not os.path.samestat(st, os.fstat(child)):
+                            raise OSError("Folder changed during discovery")
+                        visit(child_path, child, depth + 1)
+                    finally:
+                        os.close(child)
+            except OSError as exc:
+                problems.append(f"{child_path}: {exc}")
+    visit(root, fd, 0)
+    return rolls, problems
+
+
+def audit(root, notify=emit):
+    root = os.path.abspath(root)
+    with directory(root) as fd:
+        rolls, problems = _discover(root, fd)
+        if not rolls:
+            problems.append("No ASC MHL histories found. Choose a backup containing sealed rolls.")
+        failed = 0
+        for number, (folder, pin) in enumerate(rolls.items(), 1):
+            notify("progress", path=folder, index=number, total=len(rolls))
+            _bound(root, fd)
+            confirmation = None
+            try:
+                with directory(folder) as roll:
+                    if (os.fstat(roll).st_dev, os.fstat(roll).st_ino) != pin:
+                        raise OSError("Roll changed after discovery")
+                    changes = {}
+                    result, status = cli.verify_folder(folder, expected_pin=pin, repairs=changes)
+                    if changes and not any(result[k + "_count"] for k in
+                                           ("chain_problems", "unverifiable", "new")):
+                        confirmation = repair_token(pin, _records(folder, roll), changes)
+                    _bound(folder, roll)
+            except (OSError, RuntimeError, ValueError) as exc:
+                confirmation = None
+                result, status = cli._verify_done(unverifiable=[str(exc)]), 1
+            failed += int(bool(status))
+            notify("roll", path=folder, summary=result, confirmation=confirmation)
+        _bound(root, fd)
+        final, skipped = _discover(root, fd)
+        if final != rolls:
+            problems.append("The set of rolls changed during the scan. Verify again.")
+        problems = list(dict.fromkeys(problems + skipped))
+        notify("complete", total=len(rolls), failed=failed,
+               problems=problems[:100], skipped=len(problems))
+        return not failed and not problems
+
+
+def _records(path, fd):
+    errors, records, pin = mhl.load_validated_history_bound(path, root_fd=fd)
+    if errors or not records:
+        raise RuntimeError(errors[0] if errors else f"No sealed files at {path}")
+    return records, pin
+
+
+def repair_token(pin, history, changes):
+    manifest, history_pin = history
+    selected = [(path, identity, manifest[path]["size"], manifest[path]["hashes"])
+                for path, identity in sorted(changes.items())]
+    return hashlib.sha256(json.dumps([pin, history_pin, selected], sort_keys=True).encode()).hexdigest()
+
+
+def _check_repair_name(rel):
+    parts = hasher._validate_relative_path(rel)
+    if any(is_junk(p) or p.casefold() in (mhl.ASCMHL_DIR, engine.CAMERA_MHL_QUARANTINE)
+           for p in parts):
+        raise RuntimeError(f"Refusing to replace a bookkeeping file: {rel}")
+
+
+def _stage(donor, rel, staging, record):
+    source, owned, _, _, _ = hasher._open_relative_regular(donor, rel)
+    with ExitStack() as stack:
+        for fd in owned:
+            stack.callback(os.close, fd)
+        data = stack.enter_context(os.fdopen(source, "rb"))
+        info = os.fstat(source)
+        macio.setup_source_fd(source)
+        parent, leaf = os.path.split(rel)
+        out = engine._ensure_dir_tree(staging, parent)
+        stack.callback(os.close, out)
+        target = os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o600, dir_fd=out)
+        with os.fdopen(target, "wb") as stream:
+            macio.setup_dest_write_fd(target)
+            shutil.copyfileobj(data, stream, hasher.CHUNK_SIZE)
+            stream.flush()
+            os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
+            os.fchmod(target, info.st_mode & 0o666)
+            _, error = macio.flush_to_media(target)
+            if error:
+                raise OSError(error, os.strerror(error), rel)
+        if hasher.file_identity_at(donor, rel) != hasher.file_identity(info):
+            raise RuntimeError(f"The donor changed during repair: {rel}")
+        hashes, _, identity = hasher.hash_file_at(
+            staging, rel, record["hashes"], fd_setup=macio.setup_verify_fd, with_identity=True)
+        if identity[2] != record["size"] or hashes != record["hashes"]:
+            raise RuntimeError(f"Replacement failed the original checksum for {rel}")
+        return identity
+
+
+def _restore(roll, staging, rel, original, staged):
+    parent, leaf = os.path.split(rel)
+    with ExitStack() as stack:
+        src = engine._secure_leaf_fd(staging, parent)
+        stack.callback(os.close, src)
+        dst = engine._ensure_dir_tree(roll, parent)
+        stack.callback(os.close, dst)
+        if hasher.file_identity(os.lstat(leaf, dir_fd=src)) != staged:
+            raise RuntimeError(f"Staged file changed before repair: {rel}")
+        # RENAME_SWAP leaves the displaced bytes at the staged path in the
+        # sibling recovery folder. RENAME_EXCL cannot clobber a late arrival.
+        if original is not None:
+            if hasher.file_identity(os.lstat(leaf, dir_fd=dst)) != original:
+                raise RuntimeError(f"File changed since verification: {rel}")
+        mode = 0x2 if original is not None else engine._RENAME_EXCL
+        name = os.fsencode(leaf)
+        if engine._libc.renameatx_np(src, name, dst, name, mode) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, f"Atomic repair unavailable: {os.strerror(err)}", rel)
+        os.fsync(dst)
+        os.fsync(src)
+
+
+def repair(folder, donor, notify=emit, *, confirmed):
+    """Preserve every displaced file. No deletion or new checksum generation."""
+    if engine._libc is None:
+        raise RuntimeError("Atomic recovery requires macOS.")
+    folder, donor = map(os.path.abspath, (folder, donor))
+    if os.path.commonpath([folder, donor]) in (folder, donor):
+        raise RuntimeError("Choose a separate backup of the same roll.")
+    parent = os.path.dirname(folder)
+    with ExitStack() as stack:
+        roll, good, base = [stack.enter_context(directory(p)) for p in (folder, donor, parent)]
+        original = os.fstat(roll)
+        pin = (original.st_dev, original.st_ino)
+        if original.st_dev != os.fstat(base).st_dev:
+            raise RuntimeError("Choose an audited roll folder on this volume.")
+        if os.path.samestat(original, os.fstat(good)):
+            raise RuntimeError("Choose another copy of this roll.")
+        lock = os.open(engine.JOB_LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+                       | os.O_NONBLOCK, 0o644, dir_fd=roll)
+        stack.callback(os.close, lock)
+        if not stat.S_ISREG(os.fstat(lock).st_mode):
+            raise RuntimeError("Refusing an invalid roll lock.")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        history = _records(folder, roll)
+        manifest, _ = history
+        notify("progress", path=folder, index=1, total=3)
+        changes = {}
+        result, _ = cli.verify_folder(folder, expected_pin=pin, repairs=changes)
+        notify("roll", path=folder, summary=result)
+        if (result["chain_problems_count"] or result["new_count"]
+                or result["unverifiable_count"] or not changes):
+            raise RuntimeError("Repair needs missing or damaged files and an otherwise intact roll.")
+        if confirmed != repair_token(pin, history, changes):
+            raise RuntimeError("The original damage or manifest changed. Scan again before repairing.")
+        notify("progress", path=donor, index=2, total=3)
+        source, _ = _records(donor, good)
+        donor_result, code = cli.verify_folder(donor)
+        notify("roll", path=donor, summary=donor_result)
+        if code:
+            raise RuntimeError("The donor failed verification. Choose a different copy.")
+        for rel in changes:
+            _check_repair_name(rel)
+            row = source.get(rel)
+            wanted = manifest[rel]
+            if (not row or row["size"] != wanted["size"]
+                    or not row["hashes"].items() & wanted["hashes"].items()):
+                raise RuntimeError(f"Donor does not have the recorded original of {rel}")
+        _bound(parent, base)
+        name = f"Recovered originals {uuid4().hex[:12]}"
+        recovery = os.path.join(parent, name)
+        os.mkdir(name, 0o700, dir_fd=base)
+        staging = engine._open_dir_nofollow(name, dir_fd=base)
+        stack.callback(os.close, staging)
+        notify("recovery", path=recovery)
+        staged = {}
+        for index, rel in enumerate(changes, 1):
+            notify("progress", path=rel, index=index, total=len(changes))
+            staged[rel] = _stage(good, rel, staging, manifest[rel])
+        if _records(folder, roll) != history:
+            raise RuntimeError("The original roll's checksum record changed during recovery.")
+        for rel, before in changes.items():
+            _bound(folder, roll)
+            _bound(recovery, staging)
+            _bound(donor, good)
+            if not engine._lock_is_named(roll, lock):
+                raise RuntimeError("The roll lock changed during recovery.")
+            _restore(roll, staging, rel, before, staged[rel])
+        notify("progress", path=folder, index=3, total=3)
+        final, status = cli.verify_folder(folder, expected_pin=pin)
+        notify("roll", path=folder, summary=final)
+        if status or _records(folder, roll) != history:
+            raise RuntimeError(f"Recheck failed. Inspect the roll and {recovery} before using it.")
+        notify("complete", total=1, failed=0, repaired=len(changes), path=recovery)
+        return recovery
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="action", required=True)
+    actions.add_parser("audit").add_argument("folder")
+    restore = actions.add_parser("repair")
+    restore.add_argument("folder")
+    restore.add_argument("donor")
+    restore.add_argument("--confirmed", required=True)
+    args = parser.parse_args()
+    try:
+        if args.action == "audit":
+            audit(args.folder)
+        else:
+            repair(args.folder, args.donor, confirmed=args.confirmed)
+        return 0
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

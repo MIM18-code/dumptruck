@@ -1,0 +1,266 @@
+"""Offline clip index. Receipts describe historical copies, never card clearance."""
+
+import argparse
+from contextlib import closing
+import json
+import math
+import os
+import sqlite3
+import sys
+import uuid
+
+from . import media, receipts, report
+
+_IMAGE_EXTS = {".dng", ".exr", ".dpx", ".tif", ".tiff", ".jpg", ".jpeg", ".png"}
+MEDIA = media.MEDIA_EXTS | _IMAGE_EXTS
+PAGE_SIZE = 60
+
+
+def connect():
+    root = receipts.home()
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "clips.sqlite3"
+    if path.is_symlink():
+        raise ValueError("The clip index must be a local file.")
+    db = sqlite3.connect(path, timeout=10)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        PRAGMA foreign_keys = ON;
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE IF NOT EXISTS imports (
+            path TEXT PRIMARY KEY, stamp TEXT NOT NULL, run TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS clips (
+            id TEXT PRIMARY KEY, run TEXT NOT NULL, project TEXT NOT NULL,
+            day TEXT NOT NULL, generated TEXT NOT NULL, label TEXT NOT NULL,
+            camera TEXT NOT NULL, reel TEXT NOT NULL, relative TEXT NOT NULL,
+            bytes INTEGER NOT NULL, digest TEXT NOT NULL, metadata TEXT NOT NULL,
+            secondary INTEGER NOT NULL, search TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS clip_hash ON clips(digest,bytes);
+        CREATE INDEX IF NOT EXISTS clip_run ON clips(run);
+        CREATE INDEX IF NOT EXISTS clip_date ON clips(day DESC,generated DESC,relative);
+        CREATE TABLE IF NOT EXISTS copies (
+            id TEXT REFERENCES clips ON DELETE CASCADE,
+            root TEXT NOT NULL, path TEXT NOT NULL, state TEXT NOT NULL,
+            PRIMARY KEY(id,path)
+        );
+        CREATE TABLE IF NOT EXISTS reviews (
+            id TEXT PRIMARY KEY, flagged INTEGER NOT NULL DEFAULT 0,
+            notes TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '',
+            findings TEXT NOT NULL DEFAULT '[]', checked TEXT NOT NULL DEFAULT '',
+            checkedPath TEXT NOT NULL DEFAULT '', probe TEXT NOT NULL DEFAULT '{}'
+        );
+    """)
+    return db
+
+
+def _text(value, limit=512):
+    return value[:limit] if isinstance(value, str) else ""
+
+
+def _metadata(probe):
+    if not isinstance(probe, dict):
+        return {}
+    out = {}
+    for field in ("timecode", "duration_s", "container", "video", "audio"):
+        value = probe.get(field)
+        if isinstance(value, dict):
+            value = {k: v for k, v in value.items() if k in
+                     ("codec", "width", "height", "fps", "sample_rate", "channels", "bits")
+                     and isinstance(v, (int, float, str))}
+        if isinstance(value, str):
+            value = value[:256]
+        if isinstance(value, (int, float, str, dict)):
+            out[field] = value
+    json.dumps(out, allow_nan=False)
+    return out
+
+
+def _stamp(path):
+    st = path.stat()
+    return f"{st.st_ino}/{st.st_size}/{st.st_mtime_ns}"
+
+
+def refresh(db):
+    """Backfill old jobs once. Notes stay attached when a receipt is reindexed."""
+    known = dict(db.execute("SELECT path, stamp FROM imports"))
+    skipped = 0
+    for path in receipts.local_receipts():
+        try:
+            stamp = _stamp(path)
+            if known.get(str(path)) == stamp:
+                continue
+            receipt = report.load_and_validate_receipt(path)
+            if _stamp(path) != stamp:
+                raise ValueError("Receipt changed during import.")
+            with db:
+                _import(db, path, stamp, receipt)
+        except (ValueError, OSError, TypeError, KeyError, OverflowError, sqlite3.IntegrityError):
+            skipped += 1
+    return skipped
+
+
+def _import(db, path, stamp, receipt):
+    run = receipt["job_id"].lower()
+    project = _text(receipt.get("project"))
+    label = receipt["label"]
+    generated = _text(receipt.get("generated"))
+    day = _text(receipt.get("shoot_day")) or generated[:10]
+    camera, reel = _text(receipt.get("camera")), _text(receipt.get("reel"))
+    old = db.execute("SELECT run FROM imports WHERE path=?", (str(path),)).fetchone()
+    if old and old[0] != run:
+        raise ValueError("The receipt changed identity.")
+    db.execute("DELETE FROM clips WHERE run=?", (run,))
+    for item in receipt.get("files", []):
+        relative = item["path"]
+        if os.path.splitext(relative)[1].lower() not in MEDIA:
+            continue
+        digest = item.get("hashes", {}).get("xxh64", "")
+        uid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"dumptruck:{run}/{relative}/{digest}"))
+        meta = _metadata(item.get("media"))
+        copies = list(receipts.locations(receipt, item))
+        if not copies:
+            continue
+        search = "\n".join([project, label, day, camera, reel, relative, digest,
+                            _text(meta.get("timecode")), *(os.path.join(r, f) for r, f, _ in copies)])
+        db.execute("INSERT INTO clips VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (uid, run, project, day, generated, label, camera, reel, relative,
+                    item["size"], digest, json.dumps(meta), int(bool(receipt.get("secondary_of"))),
+                    search.casefold()))
+        db.executemany("INSERT INTO copies VALUES (?,?,?,?)",
+                       [(uid, root, os.path.join(root, name), state) for root, name, state in copies])
+    db.execute("INSERT OR REPLACE INTO imports VALUES (?,?,?)", (str(path), stamp, run))
+
+
+_SELECT = """SELECT c.*, coalesce(r.flagged,0) AS flagged, coalesce(r.notes,'') AS notes,
+    coalesce(r.status,'') AS status, coalesce(r.findings,'[]') AS findings,
+    coalesce(r.checked,'') AS checked, coalesce(r.checkedPath,'') AS checkedPath,
+    coalesce(r.probe,'{}') AS probe FROM clips c LEFT JOIN reviews r ON c.id=r.id"""
+
+
+def find(db, uid):
+    row = db.execute(_SELECT + " WHERE c.id=?", (uid,)).fetchone()
+    if row is None:
+        raise ValueError("This clip is no longer in the catalog. Refresh the list.")
+    return row
+
+
+def metadata(row):
+    return json.loads(row["probe"]) or json.loads(row["metadata"])
+
+
+def facts(probe):
+    parts = []
+    video = probe.get("video")
+    if isinstance(video, dict):
+        parts.append(f'{video.get("width", "?")} × {video.get("height", "?")} · '
+                     f'{video.get("codec", "?")} · {video.get("fps", "?")} fps')
+    audio = probe.get("audio")
+    if isinstance(audio, dict):
+        parts.append(" · ".join(str(s) for s in (
+            audio.get("codec"), f'{audio.get("channels", "?")} ch',
+            f'{audio.get("sample_rate", "?")} Hz',
+            f'{audio["bits"]} bit' if audio.get("bits") else "") if s))
+    seconds = probe.get("duration_s")
+    if isinstance(seconds, (float, int)) and math.isfinite(seconds) and seconds > 0:
+        parts.append(f"{seconds:.2f} s")
+    return "   /   ".join(parts)[:1024]
+
+
+def summary(row):
+    probe = metadata(row)
+    return {**{k: row[k] for k in ("id", "run", "project", "day", "camera", "reel", "label",
+                                   "bytes", "relative", "status", "digest")},
+            "timecode": _text(probe.get("timecode")), "spec": facts(probe),
+            "flagged": bool(row["flagged"]), "secondary": bool(row["secondary"])}
+
+
+def search(db, query="", run="", flagged=False, offset=0, issues=False):
+    conditions, values = [], []
+    if query.strip():
+        term = query.strip().casefold()
+        conditions.append("(instr(c.search,?) OR instr(lower(r.notes),?) OR instr(r.probe,?))")
+        values.extend([term, term, term])
+    if run:
+        conditions.append("c.run=?")
+        values.append(run.lower())
+    if flagged:
+        conditions.append("r.flagged=1")
+    if issues:
+        conditions.append("r.status IN ('Check','Untested','Offline')")
+    clause = " WHERE " + " AND ".join(conditions) if conditions else ""
+    total = db.execute("SELECT COUNT(*) FROM clips c LEFT JOIN reviews r ON c.id=r.id" + clause,
+                       values).fetchone()[0]
+    rows = db.execute(_SELECT + clause + " ORDER BY c.day DESC,c.generated DESC,c.relative,c.id"
+                      " LIMIT ? OFFSET ?", [*values, PAGE_SIZE, max(0, offset)])
+    return dict(total=total, pageSize=PAGE_SIZE, rows=[summary(row) for row in rows])
+
+
+def copies(db, row):
+    matches = db.execute("""
+        SELECT k.root,k.path,k.state,c.run,c.secondary FROM copies k JOIN clips c ON c.id=k.id
+        WHERE c.id=? OR (c.digest=? AND c.bytes=? AND c.digest <> '')
+        ORDER BY c.id=? DESC, c.generated DESC
+    """, (row["id"], row["digest"], row["bytes"], row["id"]))
+    seen = set()
+    for loc in matches:
+        path = loc["path"]
+        if path in seen:
+            continue
+        seen.add(path)
+        connected = (os.path.isfile(path) and not os.path.islink(path)
+                     and os.path.realpath(path) == path)
+        yield {**dict(loc), "online": connected, "secondary": bool(loc["secondary"])}
+
+
+def detail(db, uid):
+    row = find(db, uid)
+    return dict(clip=summary(row), notes=row["notes"], findings=json.loads(row["findings"]),
+                checked=row["checked"], checkedPath=row["checkedPath"], copies=list(copies(db, row)))
+
+
+def annotate(db, uid, flag, notes):
+    find(db, uid)
+    if len(notes.encode("utf-8")) > 8192:
+        raise ValueError("Notes are limited to 8 KB.")
+    with db:
+        db.execute("""INSERT INTO reviews (id,flagged,notes) VALUES (?,?,?)
+            ON CONFLICT(id) DO UPDATE SET flagged=excluded.flagged, notes=excluded.notes""",
+                   (uid, int(flag), notes))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="action", required=True)
+    lookup = actions.add_parser("search")
+    lookup.add_argument("--query", default="")
+    lookup.add_argument("--run", default="")
+    lookup.add_argument("--flagged", action="store_true")
+    lookup.add_argument("--issues", action="store_true")
+    lookup.add_argument("--offset", type=int, default=0)
+    actions.add_parser("show").add_argument("id")
+    save = actions.add_parser("note")
+    save.add_argument("id")
+    save.add_argument("--flag", action="store_true")
+    save.add_argument("--notes", default="")
+    args = parser.parse_args()
+    try:
+        with closing(connect()) as db:
+            if args.action == "search":
+                skipped = refresh(db)
+                result = search(db, args.query, args.run, args.flagged, args.offset, args.issues)
+                result["skipped"] = skipped
+            else:
+                if args.action == "note":
+                    annotate(db, args.id, args.flag, args.notes)
+                result = detail(db, args.id)
+            print(json.dumps(result, allow_nan=False), flush=True)
+        return 0
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

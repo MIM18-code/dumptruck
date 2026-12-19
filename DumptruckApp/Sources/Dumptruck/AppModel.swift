@@ -524,6 +524,28 @@ final class AppModel: ObservableObject {
     private var batchAuthorityMonitors: [String: SourceMutationMonitor] = [:]
     private let journal: JobJournal
     let shootBook: ShootBook
+    @Published private(set) var mediaTasks: [UUID: [String]] = [:]
+
+    func beginMediaTask(_ id: UUID, paths: [String]) -> String? {
+        guard !paths.isEmpty else { return nil }
+        if let reason = ejectInFlightReason(source: nil, destinations: paths) { return reason }
+        if !pathsHeldByRunningTransfer(paths).isEmpty {
+            return "A transfer is using this media. Wait for it to finish."
+        }
+        mediaTasks[id] = paths
+        return nil
+    }
+
+    func endMediaTask(_ id: UUID) {
+        if mediaTasks.removeValue(forKey: id) != nil {
+            startNextQueued()
+            scheduleBackupDispatch()
+        }
+    }
+
+    private func checkingMedia(_ path: String) -> Bool {
+        mediaTasks.values.contains { paths in paths.contains { pathsOverlap($0, path) } }
+    }
     /// Non-nil only after an operator explicitly stages a historical retry.
     /// It keeps the original rendered organization path independent of current
     /// Settings and is consumed once the operator presses Start.
@@ -583,6 +605,7 @@ final class AppModel: ObservableObject {
             Pref.projectName: "",
         ])
         loadJournalAndRecover()
+        if journalError == nil { shootBook.reconcile(jobs) }
         // Staged loose sets no journal record refers to are scratch from a
         // past session (a cancelled drop, a crash before queueing). Any
         // recorded job keeps its set, so a failed run can still retry. A
@@ -732,7 +755,8 @@ final class AppModel: ObservableObject {
                 stopJobDestinationMonitoring(job.id)
                 retireSafeNotifications(for: job.sourcePath, revoking: job.id)
             }
-            if !job.restoredFromJournal { shootBook.record(job) }
+            if !job.restoredFromJournal || !result.isClean { shootBook.record(job) }
+            if !result.isClean { shootBook.finishBackup(job) }
             touched = true
         }
         guard touched else { return }
@@ -830,6 +854,7 @@ final class AppModel: ObservableObject {
         // permission: the required second copy is no longer where the
         // verdict put it (desktop QA round 3, R3-01).
         retireVerdictsWithMissingDestinations()
+        scheduleBackupDispatch()
         if let s = sourcePath, !FileManager.default.fileExists(atPath: s) {
             inspectionProcess?.terminate()
             inspectionProcess = nil
@@ -1320,6 +1345,7 @@ final class AppModel: ObservableObject {
         let withdrew = job.withdrawDestinationAuthority(reason, root: root, ejected: ejected)
         stopJobDestinationMonitoring(job.id)
         guard withdrew else { return }
+        if !ejected { shootBook.record(job) }
         retireSafeNotifications(for: job.sourcePath)
         // Also the only word VoiceOver gets if this lands before the
         // post-copy check finished and "safe to clear" was still held back.
@@ -2196,6 +2222,10 @@ final class AppModel: ObservableObject {
     /// that looks like the original proof.
     @discardableResult
     func stageRetry(_ historical: Job) -> Bool {
+        if historical.launchPlanSnapshot?.shoot?.parentRun != nil {
+            retryRefusals[historical.id] = "Retry this backup in Shoot Day → Backup queue."
+            return false
+        }
         let staged = stageRetryChecked(historical)
         // The refusal goes on the card that was clicked. In the window
         // banner alone, Stage Retry looked like a button that did nothing
@@ -2522,6 +2552,10 @@ final class AppModel: ObservableObject {
     /// journal edit, not a silent in-memory disappearance; active transfers
     /// are never removable by this method.
     func removeQueued(job: Job) {
+        if job.phase == .queued, job.launchPlanSnapshot?.shoot?.parentRun != nil {
+            stop(job: job)
+            return
+        }
         guard job.phase == .queued else {
             lastSetupError = "Only a queued transfer can be removed from the queue."
             return
@@ -2628,6 +2662,7 @@ final class AppModel: ObservableObject {
         isDispatchPaused = false
         objectWillChange.send()
         startNextQueued()
+        scheduleBackupDispatch()
     }
 
     func toggleDispatchPause() {
@@ -2938,6 +2973,7 @@ final class AppModel: ObservableObject {
     /// Names a drive diskutil is ejecting under any of these paths.
     private func ejectInFlightReason(source: String?, destinations: [String]) -> String? {
         for path in [source].compactMap({ $0 }) + destinations {
+            if checkingMedia(path) { return "Shoot Day is checking this media. Wait for it to finish." }
             guard let root = diskutilInFlightPaths.first(where: {
                 pathIsAtOrInsideLexically(path, root: $0) }) else { continue }
             let name = volumes.first(where: { $0.path == root })?.name ?? (root as NSString).lastPathComponent
@@ -3936,6 +3972,7 @@ final class AppModel: ObservableObject {
         stopDestinationMonitoring(forSource: job.sourcePath, except: job.id)
         armDestinationAuthority(for: job)
         shootBook.record(job)
+        recordBackupState(job)
         job.verifiedFileHashes.removeAll()
         job.savedAsPaths.removeAll()
         job.verifiedFileIdentities.removeAll()
@@ -4357,8 +4394,8 @@ final class AppModel: ObservableObject {
         var args = ["-m", "dumptruck.cli", "offload", src] + dests
         args += ["--label", cardLabel, "--json"]
         let shoot = shootBook.context(project: d.string(forKey: Pref.projectName) ?? "")
-        guard shoot.valid, shootBook.error == nil else {
-            return .failure(PlanError(message: shootBook.error ?? "Check the shoot day and project name."))
+        guard shoot.valid else {
+            return .failure(PlanError(message: "Check the shoot day and project name."))
         }
         args += shoot.arguments
         if LooseSourceStaging.isStagedSet(src) { args.append("--loose-files") }
@@ -6176,6 +6213,7 @@ final class AppModel: ObservableObject {
     }
 
     func canEject(_ volume: Volume) -> Bool {
+        guard !checkingMedia(volume.path) else { return false }
         // A confirmed force eject remains available, but no one-click or
         // automatic eject may rely on an undurable terminal verdict.
         guard journalError == nil else { return false }
@@ -6495,6 +6533,7 @@ final class AppModel: ObservableObject {
     /// this one: the same mount must still be there, and only the transfer
     /// the caller forced past may still hold it.
     func queuedEjectRefusal(_ volume: Volume, identity: String, approval: EjectApproval) -> String? {
+        if checkingMedia(volume.path) { return "Shoot Day is checking this drive. Wait for it to finish." }
         guard let current = volumes.first(where: { $0.path == volume.path }),
               current.appearedAt == volume.appearedAt,
               Self.mountIdentity(current) == identity else {
@@ -6684,10 +6723,13 @@ extension AppModel {
     /// A manual sign-off cannot change what the engine proved. It can
     /// resolve only the named holds on this exact, still-watched run.
     func approvalRefusal(_ job: Job) -> String? {
+        if job.launchPlanSnapshot?.shoot?.rulesUnavailable == true || shootBook.error != nil {
+            return "Project rules were unavailable. Keep the card and verify again after restoring Shoot Day."
+        }
         guard job.awaitingApproval, jobs.contains(where: { $0 === job }) else {
             return "Only a live, fully verified card with pending approvals can be released."
         }
-        guard job.destinationAuthorityWithdrawn == nil,
+        guard !job.destinationCheckPending, job.destinationAuthorityWithdrawn == nil,
               isCurrentSourceVerdict(job), destinationWatchersReady(for: job) else {
             return "Wait for the copy check to finish. If a drive or the card changed, verify the card again."
         }

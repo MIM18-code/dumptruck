@@ -38,6 +38,7 @@ struct ShootContext: Codable, Hashable {
     var rules: ClearanceRules
     // Set only on a secondary copy. It is never a new camera roll.
     var parentRun: UUID? = nil
+    var rulesUnavailable: Bool? = nil
 
     static func dateKey(_ date: Date = Date()) -> String {
         let calendar = Calendar(identifier: .gregorian)
@@ -177,6 +178,8 @@ final class ShootBook: ObservableObject {
     @Published var selectedRoll: UUID?
     @Published var clipRun: UUID?
     @Published var verifyPath: String?
+    let audit = DriveAudit()
+    let library = ClipLibrary()
     struct Ledger: Codable {
         var version = 1
         var profiles: [String: ProjectSettings] = [:]
@@ -211,6 +214,11 @@ final class ShootBook: ObservableObject {
 
     func context(project: String, at date: Date = Date()) -> ShootContext {
         let profile = settings(project)
+        if error != nil {
+            return ShootContext(project: project, day: profile.dayOverride ?? ShootContext.dateKey(date),
+                                rules: ClearanceRules(copies: 3, requireQC: true, requireEditorial: true),
+                                rulesUnavailable: true)
+        }
         return ShootContext(project: project, day: profile.dayOverride ?? ShootContext.dateKey(date),
                             rules: profile.rules)
     }
@@ -270,7 +278,9 @@ final class ShootBook: ObservableObject {
         if let previous, previous.runID != job.runID,
            previous.log.last.map({ $0.at > job.createdDate }) == true,
            previous.runID != nil, !job.isRunning { return }
+        let released = job.safeToWipe && !job.safeWithdrawnByCopyChange && !job.hasCustodyFailure
         if let previous, previous.runID == job.runID, previous.approvals == job.approvals,
+           previous.releaseRecorded == released,
            previous.stage == stage || (previous.isDelivered && stage == .verified) { return }
         var row = previous ?? DayRoll(project: context.project, day: context.day,
                                       department: "Unassigned", label: job.label)
@@ -280,7 +290,7 @@ final class ShootBook: ObservableObject {
         row.rules = context.rules
         row.approvals = job.approvals
         row.copies = job.physicalDevices
-        row.releaseRecorded = job.safeToWipe && !job.safeWithdrawnByCopyChange
+        row.releaseRecorded = released
         row.bytes = job.bytesTotal
         row.destinations = job.destinations
         if !retainDelivery { row.stage = stage }

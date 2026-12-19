@@ -382,7 +382,7 @@ def _audio_spec(a):
 def build_report(result, att, card_info, media_info, dataset=None, *, html=True):
     """Return the optional HTML and the checksum receipt for the same job."""
     now = datetime.datetime.now().astimezone()
-    job_id = str(uuid_mod.uuid4())
+    job_id = result.run_id or str(uuid_mod.uuid4())
     files = result.files
     copied = [f for f in files if f.outcome() in ("verified", "size-only")]
     copied_bytes = sum(f.size for f in copied)
@@ -402,6 +402,8 @@ def build_report(result, att, card_info, media_info, dataset=None, *, html=True)
         "label": result.label,
         "project": result.project,
         "shoot_day": result.shoot_day,
+        "secondary_of": result.secondary_of or None,
+        "camera": getattr(card_info, "format_name", None),
         # These are source facts captured at the time of the immutable
         # receipt.  Reel is camera-reported when available; it is never
         # guessed from a path or label.
@@ -431,6 +433,8 @@ def build_report(result, att, card_info, media_info, dataset=None, *, html=True)
         "files": [
             {"path": f.rel_path, "size": f.size, "outcome": f.outcome(),
              "hashes": f.hashes or {}, "status": f.dest_status,
+             **({"media": media_info[f.rel_path]["probe"]}
+                if media_info.get(f.rel_path, {}).get("probe") else {}),
              **({"saved_as": dict(f.dest_names)} if getattr(f, "dest_names", None) else {})}
             for f in result.files
         ],

@@ -2,6 +2,14 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+private func displayProject(_ name: String) -> String {
+    name.isEmpty ? "Untitled" : name
+}
+
+private func trimmed(_ text: String) -> String {
+    text.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
 struct ShootDayView: View {
     @ObservedObject var book: ShootBook
     @AppStorage(Pref.projectName) private var project = ""
@@ -15,8 +23,8 @@ struct ShootDayView: View {
             .safeAreaInset(edge: .bottom) {
                 let current = book.context(project: project)
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("ACTIVE PROJECT").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    Text(project.isEmpty ? "Untitled" : project).font(.headline).lineLimit(2)
+                    Text("Active project").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    Text(displayProject(project)).font(.headline).lineLimit(2)
                     Text(current.day).monospacedDigit()
                     Text(current.rules.summary).font(.callout).foregroundStyle(.secondary)
                 }
@@ -51,12 +59,13 @@ private struct RollCallView: View {
     @State private var unresolvedOnly = false
 
     private var current: ShootContext { book.context(project: activeProject) }
-    private var group: String { filter ?? key(current.day, activeProject) }
+    private var currentGroup: String { key(current.day, activeProject) }
+    private var group: String { filter ?? currentGroup }
     private func key(_ day: String, _ project: String) -> String {
-        "\(day)   ·   \(project.isEmpty ? "Untitled" : project)"
+        "\(day) · \(displayProject(project))"
     }
     private var groups: [String] {
-        Set(book.data.rolls.map { key($0.day, $0.project) } + [key(current.day, activeProject)]).sorted(by: >)
+        Set(book.data.rolls.map { key($0.day, $0.project) } + [currentGroup]).sorted(by: >)
     }
     private var rows: [DayRoll] {
         book.data.rolls.filter { key($0.day, $0.project) == group }.sorted {
@@ -64,14 +73,18 @@ private struct RollCallView: View {
         }
     }
 
+    private func isIssue(_ roll: DayRoll) -> Bool {
+        roll.missing || roll.stage == .attention
+    }
+
     var body: some View {
         let all = rows
         let selected = all.first { $0.id == book.selectedRoll }
-        let problems = all.filter { $0.missing || $0.stage == .attention }
+        let hasIssues = all.contains(where: isIssue)
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Picker("Shoot day", selection: Binding(get: { group }, set: { value in
-                    filter = value == key(current.day, activeProject) ? nil : value
+                    filter = value == currentGroup ? nil : value
                     book.selectedRoll = nil
                     unresolvedOnly = false
                 })) {
@@ -94,7 +107,7 @@ private struct RollCallView: View {
                 Spacer()
                 Toggle("Only issues", isOn: $unresolvedOnly)
                     .toggleStyle(.button)
-                    .disabled(problems.isEmpty && !unresolvedOnly)
+                    .disabled(!hasIssues && !unresolvedOnly)
             }
             Divider()
             if all.isEmpty {
@@ -107,38 +120,10 @@ private struct RollCallView: View {
                 }
             } else {
                 HSplitView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        List(selection: $book.selectedRoll) {
-                            ForEach(departments(all), id: \.self) { dept in
-                                let items = all.filter { $0.department == dept }
-                                let visible = unresolvedOnly ? items.filter { !$0.hasCopy && ($0.missing || $0.stage == .attention) } : items
-                                if !visible.isEmpty {
-                                    Section("\(dept)   ·   \(items.filter(\.hasCopy).count) of \(items.count) verified") {
-                                        ForEach(visible) { roll in
-                                            HStack {
-                                                Image(systemName: roll.missing ? "circle.dashed"
-                                                      : roll.hasCopy ? "checkmark.circle" : "circle.dotted")
-                                                Text(roll.label).font(.body.monospaced().weight(.medium))
-                                                    .lineLimit(1).truncationMode(.middle)
-                                                Spacer()
-                                                Text(roll.stage.rawValue).font(.callout)
-                                                if roll.stage == .attention || roll.missing {
-                                                    Image(systemName: "exclamationmark.triangle.fill")
-                                                        .foregroundStyle(Semantics.warningText)
-                                                }
-                                            }.padding(.vertical, 5).tag(roll.id)
-                                        }
-                                    }
-                                }
-                            }
-                        }.listStyle(.inset)
-                        .overlay {
-                            if unresolvedOnly && problems.isEmpty { Text("No missing or damaged rolls.").foregroundStyle(.secondary) }
-                        }
-                    }.frame(minWidth: 270, idealWidth: 350, maxWidth: 550)
+                    rollList(all, hasIssues: hasIssues)
                     if let selected {
                         RollDetail(book: book, roll: selected,
-                                   job: model.jobs.first { $0.id == selected.jobID })
+                                   job: model.jobs.first { $0.id == selected.jobID && $0.runID == selected.runID })
                             .id(selected.id)
                             .frame(minWidth: 340, maxWidth: .infinity, maxHeight: .infinity)
                     } else {
@@ -156,10 +141,48 @@ private struct RollCallView: View {
         .onChange(of: book.selectedRoll) { _, _ in followSelection() }
     }
 
+    private func rollList(_ all: [DayRoll], hasIssues: Bool) -> some View {
+        List(selection: $book.selectedRoll) {
+            ForEach(departments(all), id: \.self) { dept in
+                let items = all.filter { $0.department == dept }
+                let visible = unresolvedOnly ? items.filter(isIssue) : items
+                if !visible.isEmpty {
+                    Section("\(dept) · \(items.filter(\.hasCopy).count) of \(items.count) verified") {
+                        ForEach(visible) { roll in rollRow(roll) }
+                    }
+                }
+            }
+        }
+        .listStyle(.inset)
+        .overlay {
+            if unresolvedOnly && !hasIssues {
+                Text("No missing or damaged rolls.").foregroundStyle(.secondary)
+            }
+        }
+        .frame(minWidth: 270, idealWidth: 350, maxWidth: 550)
+    }
+
+    private func rollRow(_ roll: DayRoll) -> some View {
+        HStack {
+            Image(systemName: roll.missing ? "circle.dashed"
+                  : roll.hasCopy ? "checkmark.circle" : "circle.dotted")
+            Text(roll.label).font(.body.monospaced().weight(.medium))
+                .lineLimit(1).truncationMode(.middle)
+            Spacer()
+            Text(roll.stage.rawValue).font(.callout)
+            if isIssue(roll) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(Semantics.warningText)
+            }
+        }
+        .padding(.vertical, 5)
+        .tag(roll.id)
+    }
+
     private func followSelection() {
         guard let roll = book.data.rolls.first(where: { $0.id == book.selectedRoll }) else { return }
         let value = key(roll.day, roll.project)
-        if value != group { filter = value == key(current.day, activeProject) ? nil : value }
+        if value != group { filter = value == currentGroup ? nil : value }
         if roll.hasCopy { unresolvedOnly = false }
     }
 
@@ -197,7 +220,7 @@ private struct ExpectedRollSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Expected rolls").font(.title2.bold())
-            Text("\(context.project.isEmpty ? "Untitled" : context.project) · \(context.day)")
+            Text("\(displayProject(context.project)) · \(context.day)")
                 .foregroundStyle(.secondary)
             TextField("Camera or sound unit", text: $department)
             HStack {
@@ -218,7 +241,7 @@ private struct ExpectedRollSheet: View {
                     if count == 0 { note = book.error ?? "Enter at least one new, valid roll label." }
                     else { dismiss() }
                 }.keyboardShortcut(.defaultAction)
-                    .disabled(department.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(trimmed(department).isEmpty)
             }
         }.padding(22).frame(width: 444)
     }
@@ -233,6 +256,12 @@ private struct RollDetail: View {
     @State private var notes = ""
     @State private var recipient = ""
 
+    private var canReturn: Bool {
+        guard let job, !job.restoredFromJournal, !job.destinationCheckPending,
+              job.verdict == .safeToWipe, roll.releaseRecorded else { return false }
+        return model.isCurrentSourceVerdict(job)
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -242,13 +271,14 @@ private struct RollDetail: View {
                     Text(roll.stage.rawValue).foregroundStyle(.secondary)
                 }
                 if let job {
-                    RollDecision(job: job, book: book)
+                    RollDecision(job: job)
                 } else if roll.runID != nil {
                     Text("Historical record. Recheck the mounted source before releasing a card.")
                         .foregroundStyle(.secondary)
                 }
                 if !roll.destinations.isEmpty {
-                    Text("\(roll.copies) independent drives · \(ByteCountFormatter.string(fromByteCount: roll.bytes, countStyle: .file))")
+                    let driveUnit = roll.copies == 1 ? "drive" : "drives"
+                    Text("\(roll.copies) independent \(driveUnit) · \(ByteCountFormatter.string(fromByteCount: roll.bytes, countStyle: .file))")
                         .font(.headline)
                     ForEach(roll.destinations, id: \.self) { base in
                         let root = (base as NSString).appendingPathComponent(roll.label)
@@ -275,15 +305,18 @@ private struct RollDetail: View {
                     }
                 }
                 if roll.stage == .verified || roll.stage == .handedOff {
+                    let recipientName = trimmed(recipient)
                     TextField("Name of recipient", text: $recipient)
                     HStack {
                         if roll.stage == .verified {
-                            Button("Log handoff") { advance(.handedOff, "Handed off to \(recipient)") }
+                            Button("Log drive handoff") { advance(.handedOff, "Drive handed off to \(recipientName)") }
                         }
-                        Button("Log card return") { advance(.returned, "Card returned to \(recipient)") }
-                            .disabled(!roll.releaseRecorded)
+                        Button("Log card return") {
+                            if canReturn { advance(.returned, "Card returned to \(recipientName)") }
+                        }
+                            .disabled(!canReturn)
                             .help("Records a physical return after clearance. Never grants release.")
-                    }.disabled(recipient.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }.disabled(recipientName.isEmpty)
                 }
                 TextField("Unit", text: $department)
                 TextField("Roll notes", text: $notes, axis: .vertical).lineLimit(2...6)
@@ -321,7 +354,6 @@ private struct RollDetail: View {
 private struct RollDecision: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject var job: Job
-    @ObservedObject var book: ShootBook
     @State private var reviewer = ""
     @State private var reason: String?
     @State private var pending: ApprovalKind?
@@ -331,15 +363,16 @@ private struct RollDecision: View {
             if job.isRunning {
                 ProgressView(job.phase.displayName, value: Double(job.bytesFinished),
                              total: Double(max(job.bytesTotal, job.bytesFinished, 1)))
-            } else if job.verdict == .safeToWipe && model.isCurrentSourceVerdict(job) {
+            } else if job.verdict == .safeToWipe && !job.destinationCheckPending
+                        && !job.restoredFromJournal && model.isCurrentSourceVerdict(job) {
                 Label("Cleared for reuse", systemImage: "checkmark.shield.fill")
                     .foregroundStyle(Semantics.successText).font(.headline)
             } else {
                 Label(job.restoredFromJournal ? "Historical check" : "Keep the card",
                       systemImage: "lock.fill").foregroundStyle(Semantics.warningText).font(.headline)
                 if let why = job.destinationAuthorityWithdrawn { Text(why) }
-                ForEach(job.wipeBlockers.filter { !$0.hasPrefix("Pending approval:") }, id: \.self) { reason in
-                    Text(Job.plainWipeBlocker(reason)).font(.callout)
+                ForEach(job.wipeBlockers.filter { !$0.hasPrefix("Pending approval:") }, id: \.self) { blocker in
+                    Text(Job.plainWipeBlocker(blocker)).font(.callout)
                 }
                 if job.verdict == .failed || job.verdict == .unverified {
                     Text(job.verdictLine).foregroundStyle(Semantics.dangerText)
@@ -358,7 +391,7 @@ private struct RollDecision: View {
                     TextField("Approved by", text: $reviewer)
                     ForEach(job.pendingApprovals, id: \.self) { kind in
                         Button("Record \(kind.title)…") { pending = kind }
-                            .disabled(reviewer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(trimmed(reviewer).isEmpty)
                     }
                 }
             }
@@ -382,6 +415,13 @@ private struct ShootSettingsView: View {
     @ObservedObject var book: ShootBook
     @AppStorage(Pref.projectName) private var project = ""
 
+    private static let dayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
+
     private func binding<T>(_ path: WritableKeyPath<ProjectSettings, T>) -> Binding<T> {
         Binding(get: { book.settings(project)[keyPath: path] },
                 set: { newValue in book.update(project) { $0[keyPath: path] = newValue } })
@@ -389,39 +429,37 @@ private struct ShootSettingsView: View {
 
     private var shootDate: Binding<Date> {
         Binding(get: {
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.dateFormat = "yyyy-MM-dd"
-            return formatter.date(from: book.context(project: project).day) ?? Date()
+            Self.dayFormatter.date(from: book.context(project: project).day) ?? Date()
         }, set: { date in book.update(project) { $0.dayOverride = ShootContext.dateKey(date) } })
     }
 
     var body: some View {
+        let usesToday = book.settings(project).dayOverride == nil
         Form {
-            Section {
-                LabeledContent("Project", value: project.isEmpty ? "Untitled" : project)
+            Section("Production") {
+                LabeledContent("Project", value: displayProject(project))
                 Text("Use Settings › Organize to change the active project and its destination template.")
                     .foregroundStyle(.secondary)
                 Toggle("Use today’s date", isOn: Binding(
-                    get: { book.settings(project).dayOverride == nil },
+                    get: { usesToday },
                     set: { automatic in book.update(project) {
                         $0.dayOverride = automatic ? nil : ShootContext.dateKey()
                     } }))
-                if book.settings(project).dayOverride != nil {
+                if !usesToday {
                     DatePicker("Shoot day", selection: shootDate, displayedComponents: .date)
                 }
-            } header: { Text("Production") }
-            Section {
+            }
+            Section("Card release") {
                 Picker("Independent verified drives", selection: binding(\.rules.copies)) {
                     Text("Two").tag(2)
                     Text("Three").tag(3)
                 }.pickerStyle(.segmented)
                 Toggle("Require picture and sound QC", isOn: binding(\.rules.requireQC))
                 Toggle("Require editorial sign-off", isOn: binding(\.rules.requireEditorial))
-                Text("Approvals are recorded by name in Roll call while the original card and its copies are still connected. These rules apply to new jobs. A background backup never releases a card.")
+                Text("Record approvals by name in Roll call while the original card and its copies are still connected. These rules apply to new jobs. A background backup never releases a card.")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            } header: { Text("Card release") }
-            Section {
+            }
+            Section("Clip QC") {
                 Picker("Expected frame rate", selection: binding(\.expectedFPS)) {
                     Text("Use each clip’s rate").tag(Double?.none)
                     ForEach([23.976, 24, 25, 29.97, 30, 47.952, 48, 50, 59.94, 60, 120], id: \.self) { rate in
@@ -430,7 +468,7 @@ private struct ShootSettingsView: View {
                 }
                 Text("The clip inspector flags off-speed material for review. Run a full decode to check for unreadable frames.")
                     .foregroundStyle(.secondary)
-            } header: { Text("Clip QC") }
+            }
         }.formStyle(.grouped)
     }
 }

@@ -9,6 +9,8 @@ import SwiftUI
 struct ExistingVerificationView: View {
     @ObservedObject var model: ExistingVerificationModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openWindow) private var openWindow
+    @EnvironmentObject private var app: AppModel
     @State private var quickLookURL: URL?
     @State private var confirmStop = false
     @State private var closeOnceStopped = false
@@ -294,6 +296,10 @@ struct ExistingVerificationView: View {
 
     private var actionBar: some View {
         HStack {
+            Button("Check a Drive…") {
+                app.shootBook.section = .verify
+                openWindow(id: "shoot")
+            }.disabled(model.isRunning)
             Button("Close") {
                 if model.status == .running { confirmStop = true } else { dismiss() }
             }

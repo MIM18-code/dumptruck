@@ -18,8 +18,10 @@ import stat
 import sys
 import time
 import unicodedata
+import uuid
 
 from . import PROTOCOL_VERSION, __version__, cards, engine, hasher, identity, macio, media, mhl, report
+from .receipts import original_files
 from .ignore import is_junk
 
 
@@ -406,12 +408,19 @@ def cmd_offload(args):
     picked = bool(getattr(args, "selection", False))
     loose = picked or bool(getattr(args, "loose_files", False))
     source, selection = args.source, None
+    original = None
     try:
+        run = str(uuid.UUID(args.gui_run_id)) if args.gui_run_id else str(uuid.uuid4())
+        if args.secondary_of and (loose or args.fast or args.no_source_verify or len(args.destinations) != 1):
+            raise ValueError("An archive transfer requires one whole roll and full verification.")
         if picked:
             # The set folder holds a list of files picked on a drive; the
             # drive folder is the real source and only those files copy.
             source, selection = engine.load_selection(args.source)
-        if loose:
+        if args.secondary_of:
+            card = cards.CardInfo("archive", "Secondary backup")
+            known, vol, ambiguous, start_anchors = None, None, False, None
+        elif loose:
             # A GUI-staged folder of clones. It is not a card: no format
             # signature, no dataset identity, no label memory, no continuation.
             card = cards.CardInfo("loose", "Picked files")
@@ -452,6 +461,10 @@ def cmd_offload(args):
 
     dataset_id = None if loose else (known["id"] if known else None)
     try:
+        if args.secondary_of:
+            original = original_files(os.path.realpath(source), label, args.secondary_of)
+            if os.path.lexists(os.path.join(args.destinations[0], label)):
+                raise ValueError("Choose a fresh archive folder. This roll name is already present.")
         # The app hides engine stderr, so a reset registry is told as a warning.
         notice = identity.recovery_notice()
         if notice:
@@ -559,7 +572,10 @@ def cmd_offload(args):
             require_editorial=args.hold_for_editorial,
             project=args.project,
             shoot_day=args.shoot_day,
+            original=original,
         )
+        result.run_id = run
+        result.secondary_of = str(uuid.UUID(args.secondary_of)) if args.secondary_of else ""
     except Exception as e:  # noqa: BLE001 — the GUI must always get a reason
         if args.json:
             print(json.dumps({"event": "job_failed", "error": str(e)}), flush=True)
@@ -578,7 +594,7 @@ def cmd_offload(args):
     # process failure: guard it, and ALWAYS reach the terminal event.
     dataset = None
     try:
-        if not loose:
+        if not loose and not args.secondary_of:
             dataset = identity.record_offload(args.source, label, card, result,
                                               known_id=known["id"] if known else None, vol=vol,
                                               fallback_anchors=start_anchors)
@@ -710,7 +726,7 @@ def cmd_verify(args):
                   "when the folder is idle.", file=sys.stderr)
     return exit_code
 
-def verify_folder(folder, allow_new=False):
+def verify_folder(folder, allow_new=False, *, expected_pin=None, repairs=None):
     """Re-read checksums against a card folder's ASC MHL history.
 
     The selected root is opened once with O_NOFOLLOW and all media reads and
@@ -760,6 +776,8 @@ def verify_folder(folder, allow_new=False):
     try:
         try:
             root_path, root_fd, root_pin = _open_verify_root(card_root)
+            if expected_pin is not None and root_pin != expected_pin:
+                raise OSError("Selected roll changed since discovery")
         except (OSError, ValueError) as e:
             msg = str(e)
             summary = _verify_done(chain_problems=[msg], seconds=time.time() - t0,
@@ -805,6 +823,8 @@ def verify_folder(folder, allow_new=False):
                 f_nocache_all = f_nocache_all and nocache
             except FileNotFoundError:
                 missing.append(rel)
+                if repairs is not None:
+                    repairs[rel] = None
                 continue
             except (OSError, ValueError):
                 # Do not follow intermediate symlinks with a path-based stat
@@ -815,6 +835,8 @@ def verify_folder(folder, allow_new=False):
                 pending[rel] = identity_at_read
             else:
                 failed.append(rel)
+                if repairs is not None:
+                    repairs[rel] = identity_at_read
 
         # Reuse the final walk's metadata reads. A checksum match alone
         # cannot confirm that an earlier clip survived the rest of the run.
@@ -1037,6 +1059,7 @@ def main(argv=None):
     o.add_argument("--label", help="card name (default: remembered/reel/source folder name)")
     o.add_argument("--project", default="", help="project name for the local clip catalog")
     o.add_argument("--shoot-day", default="", help="shoot day for reports and clip search")
+    o.add_argument("--secondary-of", help="verify an archive transfer against this original receipt ID")
     o.add_argument("--min-copies", type=int, choices=(2, 3), default=2,
                    help="independent verified devices required for release")
     o.add_argument("--hold-for-qc", action="store_true", help="require recorded QC approval in the app")

@@ -1,13 +1,8 @@
-"""Validate histories that arrive *with* the source, including a shuttle of rolls.
-
-A destination hash proves agreement with the bytes delivered by the reader.
-An incoming manifest supplies an independent expectation for those bytes.
-Read the small manifests first and compare with the streaming source hashes
-before allowing a staged file to be committed.
-"""
+"""Validate incoming ASC MHL histories on the source before committing copies."""
 
 from dataclasses import dataclass, field
 import os
+from pathlib import Path
 import re
 import unicodedata
 
@@ -26,9 +21,17 @@ class SourceProof:
     expected: dict = field(default_factory=dict)
     scopes: dict = field(default_factory=dict)
     formats: set = field(default_factory=set)
-    # A non-ASC vendor history can still be preserved as opaque data. Do
-    # not represent an unreadable manifest as an independently checked one.
+    # Non-ASC or legacy manifest present; preserve it without clearing the source.
     opaque: bool = False
+
+    def require_original(self, original, entries):
+        if "" not in self.scopes or self.opaque or not original:
+            raise RuntimeError("The archive source needs a complete ASC MHL history.")
+        sizes = {key(e.rel_path): e.size for e in entries}
+        expected = {key(path): record for path, record in original.items()}
+        actual = {path: (sizes[path], hashes.get("xxh64")) for path, hashes in self.expected.items()}
+        if len(expected) != len(original) or actual != expected:
+            raise RuntimeError("The archive source differs from its original offload receipt.")
 
     def compare(self, path, hashes):
         expected = self.expected.get(key(path), {})
@@ -39,13 +42,102 @@ class SourceProof:
         return None
 
 
-def source_proof(root_fd, entries, directories, has_root_history, open_dir):
-    """Read the pinned histories without creating files on the source.
+def _is_metadata(relative):
+    if relative.startswith(("ascmhl/", "ascmhl_camera/")):
+        return True
+    return "/" not in relative and (
+        relative.endswith(".receipt.json") or bool(_SIDECAR.fullmatch(relative))
+    )
 
-    A folder named ascmhl with arbitrary vendor data is not an ASC chain.
-    A *broken* chain, including one missing its XML index, must never be
-    mistaken for a new original. Never trust a path taken from an XML file
-    as a path to open. It must match a member of the source scan.
+
+def _merge_records(prefix, pin, records, sizes, proof, *, partial=False, child=""):
+    scope = key(prefix)
+    proof.scopes[scope] = pin
+    covered = set()
+    for name, info in records.items():
+        rel = key(name)
+        if child:
+            if not rel.startswith(child + "/"):
+                continue
+            rel = rel[len(child) + 1:]
+        else:
+            rel = key(os.path.join(prefix, name))
+        if partial and rel not in sizes:
+            continue
+        if rel in covered or not info["hashes"]:
+            raise RuntimeError(f"Ambiguous or unsupported incoming checksum for {rel}")
+        covered.add(rel)
+        if sizes.get(rel) != info["size"]:
+            raise RuntimeError(f"Incoming ASC MHL: {rel} is missing or has changed size.")
+        hashes = proof.expected.setdefault(rel, {})
+        for fmt, digest in info["hashes"].items():
+            if fmt in hashes and hashes[fmt] != digest:
+                raise RuntimeError(f"Incoming ASC MHL histories disagree about {rel}")
+            hashes[fmt] = digest
+            proof.formats.add(fmt)
+        if len(proof.expected) > mhl.MAX_MANIFEST_ENTRIES:
+            raise RuntimeError("Too many incoming checksum records.")
+    return scope, covered
+
+
+def _load_scope(root_fd, prefix, required, open_dir, sizes, proof, partial):
+    folder = open_dir(root_fd, prefix)
+    try:
+        try:
+            fd = open_dir(folder, mhl.ASCMHL_DIR)
+        except FileNotFoundError:
+            if required:
+                raise RuntimeError(f"Incoming ASC MHL at {prefix or 'source'} is unavailable.")
+            return None
+        try:
+            names = os.listdir(fd)
+        finally:
+            os.close(fd)
+        if not any(n == "ascmhl_chain.xml" or _GENERATION.fullmatch(n) for n in names):
+            if not names or any(n == ".dumptruck-lock" or n.startswith("ascmhl_chain.")
+                                or re.match(r"^\d{4,}_.+\.mhl\.", n) for n in names):
+                raise RuntimeError(f"Incoming ASC MHL at {prefix or 'source'} has no readable history.")
+            # Some cameras place unrelated vendor files in a folder named
+            # ascmhl. Preserve those files but withhold release.
+            proof.opaque = True
+            return None
+        problems, records, pin = mhl.load_validated_history_bound(
+            prefix or ".", root_fd=folder)
+        if problems or not records:
+            why = problems[0] if problems else "no usable checksums"
+            raise RuntimeError(f"Incoming ASC MHL at {prefix or 'source'}: {why}. "
+                               "Verify the source before copying.")
+        return _merge_records(prefix, pin, records, sizes, proof, partial=partial)
+    finally:
+        os.close(folder)
+
+
+def _parent_histories(source, device, sizes, proof):
+    """A selected subfolder inherits its containing roll's recorded checksums."""
+    root = Path(source).resolve()
+    for parent in root.parents:
+        if parent.stat().st_dev != device:
+            break
+        try:
+            (parent / mhl.ASCMHL_DIR).lstat()
+        except FileNotFoundError:
+            continue
+        problems, records, pin = mhl.load_validated_history_bound(str(parent))
+        if problems or not records:
+            raise RuntimeError(f"Incoming ASC MHL at {parent}: {problems[0] if problems else 'no checksums'}")
+        child = key(str(root.relative_to(parent)))
+        _, covered = _merge_records(str(parent), pin, records, sizes, proof, partial=True, child=child)
+        for path in sizes:
+            if path not in covered and not _is_metadata(os.path.join(child, path)):
+                raise RuntimeError(f"Incoming ASC MHL at {parent} does not account for {path}.")
+
+
+def source_proof(root_fd, entries, directories, has_root_history, open_dir, source, partial=False):
+    """Read incoming ASC MHL histories from pinned source descriptors.
+
+    Never writes to the source and never opens paths from XML; every manifest
+    entry must match a file from the source scan. Non-ASC folders stay opaque,
+    and broken chains fail closed.
     """
     proof = SourceProof()
     candidates = {os.path.dirname(p) for p in directories
@@ -54,71 +146,32 @@ def source_proof(root_fd, entries, directories, has_root_history, open_dir):
         candidates.add("")
     sidecars = {os.path.dirname(e.rel_path) for e in entries
                 if _SIDECAR.fullmatch(os.path.basename(e.rel_path))}
-    if not candidates and not sidecars:
-        return proof
+    required = candidates.copy()
+    if partial:
+        # A pick enumerates only its own ancestors, never their siblings.
+        candidates.update(directories)
+        candidates.add("")
     sizes = {key(e.rel_path): e.size for e in entries}
     if len(sizes) != len(entries):
         raise RuntimeError("Ambiguous Unicode paths in the source inventory.")
+    _parent_histories(source, os.fstat(root_fd).st_dev, sizes, proof)
     accounted = {}
     for prefix in sorted(candidates):
-        folder = open_dir(root_fd, prefix)
-        try:
-            try:
-                fd = open_dir(folder, mhl.ASCMHL_DIR)
-            except FileNotFoundError:
-                # Case-sensitive source with a differently named directory.
-                if prefix or not has_root_history:
-                    continue
-                raise
-            try:
-                names = os.listdir(fd)
-            finally:
-                os.close(fd)
-            if not any(n == "ascmhl_chain.xml" or _GENERATION.fullmatch(n) for n in names):
-                if not prefix:
-                    proof.opaque = True
-                continue
-            problems, records, pin = mhl.load_validated_history_bound(
-                prefix or ".", root_fd=folder)
-            if problems or not records:
-                why = problems[0] if problems else "no usable checksums"
-                raise RuntimeError(f"Incoming ASC MHL at {prefix or 'source'}: {why}. "
-                                   "Verify the source before copying.")
-            scope = key(prefix)
-            proof.scopes[scope] = pin
-            covered = accounted[scope] = set()
-            for name, info in records.items():
-                rel = key(os.path.join(prefix, name))
-                if rel in covered or not info["hashes"]:
-                    raise RuntimeError(f"Ambiguous or unsupported incoming checksum for {rel}")
-                covered.add(rel)
-                if sizes.get(rel) != info["size"]:
-                    raise RuntimeError(f"Incoming ASC MHL: {rel} is missing or has changed size.")
-                hashes = proof.expected.setdefault(rel, {})
-                for fmt, digest in info["hashes"].items():
-                    if fmt in hashes and hashes[fmt] != digest:
-                        raise RuntimeError(f"Incoming ASC MHL histories disagree about {rel}")
-                    hashes[fmt] = digest
-                    proof.formats.add(fmt)
-                if len(proof.expected) > mhl.MAX_MANIFEST_ENTRIES:
-                    raise RuntimeError("Too many incoming checksum records.")
-        finally:
-            os.close(folder)
-    for prefix in sidecars:
-        if key(prefix) not in proof.scopes:
-            # A legacy .mhl alone may belong to another product. Preserve
-            # the data but withhold independent clearance for this source.
-            proof.opaque = True
-    # Compare each file only with its ancestor histories. Avoid a scan per
-    # roll when a drive contains hundreds of unrelated cards.
+        loaded = _load_scope(root_fd, prefix, prefix in required, open_dir, sizes, proof, partial)
+        if loaded is not None:
+            scope, covered = loaded
+            accounted[scope] = covered
+    # Standalone legacy .mhl sidecars do not clear the source.
+    if any(key(prefix) not in proof.scopes for prefix in sidecars):
+        proof.opaque = True
+    # Check each file against its ancestor histories only.
     for path in sizes:
         scope = os.path.dirname(path)
         while True:
-            if scope in accounted and path not in accounted[scope]:
+            covered = accounted.get(scope)
+            if covered is not None and path not in covered:
                 relative = path[len(scope) + 1:] if scope else path
-                if not (relative.startswith(("ascmhl/", "ascmhl_camera/"))
-                        or ("/" not in relative and
-                            (relative.endswith(".receipt.json") or _SIDECAR.fullmatch(relative)))):
+                if not _is_metadata(relative):
                     raise RuntimeError(f"Incoming ASC MHL does not account for {path}. "
                                        "Verify the original roll before copying.")
             if not scope:

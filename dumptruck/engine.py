@@ -258,6 +258,8 @@ class OffloadResult:
     require_editorial: bool = False
     project: str = ""
     shoot_day: str = ""
+    run_id: str = ""
+    secondary_of: str = ""
 
     @property
     def ok(self) -> bool:
@@ -1676,7 +1678,7 @@ def offload(
     loose_files=False,  # GUI-staged clones of loose files: never wipe-authorized
     selection=None,  # rel paths under source_root: copy only these files
     required_copies=2, require_qc=False, require_editorial=False,
-    project="", shoot_day="",
+    project="", shoot_day="", original=None,
 ):
     """Offload source_root into <dest_root>/<label>/ for each destination.
     With `selection`, only those files (and the folders leading to them)
@@ -1882,17 +1884,16 @@ def offload(
                 "The source changed identity between the scan and the start "
                 "(the card was swapped or remounted). Start again. Nothing was copied.")
         result.source_identity = source_pin
-        result.whole_volume = not result.loose_files and _is_volume_root(
+        result.whole_volume = original is None and not result.loose_files and _is_volume_root(
             source_fd, source_root, source_pin)
-        if selection is None:
-            result.incoming = custody.source_proof(
-                source_fd, entries, source_dirs, early_camera_inventory is not None,
-                _secure_leaf_fd)
-            if result.incoming.scopes:
-                # Even a continuation must check this generation's bytes,
-                # not just its size and time, against the original roll(s).
-                reverify_existing = True
-                hash_formats = tuple(dict.fromkeys((*hash_formats, *sorted(result.incoming.formats))))
+        result.incoming = custody.source_proof(
+            source_fd, entries, source_dirs, early_camera_inventory is not None,
+            _secure_leaf_fd, source_root, partial=selection is not None)
+        if result.incoming.scopes:
+            reverify_existing = True
+            hash_formats = tuple(dict.fromkeys((*hash_formats, *sorted(result.incoming.formats))))
+        if original is not None:
+            result.incoming.require_original(original, entries)
         # Snapshot the source's disks while pinned, so a remount mid-job
         # cannot hide that a destination shares the card's disk.
         _src_probed = macio.physical_stores(source_root)
@@ -2976,7 +2977,7 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
 
             # Saving the good bytes beside a damaged prior copy protects
             # them, but the original path is still wrong for editorial.
-            result.damaged_roots.update(damaged)
+            result.damaged_roots.update(differs)
             # A different file already has this name. Nothing is overwritten
             # and the copy does not stop: this file is saved beside it under
             # the next free number ("C0001_2.MP4"). Cameras rewrite their index
@@ -3531,11 +3532,11 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
             final_entries, final_dirs, final_warnings = scan_source(source_root)
         if not _source_intact("after the final source rescan"):
             raise RuntimeError("source identity lost during the final rescan")
-        if selection is None and result.incoming.scopes:
+        if result.incoming.scopes:
             try:
                 again = custody.source_proof(
                     source_fd, final_entries, final_dirs, early_camera_inventory is not None,
-                    _secure_leaf_fd)
+                    _secure_leaf_fd, source_root, partial=selection is not None)
                 if again != result.incoming:
                     raise RuntimeError("incoming checksums changed during transfer")
             except (OSError, RuntimeError) as e:

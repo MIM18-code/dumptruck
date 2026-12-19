@@ -29,6 +29,7 @@ import re
 import socket
 import stat as stat_mod
 import threading
+import time
 import uuid as uuid_mod
 import warnings as warnings_mod
 import xml.etree.ElementTree as ET
@@ -847,7 +848,15 @@ def _read_lock(mhl_fd):
         yield False
         return
     try:
-        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("The checksum history is still being written. Check again when idle.")
+                time.sleep(0.05)
         yield True
     finally:
         os.close(lock)
