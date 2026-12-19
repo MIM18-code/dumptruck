@@ -1266,6 +1266,7 @@ struct PlannedLaneGroup: View {
 
 struct JobCard: View {
     @EnvironmentObject var model: AppModel
+    @Environment(\.openWindow) private var openWindow
     @ObservedObject var job: Job
     @State private var evidenceSheetShown = false
     @State private var quickLookURL: URL?
@@ -2105,6 +2106,10 @@ struct JobHeaderBand: View {
     }
 
     private var verifiedHeadline: String {
+        if job.awaitingApproval { return "Verified. Keep the card for approval." }
+        if job.wipeBlockers.contains(where: { $0.hasPrefix("selected folder:") }) {
+            return "Folder verified. Keep the source card."
+        }
         if job.verdict == .safeToWipe { return "Verified. Safe to clear the card." }
         if job.trustedPrior > 0 { return Self.checkedFilesLine(for: job) }
         return Self.backupSummary(for: job)
@@ -2176,6 +2181,12 @@ struct JobHeaderBand: View {
                     Label(verifiedHeadline, systemImage: "checkmark.circle")
                         .font(Typo.safetyBody)
                         .foregroundStyle(Semantics.successText)
+                    if job.awaitingApproval {
+                        Button("Review approvals…") {
+                            model.shootBook.show(job, in: .rolls)
+                            openWindow(id: "shoot")
+                        }
+                    }
                     if job.verdict == .safeToWipe, !simpleView {
                         Text(proofLine)
                             .font(Typo.evidenceQuiet)

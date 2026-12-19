@@ -523,6 +523,7 @@ final class AppModel: ObservableObject {
     /// eject authority while unmonitored — so currency REQUIRES the watcher.
     private var batchAuthorityMonitors: [String: SourceMutationMonitor] = [:]
     private let journal: JobJournal
+    let shootBook: ShootBook
     /// Non-nil only after an operator explicitly stages a historical retry.
     /// It keeps the original rendered organization path independent of current
     /// Settings and is consumed once the operator presses Start.
@@ -550,6 +551,7 @@ final class AppModel: ObservableObject {
 
     init(journal: JobJournal = JobJournal()) {
         self.journal = journal
+        shootBook = ShootBook(url: journal.url.deletingLastPathComponent().appendingPathComponent("shoot-days.json"))
         // Launch-time notification actions arrive before any view appears —
         // the delegate must know this model from birth (agy audit, HIGH 4).
         AppDelegate.model = self
@@ -730,6 +732,7 @@ final class AppModel: ObservableObject {
                 stopJobDestinationMonitoring(job.id)
                 retireSafeNotifications(for: job.sourcePath, revoking: job.id)
             }
+            if !job.restoredFromJournal { shootBook.record(job) }
             touched = true
         }
         guard touched else { return }
@@ -898,7 +901,7 @@ final class AppModel: ObservableObject {
     private func handOffStagedVerdict(from path: String) -> Bool {
         guard let job = runsNewestFirst({ $0.sourcePath == path }).first,
               !job.isRunning,
-              job.verdict == .safeToWipe,
+              job.needsReleaseWatch,
               isCurrentSourceVerdict(job),
               let session = job.sourceAssignmentID,
               batchAuthorityMonitors[path] == nil,
@@ -1208,7 +1211,7 @@ final class AppModel: ObservableObject {
     /// withdraws authority rather than leaving an unwatched green verdict.
     @discardableResult
     func armDestinationAuthority(for job: Job) -> Bool {
-        guard job.verdict == .safeToWipe,
+        guard job.needsReleaseWatch,
               job.destinationAuthorityWithdrawn == nil,
               jobDestinationMonitors[job.id] == nil else { return false }
         let jobID = job.id
@@ -2425,6 +2428,7 @@ final class AppModel: ObservableObject {
             return nil
         }
         var retryArguments = frozen.args
+        var retryShoot = frozen.shoot
         if retryUsesCurrentSettings {
             switch buildPlan(src: frozen.src, rawRoots: frozen.rawRoots, cardLabel: frozen.cardLabel) {
             case .failure(let error): lastSetupError = error.message; return nil
@@ -2433,6 +2437,7 @@ final class AppModel: ObservableObject {
                     lastSetupError = "Retry destination changed. Reselect the folders."; return nil
                 }
                 retryArguments = fresh.args
+                retryShoot = fresh.shoot
                 // A retry re-reads the copies already on the drives. Trusting
                 // them finished B001's retry VERIFIED but never SAFE TO CLEAR,
                 // because the copy that survived the failed run was accepted
@@ -2445,6 +2450,13 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+        if retryShoot == nil {
+            // Upgrade a retry saved before per-project clearance existed.
+            let shoot = shootBook.context(project: UserDefaults.standard.string(forKey: Pref.projectName) ?? "")
+            let start = 7 + frozen.dests.count
+            retryArguments.insert(contentsOf: shoot.arguments, at: start)
+            retryShoot = shoot
+        }
         return LaunchPlan(src: frozen.src, rawRoots: frozen.rawRoots,
                           dests: frozen.dests, args: retryArguments,
                           cardLabel: frozen.cardLabel,
@@ -2455,7 +2467,7 @@ final class AppModel: ObservableObject {
                           srcVolumeUUID: frozen.srcVolumeUUID,
                           rootVolumeUUIDs: frozen.rootVolumeUUIDs,
                           srcFileID: frozen.srcFileID,
-                          rootFileIDs: frozen.rootFileIDs)
+                          rootFileIDs: frozen.rootFileIDs, shoot: retryShoot)
     }
 
     /// Stop is fail-closed: a running process is allowed to drain its pipe
@@ -3069,6 +3081,7 @@ final class AppModel: ObservableObject {
         let rootVolumeUUIDs: [String?]
         let srcFileID: String?
         let rootFileIDs: [String?]
+        var shoot: ShootContext? = nil
     }
 
     /// st_dev of a path: which mounted filesystem it lives on.
@@ -3102,7 +3115,8 @@ final class AppModel: ObservableObject {
                           mirroredFolder: plan.mirroredFolder,
                           organizationFolder: plan.organizationFolder,
                           cardLabel: plan.cardLabel,
-                          exactRoots: plan.exactRoots.isEmpty ? nil : plan.exactRoots)
+                          exactRoots: plan.exactRoots.isEmpty ? nil : plan.exactRoots,
+                          shoot: plan.shoot)
     }
 
     private func launchPlan(_ plan: JournalLaunchPlan) -> LaunchPlan {
@@ -3116,7 +3130,7 @@ final class AppModel: ObservableObject {
                    srcVolumeUUID: plan.sourceVolumeUUID,
                    rootVolumeUUIDs: plan.rootVolumeUUIDs,
                    srcFileID: plan.sourceFileID,
-                   rootFileIDs: plan.rootFileIDs)
+                   rootFileIDs: plan.rootFileIDs, shoot: plan.shoot)
     }
 
     private var queuedParams: [UUID: LaunchPlan] = [:]
@@ -3341,6 +3355,7 @@ final class AppModel: ObservableObject {
         job.trustedPrior = record.trustedPrior
         job.fullyVerified = interrupted ? false : record.fullyVerified
         job.safeToWipe = interrupted ? false : record.safeToWipe
+        job.approvals = record.approvals ?? []
         job.physicalDevices = record.physicalDevices
         job.copiesOnSourceDisk = record.copiesOnSourceDisk ?? 0
         job.mediaFlushConfirmed = record.mediaFlushConfirmed
@@ -3432,7 +3447,7 @@ final class AppModel: ObservableObject {
         // unmounted or rewritten destination left "this card can be wiped"
         // on the rail).
         guard job.destinationAuthorityWithdrawn == nil else { return false }
-        if job.verdict == .safeToWipe, !destinationWatchersReady(for: job) { return false }
+        if job.needsReleaseWatch, !destinationWatchersReady(for: job) { return false }
         if sourcePath == job.sourcePath {
             guard sourceMutationMonitoringActive,
                   job.verdictIsFresh(for: sourceAssignmentID) else { return false }
@@ -3920,6 +3935,7 @@ final class AppModel: ObservableObject {
         // says; its watchers go with it.
         stopDestinationMonitoring(forSource: job.sourcePath, except: job.id)
         armDestinationAuthority(for: job)
+        shootBook.record(job)
         job.verifiedFileHashes.removeAll()
         job.savedAsPaths.removeAll()
         job.verifiedFileIdentities.removeAll()
@@ -4340,6 +4356,11 @@ final class AppModel: ObservableObject {
 
         var args = ["-m", "dumptruck.cli", "offload", src] + dests
         args += ["--label", cardLabel, "--json"]
+        let shoot = shootBook.context(project: d.string(forKey: Pref.projectName) ?? "")
+        guard shoot.valid, shootBook.error == nil else {
+            return .failure(PlanError(message: shootBook.error ?? "Check the shoot day and project name."))
+        }
+        args += shoot.arguments
         if LooseSourceStaging.isStagedSet(src) { args.append("--loose-files") }
         args += LooseSourceStaging.engineFlags(for: src)
         if fast || plansFastVerify { args.append("--fast") }
@@ -4367,7 +4388,7 @@ final class AppModel: ObservableObject {
                                    srcVolumeUUID: Self.volumeUUID(src),
                                    rootVolumeUUIDs: rawRoots.map { Self.volumeUUID($0) },
                                    srcFileID: Self.fileID(src),
-                                   rootFileIDs: rawRoots.map { Self.fileID($0) }))
+                                   rootFileIDs: rawRoots.map { Self.fileID($0) }, shoot: shoot))
     }
 
     @discardableResult
@@ -4831,6 +4852,7 @@ final class AppModel: ObservableObject {
         allDoneJobIDs = []  // new work: the last summary is over
         requestNotificationPermissionIfUndetermined()
         job.phase = .starting
+        shootBook.record(job)
 
         // Create the rendered template folders NOW — validated at plan time,
         // materialized only when a run actually begins. Failure cleans up any
@@ -5566,6 +5588,20 @@ final class AppModel: ObservableObject {
             }
             job.physicalDevices = obj["distinct_physical_devices"] as? Int ?? 0
             job.copiesOnSourceDisk = obj["copies_on_source_disk"] as? Int ?? 0
+            if let context = job.launchPlanSnapshot?.shoot {
+                let policy = context.rules
+                let eligible = obj["eligible_for_approval"] as? Bool == true
+                guard obj["required_copies"] as? Int == policy.copies,
+                      obj["requires_qc"] as? Bool == policy.requireQC,
+                      obj["requires_editorial"] as? Bool == policy.requireEditorial,
+                      safe == (eligible && policy.approvals.isEmpty) else { return false }
+                if eligible {
+                    guard obj["source_scope"] as? String == "whole_volume",
+                          context.parentRun == nil, job.physicalDevices >= policy.copies,
+                          Set(blockers) == Set(policy.approvals.map(\.blocker)) else { return false }
+                }
+                job.eligibleForApproval = eligible
+            }
             job.mediaFlushConfirmed = obj["full_flush_before_close"] as? Bool
             job.sourceReadCount = obj["source_read_count"] as? Int
             job.trustedPrior = obj["files_trusted_from_prior_generations"] as? Int ?? 0
@@ -6641,5 +6677,51 @@ final class AppModel: ObservableObject {
                 done.resume()
             }
         }
+    }
+}
+
+extension AppModel {
+    /// A manual sign-off cannot change what the engine proved. It can
+    /// resolve only the named holds on this exact, still-watched run.
+    func approvalRefusal(_ job: Job) -> String? {
+        guard job.awaitingApproval, jobs.contains(where: { $0 === job }) else {
+            return "Only a live, fully verified card with pending approvals can be released."
+        }
+        guard job.destinationAuthorityWithdrawn == nil,
+              isCurrentSourceVerdict(job), destinationWatchersReady(for: job) else {
+            return "Wait for the copy check to finish. If a drive or the card changed, verify the card again."
+        }
+        return nil
+    }
+
+    @discardableResult
+    func approve(_ kind: ApprovalKind, for job: Job, reviewer: String) -> String? {
+        let name = reviewer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.count <= 120,
+              name.rangeOfCharacter(from: .controlCharacters) == nil else {
+            return "Enter the name of the person who approved this card."
+        }
+        guard job.pendingApprovals.contains(kind) else { return "This approval isn’t pending." }
+        let monitor = sourcePath == job.sourcePath ? sourceMutationMonitor : batchAuthorityMonitors[job.sourcePath]
+        monitor?.flush()
+        guard monitor?.isReady == true else { return "The source changed. Verify the card again." }
+        if let reason = approvalRefusal(job) { return reason }
+        let held = job.wipeBlockers
+        let prior = job.approvals
+        job.approvals.append(CardApproval(kind: kind, reviewer: name, recordedBy: NSFullUserName(),
+                                          timestamp: Date(), runID: job.runID))
+        job.wipeBlockers.removeAll { $0 == kind.blocker }
+        job.safeToWipe = job.pendingApprovals.isEmpty && job.wipeBlockers.isEmpty
+        guard persistJournal() else {
+            job.safeToWipe = false
+            job.approvals = prior
+            job.wipeBlockers = held
+            return journalError ?? "Approval could not be saved. Keep the card."
+        }
+        shootBook.record(job)
+        objectWillChange.send()
+        updateDockTile()
+        if job.safeToWipe { notify(job: job) }
+        return nil
     }
 }

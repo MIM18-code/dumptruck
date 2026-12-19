@@ -68,6 +68,7 @@ struct JobJournalRecord: Codable, Identifiable, Hashable {
     let trustedPrior: Int
     let fullyVerified: Bool
     let safeToWipe: Bool
+    let approvals: [CardApproval]?
     let physicalDevices: Int
     let copiesOnSourceDisk: Int?
     /// Optional and additive: journals written before it decode unchanged.
@@ -175,6 +176,7 @@ struct JobJournalRecord: Codable, Identifiable, Hashable {
         trustedPrior = job.trustedPrior
         fullyVerified = job.fullyVerified
         safeToWipe = job.safeToWipe
+        approvals = job.approvals.isEmpty ? nil : job.approvals
         physicalDevices = job.physicalDevices
         copiesOnSourceDisk = job.copiesOnSourceDisk
         mediaFlushConfirmed = job.mediaFlushConfirmed
@@ -645,8 +647,16 @@ final class JobJournal {
                   withdrawal.root.map(allowedProgressRoots.contains) ?? !withdrawal.ejected
             else { return false }
         }
+        let approvals = record.approvals ?? []
+        let rules = record.plan?.shoot?.rules ?? ClearanceRules()
+        guard approvals.allSatisfy({ $0.runID == record.runID && rules.approvals.contains($0.kind)
+            && !$0.reviewer.isEmpty && $0.reviewer.count <= 120 && !containsControl($0.reviewer) }),
+            Set(approvals.map(\.kind)).count == approvals.count else { return false }
         if record.safeToWipe {
             guard (record.custodyFailures ?? [:]).isEmpty,
+                  record.plan?.shoot?.parentRun == nil,
+                  record.physicalDevices >= rules.copies,
+                  Set(approvals.map(\.kind)) == Set(rules.approvals),
                   phase == .done, record.fullyVerified, record.filesFailed == 0,
                   record.physicalDevices >= 2, record.wipeBlockers.isEmpty,
                   !record.sourceMutatedAfterStart, !record.stopRequested else { return false }

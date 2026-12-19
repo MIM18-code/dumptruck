@@ -140,6 +140,7 @@ struct JournalLaunchPlan: Codable, Hashable {
     /// as picked: the shared mirrored folder is not applied below them.
     /// nil in every record written before this existed.
     var exactRoots: [String]? = nil
+    var shoot: ShootContext? = nil
 }
 
 /// One destination-folder choice, projected onto every selected destination
@@ -432,6 +433,23 @@ final class Job: ObservableObject, Identifiable {
     @Published var trustedPrior = 0  // files NOT re-read this run (prior generations)
     @Published var fullyVerified = false
     @Published var safeToWipe = false
+    @Published var approvals: [CardApproval] = []
+    // Set only from a live engine attestation. Never rehydrate authority.
+    var eligibleForApproval = false
+    var pendingApprovals: [ApprovalKind] {
+        (launchPlanSnapshot?.shoot?.rules.approvals ?? []).filter { kind in
+            !approvals.contains { $0.kind == kind && $0.runID == runID }
+        }
+    }
+    var awaitingApproval: Bool {
+        guard eligibleForApproval, !restoredFromJournal,
+              fullyVerified, phase == .done, filesFailed == 0,
+              !hasCustodyFailure, !sourceMutatedAfterStart, !stopRequested, !safeToWipe,
+              let shoot = launchPlanSnapshot?.shoot, shoot.parentRun == nil,
+              physicalDevices >= shoot.rules.copies, !pendingApprovals.isEmpty else { return false }
+        return Set(wipeBlockers) == Set(pendingApprovals.map(\.blocker))
+    }
+    var needsReleaseWatch: Bool { verdict == .safeToWipe || awaitingApproval }
     @Published var physicalDevices = 0
     @Published var copiesOnSourceDisk = 0
     /// The engine's full_flush_before_close; false when a network share
@@ -479,6 +497,8 @@ final class Job: ObservableObject, Identifiable {
     nonisolated static func isRoutineWipeBlocker(_ blocker: String) -> Bool {
         blocker.hasPrefix("picked files:")
             || blocker.hasPrefix("selected folder:")
+            || blocker.hasPrefix("Pending approval:")
+            || blocker.hasPrefix("Project requires 3 independent copies.")
             || blocker.hasPrefix("copies span only ")
             || blocker.hasPrefix("SAFE TO WIPE needs verified copies on 2 separate drives")
             || blocker == "no consistent second source read this run"

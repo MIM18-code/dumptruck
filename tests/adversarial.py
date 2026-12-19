@@ -637,10 +637,11 @@ def scenario_mixed_trust_blocks_wipe(base):
         # the damaged copy; the dump itself does not fail (Joshua
         # 2026-11-09: copy safely, overwrite nothing, never refuse).
         good85 = os.path.join(d85a, "R3_MIXED_TRUST", "mixed_unique_2.txt")
-        # Both drives now hold a copy read back this run, so the card is
-        # covered again; the damaged file is still there, named in a warning.
+        # Both drives have the bytes, but only one has a good roll under
+        # the original names. The damaged roll cannot count toward release.
         check("--reverify-existing names the damaged copy and saves the card's file beside it",
-              res85d.ok and att85d["independently_verified_destinations"] == 2
+              res85d.ok and att85d["independently_verified_destinations"] == 1
+              and not att85d["safe_to_wipe_source"]
               and any("mixed_unique.txt" in w and "damaged" in w for w in res85d.warnings)
               and os.path.isfile(good85)
               and hasher.hash_file(good85, ["xxh64"])["xxh64"] == src_hash85
@@ -652,7 +653,7 @@ def scenario_mixed_trust_blocks_wipe(base):
         res85d2 = engine.offload(src85, [d85a, d85b], label="R3_MIXED_TRUST",
                                  reverify_existing=True)
         check("a later re-verify still names the damaged copy and adds no third file",
-              res85d2.ok
+              res85d2.ok and not res85d2.attestation()["safe_to_wipe_source"]
               and any("mixed_unique.txt" in w and "damaged" in w for w in res85d2.warnings)
               and not os.path.exists(os.path.join(d85a, "R3_MIXED_TRUST", "mixed_unique_3.txt")),
               f"{res85d2.errors} {res85d2.warnings}")
@@ -2865,7 +2866,10 @@ def scenario_flush_failure_names_the_volume(base):
     # S2/S4 (Sol): the camera-history folder sync is checked like any commit,
     # and a failed plain fsync replaces the share's earlier routine note.
     cam100 = os.path.join(base, "CAM100")
-    make_card(cam100, {"CLIP.mov": 4096, "ascmhl/camera.mhl": 512})
+    make_card(cam100, {"CLIP.mov": 4096})
+    clip100 = os.path.join(cam100, "CLIP.mov")
+    mhl.write_ascmhl(cam100, [engine.FileResult(
+        "CLIP.mov", 4096, os.stat(clip100).st_mtime_ns, hasher.hash_file(clip100, ["xxh64"]))])
     _r, att, _doc, _ = _run({"RAID": local_a, "NAS": nas}, src=cam100)
     check("baseline: a camera card to local + NAS is SAFE TO WIPE",
           att["safe_to_wipe_source"], str(att["safe_to_wipe_blockers"]))
@@ -4201,7 +4205,10 @@ def main():
     if os.path.isdir(os.path.join(probe36, "ASCMHL")):
         src36u, d36u = os.path.join(base, "CARD36U"), os.path.join(base, "D36U")
         os.makedirs(d36u)
-        make_card(src36u, {"CLIP.mov": 4096})
+        # Same media as the seal below. Substituting a random same-size
+        # clip must now fail the incoming history check.
+        os.makedirs(src36u)
+        shutil.copy2(os.path.join(src36, "CLIP.mov"), src36u)
         shutil.copytree(os.path.join(d36, "CARD36", "ascmhl"),
                         os.path.join(src36u, "ASCMHL"))
         res36u = engine.offload(src36u, [d36u], label="CARD36U", source_reread=False)
@@ -4775,9 +4782,8 @@ except OSError:
     st50 = os.lstat(hist50)
     real_preserve50 = engine._preserve_camera_history
     calls50 = {"n": 0}
-    def _mutating_preserve50(src_history, card_root, root_fd, result, source_fd=None):
-        snap = real_preserve50(src_history, card_root, root_fd, result,
-                               source_fd=source_fd)
+    def _mutating_preserve50(src_history, card_root, root_fd, result, **kwargs):
+        snap = real_preserve50(src_history, card_root, root_fd, result, **kwargs)
         calls50["n"] += 1
         if calls50["n"] == 1:
             # Rewrite with DIFFERENT bytes, same size, restored mtime — the

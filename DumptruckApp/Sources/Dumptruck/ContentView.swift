@@ -57,6 +57,10 @@ struct ContentView: View {
             // .secondaryAction — macOS can fold that into an overflow menu and
             // hide the entrance entirely.
             ToolbarItemGroup(placement: .primaryAction) {
+                Button { openWindow(id: "shoot") } label: {
+                    Label("Shoot Day", systemImage: "list.clipboard")
+                }
+                .help("Shoot Day · rolls, clips, verification and backups (⇧⌘D)")
                 // One GROUP, not four items: macOS 26 draws adjacent toolbar
                 // items as a shared capsule and mis-sizes it when the items
                 // are declared separately — the capsule's leading edge cut

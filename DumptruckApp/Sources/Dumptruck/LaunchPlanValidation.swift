@@ -74,6 +74,9 @@ enum LaunchPlanValidation {
         guard consume("--label"), consume(plan.cardLabel), consume("--json") else {
             return false
         }
+        if let shoot = plan.shoot {
+            guard shoot.valid, shoot.arguments.allSatisfy({ consume($0) }) else { return false }
+        }
         var seen = Set<String>()
         let flagOptions = Set(["--fast", "--no-source-verify", "--reverify-existing",
                                "--no-report", "--no-thumbs", "--slate-first",
