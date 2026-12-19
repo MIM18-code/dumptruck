@@ -441,11 +441,13 @@ final class Job: ObservableObject, Identifiable {
             !approvals.contains { $0.kind == kind && $0.runID == runID }
         }
     }
+    var transferScope: TransferScope?
     var awaitingApproval: Bool {
         guard eligibleForApproval, !restoredFromJournal,
               fullyVerified, phase == .done, filesFailed == 0,
               !hasCustodyFailure, !sourceMutatedAfterStart, !stopRequested, !safeToWipe,
               let shoot = launchPlanSnapshot?.shoot, shoot.parentRun == nil,
+              transferScope == .wholeCard, shoot.rulesUnavailable != true,
               physicalDevices >= shoot.rules.copies, !pendingApprovals.isEmpty else { return false }
         return Set(wipeBlockers) == Set(pendingApprovals.map(\.blocker))
     }

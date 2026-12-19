@@ -1,6 +1,6 @@
 import AppKit
+import Combine
 import Foundation
-import SwiftUI
 
 struct ProductionError: LocalizedError {
     let message: String
@@ -92,7 +92,7 @@ final class ProductionTask: ObservableObject {
                             if !line.isEmpty { try await consume(line) }
                         }
                         if buffer.count > 8 * 1024 * 1024 {
-                            throw ProductionError("The engine response exceeded the display limit.")
+                            throw ProductionError("The task output exceeded the display limit.")
                         }
                     } catch {
                         problem = error.localizedDescription
@@ -108,9 +108,9 @@ final class ProductionTask: ObservableObject {
             let reason = await diagnostic.value
             if let problem { return problem }
             if child.terminationStatus != 0 {
-                return reason.isEmpty ? "The engine stopped before completing the check." : reason
+                return reason.isEmpty ? "The background task stopped before finishing." : reason
             }
-            return buffer.isEmpty ? "" : "The engine returned an incomplete result."
+            return buffer.isEmpty ? "" : "The background task returned an incomplete result."
         }
         Task {
             let failure = await worker.value

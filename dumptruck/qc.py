@@ -49,19 +49,19 @@ def _tc_follows(previous, current, frames, fps):
 
 def sequence(name):
     folder, base = os.path.split(name.upper())
-    match = re.fullmatch(r"(.+_)(\d{3,5})\.R3D", base)
-    if match:
+    if match := re.fullmatch(r"(.+_)(\d{3,5})\.R3D", base):
         return (folder, match[1], "RED"), int(match[2]), 1
-    match = re.fullmatch(r"(G[HXPL])(\d{2})(\d{4})\.MP4", base)
-    if match:
+    if match := re.fullmatch(r"(G[HXPL])(\d{2})(\d{4})\.MP4", base):
         return (folder, match[1], match[3]), int(match[2]), 1 if match[1] in ("GH", "GX") else 0
-    match = re.fullmatch(r"GOPR(\d{4})\.MP4", base)
-    if match:
+    if match := re.fullmatch(r"GOPR(\d{4})\.MP4", base):
         return (folder, "GP", match[1]), 0, 0
-    match = re.fullmatch(r"(.*?)(\d{3,})\.(DPX|EXR|DNG|ARI|ARX)", base)
-    if match:
+    if match := re.fullmatch(r"(.*?)(\d{3,})\.(DPX|EXR|DNG|ARI|ARX)", base):
         return (folder, match[1], match[3]), int(match[2]), None
     return None
+
+
+def _plural(count, singular):
+    return f"{count} {singular}" if count == 1 else f"{count} {singular}s"
 
 
 def _number(value):
@@ -92,9 +92,9 @@ class StreamCheck:
         stamp = fields.get("best_effort_timestamp_time")
         if stamp and stamp != "N/A":
             pts = _number(stamp)
-            if self.last_pts is not None and self.last_duration > 0:
-                if abs(pts - self.last_pts - self.last_duration) > max(0.002, self.last_duration * 0.45):
-                    self.gaps += 1
+            if (self.last_pts is not None and self.last_duration > 0
+                    and abs(pts - self.last_pts - self.last_duration) > max(0.002, self.last_duration * 0.45)):
+                self.gaps += 1
             self.last_pts = pts
         self.last_duration = duration or (1 / fps if fps and fields.get("media_type") == "video" else 0)
         self.seconds += duration
@@ -111,11 +111,11 @@ class StreamCheck:
             return [f"{prefix} has no decodable frames."]
         issues = []
         if self.errors:
-            issues.append(f"{prefix} has {self.errors} damaged frames.")
+            issues.append(f"{prefix} has {_plural(self.errors, 'damaged frame')}.")
         if self.gaps:
-            issues.append(f"{prefix} has {self.gaps} timestamp discontinuities.")
+            issues.append(f"{prefix} has {_plural(self.gaps, 'timestamp gap')}.")
         if self.tc_errors:
-            issues.append(f"{prefix} has {self.tc_errors} timecode jumps.")
+            issues.append(f"{prefix} has {_plural(self.tc_errors, 'timecode jump')}.")
         declared = int(_number(info.get("nb_frames")))
         duration = _number(info.get("duration"))
         if kind == "video" and declared and self.count != declared:
@@ -151,7 +151,8 @@ def decode(path, fps):
                 process.terminate()
         rc = process.wait()
         messages.seek(0)
-        errors.extend(line[:240] for line in messages.read(3072).decode(errors="replace").splitlines()[:3])
+        errors.extend(line[:240] for line in messages.read(3072).decode(errors="replace").splitlines()[:3]
+                      if line.strip())
     if rc or not streams:
         errors.append("No complete picture or audio decode. Check the media in the camera software.")
     count = 0
@@ -172,6 +173,7 @@ class Result:
     findings: list
     status: str
     frames: int = 0
+    mismatch: bool = False
 
     def flag(self, note):
         self.findings.append(note)
@@ -194,6 +196,7 @@ def check(row, path, expected_fps=None):
         if (before.st_size != row["bytes"] or (row["digest"]
                 and hasher.hash_file(path, ["xxh64"])["xxh64"] != row["digest"])):
             result.status = "Check"
+            result.mismatch = True
             result.flag("This file differs from its original receipt. Recheck the drive before handoff.")
             return result
         probe = media.probe(path)
@@ -239,20 +242,25 @@ def continuity(results):
         for index, item in sorted(parts.items()):
             expected = prior_index + 1 if previous else first
             if expected is not None and index > expected:
-                item.flag(f"Missing segment or frame numbers {expected} through {index - 1}.")
+                missing = f"number {expected}" if expected == index - 1 else f"numbers {expected} through {index - 1}"
+                item.flag(f"Missing segment or frame {missing}.")
             elif previous and previous.frames and item.fps and previous.fps == item.fps:
                 a, b = previous.probe.get("timecode"), item.probe.get("timecode")
                 if a and b and not _tc_follows(a, b, previous.frames, previous.fps):
-                    item.flag(f"Timecode is discontinuous after {os.path.basename(previous.name)}.")
+                    item.flag(f"Timecode jumps after {os.path.basename(previous.name)}.")
             previous, prior_index = item, index
+    common_format = formats.most_common(1)[0][0] if len(formats) > 1 else None
+    common_rate = rates.most_common(1)[0][0] if len(rates) > 1 else None
+    if common_format is None and common_rate is None:
+        return
     for item in results:
         video = item.probe.get("video")
         if not video or not item.frames:
             continue
         fmt = (video.get("codec"), video.get("width"), video.get("height"))
-        if len(formats) > 1 and fmt != formats.most_common(1)[0][0]:
+        if common_format is not None and fmt != common_format:
             item.flag("This roll mixes codecs or frame sizes. Confirm the format change.")
-        if len(rates) > 1 and item.fps != rates.most_common(1)[0][0]:
+        if common_rate is not None and item.fps != common_rate:
             item.flag("Frame rate differs from other clips on this roll.")
 
 
@@ -267,7 +275,7 @@ def save(db, result):
                     result.path, json.dumps(result.probe, allow_nan=False)))
 
 
-def scan(db, run, root, clip=None, expected_fps=None, notify=None):
+def scan(db, run, root, clip=None, expected_fps=None, notify=None, *, selected_path=None):
     ids = [r[0] for r in db.execute("SELECT id FROM clips WHERE run=? ORDER BY relative", (run.lower(),))]
     if not ids or (clip and clip not in ids):
         raise ValueError("Refresh the catalog and select a recorded copy.")
@@ -278,9 +286,11 @@ def scan(db, run, root, clip=None, expected_fps=None, notify=None):
         row = catalog.find(db, uid)
         if notify:
             notify("progress", f"{i} of {len(ids)} · {row['relative']}")
-        location = next((c for c in catalog.copies(db, row)
+        location = next((c for c in catalog.copies(db, row, path=selected_path if clip else None)
                          if c["root"] == root and (clip or c["run"] == row["run"])), None)
         result = check(row, location["path"] if location and location["online"] else None, expected_fps)
+        if notify and result.mismatch:
+            notify("mismatch", os.path.relpath(result.path, root))
         reviewed.append(result)
     if not clip:
         continuity(reviewed)
@@ -294,6 +304,7 @@ def main():
     parser.add_argument("run")
     parser.add_argument("--root", required=True)
     parser.add_argument("--clip")
+    parser.add_argument("--path")
     parser.add_argument("--expected-fps", type=float)
     args = parser.parse_args()
 
@@ -302,10 +313,13 @@ def main():
 
     try:
         with closing(catalog.connect()) as db:
-            results = scan(db, args.run, args.root, args.clip, args.expected_fps, emit)
+            results = scan(db, args.run, args.root, args.clip, args.expected_fps, emit,
+                           selected_path=args.path)
         counts = Counter(item.status for item in results)
-        emit("complete", f"QC finished · {counts['Passed']} passed · {counts['Check']} need review · "
-             f"{counts['Untested']} untested · {counts['Offline']} offline")
+        parts = [f"{counts[status]} {label}" for status, label in (
+            ("Passed", "passed"), ("Check", "need review"),
+            ("Untested", "untested"), ("Offline", "offline")) if counts[status]]
+        emit("complete", "QC finished · " + (" · ".join(parts) or "0 clips"))
         return 0
     except KeyboardInterrupt:
         return 130

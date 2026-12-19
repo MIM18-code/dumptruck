@@ -17,10 +17,13 @@ struct BackupQueueView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("Backup queue").font(.title2.bold())
+                Text("Backup queue").font(.title2.weight(.semibold))
                 Spacer()
                 if model.isDispatchPaused { Label("Queue paused", systemImage: "pause.circle") }
-                Button("Check connections") { model.refreshVolumes(); model.dispatchBackupIfIdle() }
+                Button("Check connections") {
+                    model.refreshVolumes()
+                    model.dispatchBackupIfIdle()
+                }
             }
             GroupBox {
                 VStack(alignment: .leading, spacing: 10) {
@@ -38,10 +41,10 @@ struct BackupQueueView: View {
                         Button("Choose archive folder…", action: chooseTarget)
                             .buttonStyle(.borderedProminent)
                     }
-                    Text("Choose a different drive or a mounted network share. New verified rolls copy when Dumptruck is open and the transfer queue is idle. Each backup checks the original receipt and ASC MHL. Backups never release a card.")
+                    Text("Choose a separate drive or network folder. New offloads recheck existing files. Dumptruck archives verified copies when the queue is idle and checks them against the original receipt. Backups never release a card.")
                         .fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary)
                     if !book.data.backups.isEmpty {
-                        Text("Changing the folder or turning off automatic backups leaves listed requests in place.")
+                        Text("Changing the folder or turning off automatic backups keeps existing backups in the list.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     if let destination, !rolls.isEmpty {
@@ -50,7 +53,7 @@ struct BackupQueueView: View {
                             Picker("Earlier roll", selection: $rollID) {
                                 Text("Choose a verified roll").tag(UUID?.none)
                                 ForEach(rolls) { row in
-                                    Text("\(row.day) · \(row.label)").tag(Optional(row.id))
+                                    Text("\(row.day) · \(row.label) · \(row.scope?.title ?? "Copy")").tag(Optional(row.id))
                                 }
                             }.frame(maxWidth: 350)
                             Button("Queue backup") {
@@ -64,18 +67,19 @@ struct BackupQueueView: View {
                 }.padding(9).frame(maxWidth: .infinity, alignment: .leading)
             }
             if book.data.backups.isEmpty {
-                ContentUnavailableView("No backups queued", systemImage: "externaldrive.badge.clock",
-                                       description: Text("The first verified copy is the source for each archive transfer."))
+                ContentUnavailableView("No backups queued", systemImage: "externaldrive",
+                                       description: Text("Each backup copies from an existing verified drive, never the original camera card."))
             } else {
                 List(book.data.backups) { item in
                     HStack(alignment: .top, spacing: 14) {
                         Image(systemName: item.state == .done ? "checkmark.circle.fill" : "externaldrive")
                             .foregroundStyle(item.state == .done ? Semantics.successText : Color.secondary)
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("\(item.label) · \(item.context.day) · \(item.state.rawValue)").font(.headline)
+                            Text("\(item.label) · \(item.context.day) · \(item.state.rawValue) · \(item.scope?.title ?? "Copy")")
+                                .font(.headline)
                             if !item.context.project.isEmpty { Text(item.context.project) }
-                            Text("From \(item.source.path)").foregroundStyle(.secondary)
-                            Text("To \(item.roll)").foregroundStyle(.secondary)
+                            Text("From \(item.source.path)").lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                            Text("To \(item.roll)").lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                             if item.state == .waiting {
                                 Text(waitReason(item)).foregroundStyle(Semantics.warningText)
                             } else if item.state == .failed || item.state == .cancelled {
@@ -107,8 +111,8 @@ struct BackupQueueView: View {
     }
 
     private func chooseTarget() {
-        guard let path = selectProductionFolder("Automatically archive future verified rolls to this folder",
-                                                prompt: "Enable Backups", create: true) else { return }
+        guard let path = selectProductionFolder("Choose a folder for automatic backups",
+                                                prompt: "Enable backups", create: true) else { return }
         guard let target = BackupLocation(path: path) else {
             issue = "Choose an available archive folder."
             return
@@ -120,7 +124,7 @@ struct BackupQueueView: View {
     private func waitReason(_ item: BackupRequest) -> String {
         if !item.source.connected { return "Reconnect the source copy." }
         if !item.destination.connected { return "Reconnect the original archive folder." }
-        return "Waiting for the transfer queue and the drives to be free."
+        return "Waiting for other transfers to finish."
     }
 }
 

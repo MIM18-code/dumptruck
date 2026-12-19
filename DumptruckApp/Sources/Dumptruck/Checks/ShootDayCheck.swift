@@ -33,6 +33,13 @@ enum ShootDayCheck {
         let card = root.appendingPathComponent("CARD")
         let drives = ["West", "East", "Vault"].map { root.appendingPathComponent($0) }
         for dir in [card] + drives { try fm.createDirectory(at: dir, withIntermediateDirectories: true) }
+        let contents = Data("clip".utf8)
+        try contents.write(to: card.appendingPathComponent("clip.mov"))
+        for drive in drives.prefix(2) {
+            let roll = drive.appendingPathComponent("A001")
+            try fm.createDirectory(at: roll, withIntermediateDirectories: true)
+            try contents.write(to: roll.appendingPathComponent("clip.mov"))
+        }
         let soundFolder = root.appendingPathComponent("Sound")
         try fm.createDirectory(at: soundFolder, withIntermediateDirectories: true)
         let wav = Data(base64Encoded: "UklGRqQ+AABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YYA+AAA=")!
@@ -66,14 +73,14 @@ enum ShootDayCheck {
         try require(LaunchPlanValidation.isStructurallySafe(frozen), "generated an invalid project plan")
         book.update(project) { $0.rules = ClearanceRules() }
         try require(frozen.shoot == day && frozen.args.contains("--hold-for-qc"), "a queued rule changed")
-        let contents = Data("clip".utf8)
-        try contents.write(to: card.appendingPathComponent("clip.mov"))
-        for drive in drives.prefix(2) {
-            let roll = drive.appendingPathComponent("A001")
-            try fm.createDirectory(at: roll, withIntermediateDirectories: true)
-            try contents.write(to: roll.appendingPathComponent("clip.mov"))
-        }
+        // Finish inspection before simulating a completed job. The first
+        // stream can still receive creation events from fixture setup.
         try require(model.assign(card.path, as: .source), "source could not be staged")
+        try await wait("source inspection") { !model.inspecting }
+        if model.sourceChangedSinceVerification {
+            model.setSource(card.path)
+            try await wait("source reinspection") { !model.inspecting }
+        }
         let held = Job(label: "A001", sourcePath: card.path, destinations: roots,
                        sourceAssignmentID: model.sourceAssignmentID)
         held.launchPlanSnapshot = frozen
@@ -97,7 +104,12 @@ enum ShootDayCheck {
         model.jobs = [held]
         book.record(held)
         try require(model.armDestinationAuthority(for: held), "cannot watch held copies")
-        try await wait("initial verification") { !held.destinationCheckPending && model.destinationWatchersReady(for: held) }
+        try await wait("initial verification") {
+            held.destinationAuthorityWithdrawn != nil || model.sourceChangedSinceVerification
+                || !held.destinationCheckPending
+        }
+        try require(model.destinationWatchersReady(for: held),
+                    "initial verification · \(held.destinationAuthorityWithdrawn ?? "watch stopped") · source changed \(model.sourceChangedSinceVerification) · session \(model.sourceAssignmentID == held.sourceAssignmentID)")
         try require(model.approve(.qc, for: held, reviewer: " ") != nil, "empty approval was accepted")
         let first = model.approve(.qc, for: held, reviewer: "Picture lead")
         try require(first == nil && !held.safeToWipe, first ?? "one approval released a two-approval card")
@@ -106,7 +118,9 @@ enum ShootDayCheck {
         try require(second == nil && held.safeToWipe, second ?? "second approval was lost")
         let row = book.data.rolls.first { $0.runID == held.runID }
         try require(row?.approvals.count == 2 && row?.department == "Camera A", "did not match roll call")
-        try require(ShootBook.csv(book.data.rolls).contains("Picture lead"), "CSV lost approvals")
+        let handoff = book.csv(book.data.rolls)
+        try require(handoff.contains("Picture lead") && handoff.contains("Whole card") && handoff.contains(held.runID.uuidString)
+                    && handoff.contains(roots[0] + "/A001"), "CSV lost approval or receipt details")
         model.recordLaterVerification(folder: roots[0] + "/A001",
                                       summary: .init(passed: 0, failed: ["clip.mov"], missing: [], new: [],
                                                      unverifiable: [], chainProblems: [], seconds: 1))
@@ -119,6 +133,14 @@ enum ShootDayCheck {
         var secondary = day
         secondary.parentRun = held.runID
         let request = BackupRequest(context: secondary, label: "A001", source: origin, destination: target)
+        copy.update(project) { $0.secondary = target }
+        try require(copy.expectsBackupVolume(target.path), "configured archive became a camera card")
+        copy.update(project) { $0.secondary = nil }
+        copy.save { $0.backups = [request] }
+        try require(copy.expectsBackupVolume(roots[0]) && copy.expectsBackupVolume(target.path)
+                    && !copy.expectsBackupVolume(roots[1]), "automatic card detection blocked a waiting backup")
+        copy.changeBackup(request.id) { $0.state = .cancelled }
+        try require(!copy.expectsBackupVolume(roots[0]), "a cancelled request still claimed its source")
         try require(model.backupPlan(request)?.args.contains("--secondary-of=\(held.runID.uuidString)") == true,
                     "archive plan lost its original receipt")
         try fm.moveItem(at: drives[2], to: root.appendingPathComponent("Offline"))
@@ -139,6 +161,7 @@ extension ShootDayCheck {
         let book = model.shootBook
         book.update("On location") { $0.secondary = BackupLocation(path: drives[2].path) }
         let plan = try model.buildPlan(src: source.path, rawRoots: [drives[0].path], cardLabel: "S001").get()
+        try require(plan.args.contains("--reverify-existing"), "automatic backup trusted earlier files without checksums")
         let candidate = BatchSourceCandidate(path: source.path)
         candidate.customLabel = "S001"
         let jobs = try model.queueBatch(plans: [(candidate, plan)]).get()
@@ -153,6 +176,11 @@ extension ShootDayCheck {
                     "archive job did not finish · \(backup.message) · \(model.jobs.first?.messages.map(\.text) ?? [])")
         let copy = try Data(contentsOf: URL(fileURLWithPath: backup.roll).appendingPathComponent("Boom.wav"))
         try require(copy == wav, "the secondary copy changed")
+        try require(book.csv(book.data.rolls).contains(backup.roll), "CSV lost the archive location")
+        let partial = book.data.rolls.first { $0.runID == sound.runID }
+        try require(partial?.wholeCardVerified == false && partial?.status == "Folder only"
+                    && backup.scope == .folder && book.csv(book.data.rolls).contains("Folder only"),
+                    "partial folder became a whole roll")
         try require(model.journalError == nil, "invalid archive job history")
         let audit = book.audit
         audit.select(drives[2].path)
@@ -169,12 +197,25 @@ extension ShootDayCheck {
         try await wait("editorial notes") { !clips.searchTask.running && !clips.detailsTask.running }
         try require(clips.detail?.clip.flagged == true && clips.detail?.notes == "Boom track", "notes were lost")
         if let location = clips.detail?.copies.first {
+            try require(location.playbackURL(bytes: Int64(wav.count), book: book) != nil,
+                        "the original clip was refused for playback")
             clips.scan(model, location: location, wholeRoll: true)
             try await wait("sound QC") {
                 !clips.qcTask.running && !clips.searchTask.running && !clips.detailsTask.running
             }
             try require(clips.qcTask.error == nil && clips.detail?.clip.status == "Passed",
                         "sound check · \(clips.qcTask.error ?? clips.detail?.findings.joined() ?? "")")
+            try require(!location.secondary, "search selected the archive instead of the primary")
+            try Data("short".utf8).write(to: URL(fileURLWithPath: location.path))
+            try require(location.playbackURL(bytes: Int64(wav.count), book: book) == nil,
+                        "playback accepted the wrong file size")
+            clips.scan(model, location: location, wholeRoll: false)
+            try await wait("clip mismatch") {
+                !clips.qcTask.running && !clips.searchTask.running && !clips.detailsTask.running
+            }
+            try require(sound.hasCustodyFailure && clips.detail?.clip.status == "Check"
+                        && book.data.rolls.first { $0.runID == sound.runID }?.stage == .attention,
+                        "receipt mismatch did not flag the original transfer")
         }
         let reopened = ShootBook(url: book.url)
         try require(reopened.data.backups.first?.state == .done && reopened.data.rolls.count == 3,

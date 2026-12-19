@@ -103,6 +103,36 @@ class CatalogTest(unittest.TestCase):
         self.transfer(source, self.c, "S001", "2026-10-03", flag, expect=False)
         self.assertFalse((self.c / "S001").exists())
 
+    def test_archive_preserves_both_versions_of_a_rewritten_camera_index(self):
+        index = self.card / "INDEX.XML"
+        index.write_bytes(b"morning")
+        first = self.transfer(self.card, self.a)
+        index.write_bytes(b"morning and afternoon")
+        run = self.transfer(self.card, self.a, "S001", "2026-10-03", "--reverify-existing")
+        source = self.a / "S001"
+        self.transfer(source, self.c, "S001", "2026-10-03", "--secondary-of=" + first, expect=False)
+        self.transfer(source, self.b, "S001", "2026-10-03", "--secondary-of=" + run)
+        self.assertEqual((self.b / "S001/INDEX.XML").read_bytes(), b"morning")
+        self.assertEqual((self.b / "S001/INDEX_2.XML").read_bytes(), index.read_bytes())
+        self.assertEqual(cli.verify_folder(str(self.b / "S001"))[1], 0)
+
+    def test_qc_checks_the_exact_selected_copy_even_when_original_hashes_match(self):
+        shutil.copyfile(self.card / "Mic 1.wav", self.card / "Mic 2.wav")
+        run = self.transfer(self.card, self.a)
+        catalog.refresh(self.db)
+        first, _ = catalog.search(self.db, run=run)["rows"]
+        duplicate = self.a / "S001/Mic 2.wav"
+        duplicate.write_bytes(b"short")
+        events = []
+        result, = qc.scan(self.db, run, str(duplicate.parent), clip=first["id"],
+                          selected_path=str(duplicate), notify=lambda e, msg: events.append((e, msg)))
+        self.assertEqual(result.path, str(duplicate))
+        self.assertEqual(result.status, "Check")
+        self.assertIn(("mismatch", "Mic 2.wav"), events)
+        missing, = qc.scan(self.db, run, str(duplicate.parent), clip=first["id"],
+                           selected_path=str(self.card / "Mic 1.wav"))
+        self.assertEqual(missing.status, "Offline")
+
     @unittest.skipUnless(shutil.which("ffprobe") and shutil.which("ffmpeg"), "media tools required")
     def test_sound_picture_rate_timecode_and_partial_clip(self):
         video = self.card / "A001_C001.mov"
@@ -129,6 +159,7 @@ class CatalogTest(unittest.TestCase):
         catalog.annotate(self.db, movie.uid, True, "First setup")
         odd, = qc.scan(self.db, run, root, clip=movie.uid, expected_fps=25)
         self.assertEqual(odd.status, "Check")
+        self.assertFalse(odd.mismatch)
         self.assertIn("25 fps", str(odd.findings))
         saved = catalog.detail(self.db, movie.uid)
         self.assertEqual(saved["notes"], "First setup")

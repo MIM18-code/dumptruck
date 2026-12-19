@@ -198,6 +198,26 @@ def _restore(roll, staging, rel, original, staged):
         os.fsync(src)
 
 
+def _recovery_parent(folder):
+    """Keep displaced files outside every enclosing roll, including shuttles."""
+    device = os.lstat(folder).st_dev
+    base = current = os.path.dirname(folder)
+    while os.lstat(current).st_dev == device:
+        parent = os.path.dirname(current)
+        try:
+            os.lstat(os.path.join(current, mhl.ASCMHL_DIR))
+        except FileNotFoundError:
+            pass
+        else:
+            if parent == current or os.lstat(parent).st_dev != device:
+                raise RuntimeError("No space outside the enclosing roll on this volume for recovery.")
+            base = parent
+        if parent == current:
+            break
+        current = parent
+    return base
+
+
 def repair(folder, donor, notify=emit, *, confirmed):
     """Preserve every displaced file. No deletion or new checksum generation."""
     if engine._libc is None:
@@ -205,7 +225,7 @@ def repair(folder, donor, notify=emit, *, confirmed):
     folder, donor = map(os.path.abspath, (folder, donor))
     if os.path.commonpath([folder, donor]) in (folder, donor):
         raise RuntimeError("Choose a separate backup of the same roll.")
-    parent = os.path.dirname(folder)
+    parent = _recovery_parent(folder)
     with ExitStack() as stack:
         roll, good, base = [stack.enter_context(directory(p)) for p in (folder, donor, parent)]
         original = os.fstat(roll)
@@ -245,6 +265,8 @@ def repair(folder, donor, notify=emit, *, confirmed):
                     or not row["hashes"].items() & wanted["hashes"].items()):
                 raise RuntimeError(f"Donor does not have the recorded original of {rel}")
         _bound(parent, base)
+        if _recovery_parent(folder) != parent:
+            raise RuntimeError("The enclosing roll changed. Check the drive again.")
         name = f"Recovered originals {uuid4().hex[:12]}"
         recovery = os.path.join(parent, name)
         os.mkdir(name, 0o700, dir_fd=base)

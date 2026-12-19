@@ -23,6 +23,7 @@ cd "$SCRIPT_DIR"
 mkdir -p "$HOME/Library/Caches"
 DUMPTRUCK_HOME="$(mktemp -d "$HOME/Library/Caches/dumptruck-checks.XXXXXX")"
 export DUMPTRUCK_HOME
+export DUMPTRUCK_JOB_JOURNAL="$DUMPTRUCK_HOME/jobs.json"
 trap 'rm -rf "$DUMPTRUCK_HOME"; defaults delete ChecksRunner 2>/dev/null || true' EXIT
 defaults delete ChecksRunner 2>/dev/null || true
 out="$(mktemp "$DUMPTRUCK_HOME/runner.XXXXXX")"

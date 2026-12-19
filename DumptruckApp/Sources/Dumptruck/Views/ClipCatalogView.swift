@@ -17,8 +17,26 @@ struct ClipLocation: Decodable, Identifiable {
     let online, secondary: Bool
     var id: String { path }
     var label: String {
-        [online ? "Mounted" : "Offline", secondary ? "Archive" : "Copy", state]
+        let copyState = state == "size-only" ? "Size only" : state.capitalized
+        return [online ? "Mounted" : "Offline", secondary ? "Archive" : "Copy", copyState]
             .joined(separator: " · ")
+    }
+
+    @MainActor
+    func playbackURL(bytes: Int64, book: ShootBook) -> URL? {
+        let url = URL(fileURLWithPath: path)
+        guard online, let canonical = realpath(path, nil) else { return nil }
+        defer { free(canonical) }
+        guard String(cString: canonical) == path,
+              let info = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .volumeUUIDStringKey]),
+              info.isRegularFile == true, let size = info.fileSize, Int64(size) == bytes else { return nil }
+        let runID = UUID(uuidString: run)
+        let key = URL(fileURLWithPath: root).standardizedFileURL.path
+        let expected = secondary
+            ? book.data.backups.first { URL(fileURLWithPath: $0.roll).standardizedFileURL.path == key }?.destination.volumeUUID
+            : book.data.rolls.first { $0.runID == runID }?.volumeIDs?[key]
+        if let expected, info.volumeUUIDString != expected { return nil }
+        return url
     }
 }
 
@@ -34,11 +52,16 @@ struct ClipPage: Decodable {
     let rows: [CatalogClip]
 }
 
+enum ClipFilter: String, CaseIterable, Identifiable {
+    case all = "All", flagged = "Flagged", issues = "QC issues"
+    var id: Self { self }
+}
+
 @MainActor
 final class ClipLibrary: ObservableObject {
     let searchTask = ProductionTask(), detailsTask = ProductionTask(), qcTask = ProductionTask()
     @Published var query = ""
-    @Published var filter = "All"
+    @Published var filter: ClipFilter = .all
     @Published var page: ClipPage?
     @Published var detail: ClipDetails?
     @Published var selected: String?
@@ -53,8 +76,8 @@ final class ClipLibrary: ObservableObject {
         if searchTask.running { reload = true; return }
         var args = ["search", "--query=\(query)", "--offset", String(self.offset)]
         if let run { args.append("--run=\(run.uuidString)") }
-        if filter == "Flagged" { args.append("--flagged") }
-        if filter == "QC issues" { args.append("--issues") }
+        if filter == .flagged { args.append("--flagged") }
+        if filter == .issues { args.append("--issues") }
         var result: ClipPage?
         searchTask.start(model, module: "catalog", arguments: args, consume: { line in
             result = try JSONDecoder().decode(ClipPage.self, from: line)
@@ -93,14 +116,26 @@ final class ClipLibrary: ObservableObject {
         guard let clip = detail?.clip else { return }
         let rate = model.shootBook.settings(clip.project).expectedFPS
         var args = [clip.run, "--root=\(location.root)"]
-        if !wholeRoll { args.append("--clip=\(clip.id)") }
+        if !wholeRoll { args += ["--clip=\(clip.id)", "--path=\(location.path)"] }
         if let rate { args.append("--expected-fps=\(rate)") }
         outcome = ""
+        var reportedDamage = false
         qcTask.start(model, module: "qc", arguments: args, media: [location.root], consume: { [self] line in
             struct Update: Decodable { let event, text: String }
             let update = try JSONDecoder().decode(Update.self, from: line)
-            if update.event == "complete" { outcome = update.text }
-            else { qcTask.detail = update.text }
+            switch update.event {
+            case "complete": outcome = update.text
+            case "progress": qcTask.detail = update.text
+            case "mismatch":
+                // One confirmed difference is enough to withdraw clearance.
+                // Decoder findings and a passing spot check never grant it.
+                guard !reportedDamage, let id = UUID(uuidString: location.run) else { return }
+                reportedDamage = true
+                model.recordLaterVerification(folder: location.root,
+                    summary: .init(passed: 0, failed: [update.text], missing: [], new: [],
+                                   unverifiable: [], chainProblems: [], seconds: 0), runID: id)
+            default: throw ProductionError("Unexpected clip check result. Check the roll again.")
+            }
         }, finished: { [self] ok in
             if !ok { outcome = "" }
             else if outcome.isEmpty { qcTask.error = "The scan ended without a result. Check the roll again." }
@@ -132,7 +167,7 @@ struct ClipCatalogView: View {
                 if book.clipRun != nil {
                     Button("All shoot days") {
                         library.query = ""
-                        library.filter = "All"
+                        library.filter = .all
                         book.clipRun = nil
                     }
                 }
@@ -146,7 +181,7 @@ struct ClipCatalogView: View {
                 TextField("Find a clip, roll, date, project, timecode or drive", text: $library.query)
                     .textFieldStyle(.roundedBorder).onSubmit { library.search(model, run: book.clipRun) }
                 Picker("Filter", selection: $library.filter) {
-                    ForEach(["All", "Flagged", "QC issues"], id: \.self) { Text($0) }
+                    ForEach(ClipFilter.allCases) { Text($0.rawValue).tag($0) }
                 }.labelsHidden().pickerStyle(.segmented).fixedSize()
                 Button("Search") { library.search(model, run: book.clipRun) }
             }
@@ -154,7 +189,7 @@ struct ClipCatalogView: View {
                 Text(error).foregroundStyle(Semantics.dangerText).lineLimit(4).textSelection(.enabled)
             }
             if let skipped = library.page?.skipped, skipped > 0 {
-                Text("\(skipped) unreadable receipts skipped. Results may be incomplete.")
+                Text("\(skipped) unreadable \(skipped == 1 ? "receipt" : "receipts") skipped. Results may be incomplete.")
                     .foregroundStyle(Semantics.warningText)
             }
             if qc.running {
@@ -186,12 +221,12 @@ struct ClipCatalogView: View {
                     }.overlay {
                         if !search.running && library.page?.rows.isEmpty == true {
                             ContentUnavailableView("No matching clips", systemImage: "film",
-                                                   description: Text("Local offload receipts populate this list."))
+                                                   description: Text("Clips appear here after an offload finishes."))
                         }
                     }
                     if let page = library.page {
                         HStack {
-                            Text(page.total == 0 ? "0 clips" :
+                            Text(page.total == 0 || page.rows.isEmpty ? "\(page.total) clips" :
                                 "\(library.offset + 1)–\(library.offset + page.rows.count) of \(page.total)")
                                 .monospacedDigit()
                             Spacer()
@@ -227,12 +262,19 @@ private struct ClipInspector: View {
     @State private var chosen: String?
     @State private var player: AVPlayer?
     @State private var preview: URL?
+    @State private var playbackError: String?
     @State private var notes = ""
     @State private var flagged = false
+
+    private static let checkedParser = ISO8601DateFormatter()
 
     private var clip: CatalogClip { data.clip }
     private var current: ClipLocation? {
         data.copies.first { $0.path == chosen } ?? data.copies.first { $0.online } ?? data.copies.first
+    }
+    private var checkedText: String {
+        Self.checkedParser.date(from: data.checked)?
+            .formatted(date: .abbreviated, time: .shortened) ?? data.checked
     }
 
     var body: some View {
@@ -244,25 +286,30 @@ private struct ClipInspector: View {
                     playback(loc)
                     HStack {
                         Button("Check clip") { library.scan(model, location: loc, wholeRoll: false) }
+                            .disabled(busy)
                         Button("Check roll") { library.scan(model, location: loc, wholeRoll: true) }
-                            .disabled(loc.run != clip.run)
+                            .disabled(busy || loc.run != clip.run)
                         Spacer()
-                        Button("Quick Look") { preview = URL(fileURLWithPath: loc.path) }
+                        Button("Quick Look") { preview = checkCopy(loc) }
                         Button("Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: loc.path)]) }
-                    }.disabled(busy)
+                    }
                 } else {
-                    Label("Offline · Connect a listed drive and refresh.", systemImage: "externaldrive.badge.questionmark")
+                    Label("Offline · Connect a listed drive and refresh.", systemImage: "externaldrive")
                         .foregroundStyle(.secondary)
                 }
+                if let playbackError { Text(playbackError).foregroundStyle(Semantics.warningText) }
                 if !clip.spec.isEmpty { Text(clip.spec).textSelection(.enabled) }
                 Text([clip.camera, clip.reel, clip.timecode, ByteCountFormatter.string(fromByteCount: clip.bytes, countStyle: .file)]
                         .filter { !$0.isEmpty }.joined(separator: " · ")).monospacedDigit().textSelection(.enabled)
                 if !clip.digest.isEmpty {
-                    Text("xxHash64  \(clip.digest)").font(.caption.monospaced()).textSelection(.enabled)
+                    Text("xxHash64 \(clip.digest)").font(.caption.monospaced()).textSelection(.enabled)
                 }
                 if !clip.status.isEmpty {
-                    Text("QC · \(clip.status) · \(data.checked)").font(.headline)
-                    Text(data.checkedPath).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    Text("QC · \(clip.status)").font(.headline)
+                    let summaryLine = [checkedText, data.checkedPath].filter { !$0.isEmpty }.joined(separator: " · ")
+                    if !summaryLine.isEmpty {
+                        Text(summaryLine).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
                     ForEach(Array(data.findings.enumerated()), id: \.offset) { _, line in
                         Text(line).foregroundStyle(Semantics.warningText).textSelection(.enabled)
                     }
@@ -296,7 +343,10 @@ private struct ClipInspector: View {
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16)
         }
         .onAppear { notes = data.notes; flagged = clip.flagged }
-        .onChange(of: current?.path) { _, _ in stopPlayback() }
+        .onChange(of: current?.path) { _, _ in
+            stopPlayback()
+            playbackError = nil
+        }
         .onDisappear(perform: stopPlayback)
         .quickLookPreview($preview)
     }
@@ -311,14 +361,21 @@ private struct ClipInspector: View {
             }
         } else {
             Button {
-                let player = AVPlayer(url: URL(fileURLWithPath: location.path))
+                guard let url = checkCopy(location) else { return }
+                let player = AVPlayer(url: url)
                 self.player = player
                 player.play()
             } label: {
-                Label("Play picture or audio", systemImage: "play.circle.fill")
+                Label("Play clip", systemImage: "play.circle.fill")
                     .font(.headline).padding(.vertical, 12).frame(maxWidth: .infinity)
             }
         }
+    }
+
+    private func checkCopy(_ location: ClipLocation) -> URL? {
+        let url = location.playbackURL(bytes: clip.bytes, book: model.shootBook)
+        playbackError = url == nil ? "This copy is missing or the drive or file size changed. Reconnect the recorded drive and check the clip." : nil
+        return url
     }
 
     private func stopPlayback() {

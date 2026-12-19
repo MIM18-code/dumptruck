@@ -32,7 +32,7 @@ struct ShootDayView: View {
             }
         } detail: {
             VStack(spacing: 0) {
-                if let error = book.error {
+                if let error = book.storageWarning {
                     Label(error, systemImage: "exclamationmark.triangle")
                         .foregroundStyle(Semantics.dangerText).padding(10)
                 }
@@ -44,6 +44,7 @@ struct ShootDayView: View {
                 case .backups: BackupQueueView(book: book)
                 }
             }
+            .frame(minWidth: 740, maxWidth: .infinity, minHeight: 520, maxHeight: .infinity)
             .navigationTitle(book.section.rawValue)
         }
     }
@@ -53,28 +54,32 @@ private struct RollCallView: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject var book: ShootBook
     @AppStorage(Pref.projectName) private var activeProject = ""
-    @State private var filter: String?
+    @State private var filter: RollGroup?
     @State private var adding = false
     @State private var exportError: String?
     @State private var unresolvedOnly = false
 
     private var current: ShootContext { book.context(project: activeProject) }
-    private var currentGroup: String { key(current.day, activeProject) }
-    private var group: String { filter ?? currentGroup }
-    private func key(_ day: String, _ project: String) -> String {
-        "\(day) · \(displayProject(project))"
+    private struct RollGroup: Hashable {
+        let day: String
+        let project: String
+        var title: String { "\(day) · \(project.isEmpty ? "No project name" : project)" }
     }
-    private var groups: [String] {
-        Set(book.data.rolls.map { key($0.day, $0.project) } + [currentGroup]).sorted(by: >)
+    private var currentGroup: RollGroup { RollGroup(day: current.day, project: activeProject) }
+    private var group: RollGroup { filter ?? currentGroup }
+    private var groups: [RollGroup] {
+        Set(book.data.rolls.map { RollGroup(day: $0.day, project: $0.project) } + [currentGroup])
+            .sorted { $0.title > $1.title }
     }
     private var rows: [DayRoll] {
-        book.data.rolls.filter { key($0.day, $0.project) == group }.sorted {
+        let target = group
+        return book.data.rolls.filter { $0.day == target.day && $0.project == target.project }.sorted {
             $0.label.localizedStandardCompare($1.label) == .orderedAscending
         }
     }
 
     private func isIssue(_ roll: DayRoll) -> Bool {
-        roll.missing || roll.stage == .attention
+        roll.missing || roll.stage == .attention || (roll.hasCopy && !roll.wholeCardVerified)
     }
 
     var body: some View {
@@ -88,7 +93,7 @@ private struct RollCallView: View {
                     book.selectedRoll = nil
                     unresolvedOnly = false
                 })) {
-                    ForEach(groups, id: \.self) { Text($0).tag($0) }
+                    ForEach(groups, id: \.self) { Text($0.title).tag($0) }
                 }
                 .labelsHidden().frame(maxWidth: 340)
                 Spacer()
@@ -101,7 +106,8 @@ private struct RollCallView: View {
             HStack(spacing: 24) {
                 total("Rolls", all.count)
                 total("Missing", all.filter(\.missing).count, warning: true)
-                total("Verified", all.filter(\.hasCopy).count)
+                total("Whole cards", all.filter(\.wholeCardVerified).count)
+                total("Partial", all.filter { $0.hasCopy && !$0.wholeCardVerified }.count, warning: true)
                 total("Check copy", all.filter { $0.stage == .attention }.count, warning: true)
                 total("Handed off", all.filter(\.isDelivered).count)
                 Spacer()
@@ -139,6 +145,11 @@ private struct RollCallView: View {
         .sheet(isPresented: $adding) { ExpectedRollSheet(book: book, context: current) }
         .onAppear { followSelection() }
         .onChange(of: book.selectedRoll) { _, _ in followSelection() }
+        .onChange(of: currentGroup) { _, _ in
+            filter = nil
+            book.selectedRoll = nil
+            unresolvedOnly = false
+        }
     }
 
     private func rollList(_ all: [DayRoll], hasIssues: Bool) -> some View {
@@ -147,7 +158,7 @@ private struct RollCallView: View {
                 let items = all.filter { $0.department == dept }
                 let visible = unresolvedOnly ? items.filter(isIssue) : items
                 if !visible.isEmpty {
-                    Section("\(dept) · \(items.filter(\.hasCopy).count) of \(items.count) verified") {
+                    Section("\(dept) · \(items.filter(\.wholeCardVerified).count) of \(items.count) whole cards verified") {
                         ForEach(visible) { roll in rollRow(roll) }
                     }
                 }
@@ -156,7 +167,7 @@ private struct RollCallView: View {
         .listStyle(.inset)
         .overlay {
             if unresolvedOnly && !hasIssues {
-                Text("No missing or damaged rolls.").foregroundStyle(.secondary)
+                Text("No missing, partial or damaged rolls.").foregroundStyle(.secondary)
             }
         }
         .frame(minWidth: 270, idealWidth: 350, maxWidth: 550)
@@ -165,11 +176,11 @@ private struct RollCallView: View {
     private func rollRow(_ roll: DayRoll) -> some View {
         HStack {
             Image(systemName: roll.missing ? "circle.dashed"
-                  : roll.hasCopy ? "checkmark.circle" : "circle.dotted")
+                  : roll.wholeCardVerified ? "checkmark.circle" : "circle.dotted")
             Text(roll.label).font(.body.monospaced().weight(.medium))
                 .lineLimit(1).truncationMode(.middle)
             Spacer()
-            Text(roll.stage.rawValue).font(.callout)
+            Text(roll.status).font(.callout)
             if isIssue(roll) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(Semantics.warningText)
@@ -181,7 +192,7 @@ private struct RollCallView: View {
 
     private func followSelection() {
         guard let roll = book.data.rolls.first(where: { $0.id == book.selectedRoll }) else { return }
-        let value = key(roll.day, roll.project)
+        let value = RollGroup(day: roll.day, project: roll.project)
         if value != group { filter = value == currentGroup ? nil : value }
         if roll.hasCopy { unresolvedOnly = false }
     }
@@ -203,7 +214,7 @@ private struct RollCallView: View {
         panel.message = "Includes copy locations, review names, handoff notes and the roll log."
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            try ShootBook.csv(rows).write(to: url, atomically: true, encoding: .utf8)
+            try book.csv(rows).write(to: url, atomically: true, encoding: .utf8)
             exportError = nil
         } catch { exportError = error.localizedDescription }
     }
@@ -268,7 +279,7 @@ private struct RollDetail: View {
                 HStack {
                     Text(roll.label).font(.title2.monospaced().weight(.semibold)).textSelection(.enabled)
                     Spacer()
-                    Text(roll.stage.rawValue).foregroundStyle(.secondary)
+                    Text(roll.status).foregroundStyle(.secondary)
                 }
                 if let job {
                     RollDecision(job: job)
@@ -278,22 +289,18 @@ private struct RollDetail: View {
                 }
                 if !roll.destinations.isEmpty {
                     let driveUnit = roll.copies == 1 ? "drive" : "drives"
-                    Text("\(roll.copies) independent \(driveUnit) · \(ByteCountFormatter.string(fromByteCount: roll.bytes, countStyle: .file))")
+                    Text("\(roll.copies) independent \(driveUnit) verified · \(ByteCountFormatter.string(fromByteCount: roll.bytes, countStyle: .file))")
                         .font(.headline)
-                    ForEach(roll.destinations, id: \.self) { base in
-                        let root = (base as NSString).appendingPathComponent(roll.label)
+                    ForEach(roll.copyFolders, id: \.self) { root in
                         Button {
                             book.verifyPath = root
                             book.section = .verify
                         } label: {
                             Label(volumeRelativePath(root), systemImage: "externaldrive")
-                                .lineLimit(2).truncationMode(.middle)
-                        }.buttonStyle(.link).help("Verify this copy")
+                                .lineLimit(1).truncationMode(.middle)
+                        }.buttonStyle(.link).help("Verify \(root)")
                     }
-                    Button("Browse clips and run QC…") {
-                        book.clipRun = roll.runID
-                        book.section = .clips
-                    }
+                    Button("Browse clips and run QC…") { book.showClips(roll) }
                 }
                 Divider()
                 if roll.stage == .expected {
@@ -309,7 +316,9 @@ private struct RollDetail: View {
                     TextField("Name of recipient", text: $recipient)
                     HStack {
                         if roll.stage == .verified {
-                            Button("Log drive handoff") { advance(.handedOff, "Drive handed off to \(recipientName)") }
+                            Button(roll.wholeCardVerified ? "Log drive handoff" : "Log partial handoff") {
+                                advance(.handedOff, "\(roll.scope?.title ?? "Copy") handed off to \(recipientName)")
+                            }
                         }
                         Button("Log card return") {
                             if canReturn { advance(.returned, "Card returned to \(recipientName)") }
@@ -371,7 +380,10 @@ private struct RollDecision: View {
                 Label(job.restoredFromJournal ? "Historical check" : "Keep the card",
                       systemImage: "lock.fill").foregroundStyle(Semantics.warningText).font(.headline)
                 if let why = job.destinationAuthorityWithdrawn { Text(why) }
-                ForEach(job.wipeBlockers.filter { !$0.hasPrefix("Pending approval:") }, id: \.self) { blocker in
+                ForEach(job.wipeBlockers.filter { reason in
+                    !reason.hasPrefix("Pending approval:") &&
+                        !(job.isFolderOffload && Job.isRoutineWipeBlocker(reason) && !reason.hasPrefix("selected folder:"))
+                }, id: \.self) { blocker in
                     Text(Job.plainWipeBlocker(blocker)).font(.callout)
                 }
                 if job.verdict == .failed || job.verdict == .unverified {
@@ -384,7 +396,13 @@ private struct RollDecision: View {
             ForEach(job.approvals, id: \.kind) { item in
                 Label("\(item.kind.title) · \(item.reviewer)", systemImage: "checkmark.circle")
             }
-            if job.awaitingApproval {
+            if job.launchPlanSnapshot?.shoot?.rulesUnavailable == true {
+                Text("Project rules were unavailable at launch. Offload the card again after restoring Shoot Day.")
+                    .foregroundStyle(Semantics.warningText)
+            } else if job.restoredFromJournal && !job.pendingApprovals.isEmpty {
+                Text("This transfer ended with approvals pending. Run the offload again to check the card and copies before signing off.")
+                    .foregroundStyle(Semantics.warningText)
+            } else if job.awaitingApproval {
                 if let message = model.approvalRefusal(job) {
                     Text(message).foregroundStyle(Semantics.warningText)
                 } else {

@@ -12,9 +12,9 @@ struct AuditRow: Identifiable {
                       ("Missing", summary.missingCount, summary.missing),
                       ("Unrecorded", summary.newCount, summary.new),
                       ("Unreadable", summary.unverifiableCount, summary.unverifiable),
-                      ("History", summary.chainProblemsCount, summary.chainProblems)]
+                      ("Checksum list", summary.chainProblemsCount, summary.chainProblems)]
         return groups.flatMap { label, count, paths in
-            paths.map { "\(label) · \($0)" } + (count > paths.count ? ["\(count - paths.count) more"] : [])
+            paths.map { "\(label) · \($0)" } + (count > paths.count ? ["\(label) · \(count - paths.count) more"] : [])
         }
     }
 }
@@ -62,7 +62,7 @@ final class DriveAudit: ObservableObject {
             switch event {
             case "progress":
                 guard let index = item["index"] as? Int, let total = item["total"] as? Int else { throw invalid }
-                task.detail = "\(index) of \(total)  ·  \(path)"
+                task.detail = "\(index) of \(total) · \(path)"
             case "roll":
                 guard let summary = item["summary"] as? [String: Any],
                       path.hasPrefix("/"), media.contains(where: { path == $0 || path.hasPrefix($0 + "/") })
@@ -80,14 +80,19 @@ final class DriveAudit: ObservableObject {
                 if let repaired = item["repaired"] as? Int, let repair {
                     guard repaired > 0, rows.first(where: { $0.path == repair.path })?.summary.isClean == true
                     else { throw invalid }
-                    result = "Restored \(repaired) files and verified the roll. Check the drive again before handoff."
+                    let unit = repaired == 1 ? "file" : "files"
+                    result = "Restored \(repaired) \(unit) and verified the roll. Check the drive again before handoff."
                 } else {
                     guard total == rows.count, failed == rows.filter({ !$0.summary.isClean }).count,
                           let issues = item["problems"] as? [String], let skipped = item["skipped"] as? Int
                     else { throw invalid }
                     problems = issues
-                    if skipped > issues.count { problems.append("\(skipped - issues.count) more folders need review.") }
-                    result = "\(total - failed) of \(total) rolls verified" + (skipped > 0 ? " · Scan incomplete" : "")
+                    if skipped > issues.count {
+                        let remaining = skipped - issues.count
+                        problems.append("\(remaining) more \(remaining == 1 ? "folder needs" : "folders need") review.")
+                    }
+                    let unit = total == 1 ? "roll" : "rolls"
+                    result = "\(total - failed) of \(total) \(unit) verified" + (skipped > 0 ? " · Scan incomplete" : "")
                 }
                 complete = true
             default: throw invalid
@@ -120,10 +125,10 @@ struct DriveAuditView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Verify and repair").font(.title2.weight(.semibold))
-            Text("Check the recorded files in every ASC MHL roll on a drive or in a project folder. A later check can put a card on hold. It can’t authorize clearing one.")
+            Text("Check every verified roll on a drive or in a project folder against its saved checksums. A later check can put a card on hold. It never clears a card for reuse.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
-                Button("Choose Folder or Drive…") {
+                Button("Choose folder or drive…") {
                     if let path = selectProductionFolder("Choose a roll, project or drive", prompt: "Choose") {
                         audit.select(path)
                     }
@@ -134,12 +139,12 @@ struct DriveAuditView: View {
                     ProgressView().controlSize(.small)
                     Button(task.stopping ? "Stopping…" : "Stop") { task.stop() }.disabled(task.stopping)
                 } else {
-                    Button("Run Check") { audit.run(model) }
+                    Button("Run check") { audit.run(model) }
                         .disabled(audit.folder == nil).buttonStyle(.borderedProminent)
                 }
             }
             if task.running {
-                Text(task.detail.isEmpty ? "Reading checksum histories…" : task.detail)
+                Text(task.detail.isEmpty ? "Reading saved checksums…" : task.detail)
                     .lineLimit(1).truncationMode(.middle).monospacedDigit()
             }
             if let status = audit.result { Text(status).font(.headline) }
@@ -152,11 +157,14 @@ struct DriveAuditView: View {
                 List(audit.rows, selection: $selection) { row in
                     HStack {
                         Image(systemName: row.summary.isClean ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                            .foregroundStyle(row.summary.isClean ? Color.green : Semantics.dangerText)
+                            .foregroundStyle(row.summary.isClean ? Semantics.successText : Semantics.dangerText)
                         VStack(alignment: .leading, spacing: 4) {
                             Text((row.path as NSString).lastPathComponent).font(.headline)
                             Text(row.path).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
-                            Text("\(row.summary.passed) matched · \(row.summary.issueCount) issues").font(.caption)
+                            Text(row.summary.issueCount == 0
+                                 ? "\(row.summary.passed) matched"
+                                 : "\(row.summary.passed) matched · \(row.summary.issueCount) \(row.summary.issueCount == 1 ? "issue" : "issues")")
+                                .font(.caption)
                         }
                     }.tag(row.path).padding(.vertical, 4)
                 }.frame(minWidth: 260)
@@ -171,18 +179,21 @@ struct DriveAuditView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                             }
                             if row.confirmation != nil {
-                                Button("Repair from Another Copy…") {
-                                    if let source = selectProductionFolder("Choose a good backup of this roll", prompt: "Use This Copy") {
+                                Button("Repair from another copy…") {
+                                    if let source = selectProductionFolder("Choose a good backup of this roll", prompt: "Use this copy") {
                                         donor = source
                                         pending = row
                                     }
                                 }.disabled(task.running)
                             } else {
-                                Text("Resolve any history errors, unreadable paths or extra files, then run the check again.")
+                                Text("Resolve any checksum list errors, unreadable paths or extra files, then run the check again.")
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        if !row.summary.fNocache { Text("Cache bypass unconfirmed.").font(.caption) }
+                        if !row.summary.fNocache {
+                            Text("Some reads may have come from memory.")
+                                .font(.caption).foregroundStyle(Semantics.warningText)
+                        }
                     } else {
                         Text("Select a roll to see its checksum results.").foregroundStyle(.secondary)
                     }
@@ -202,10 +213,12 @@ struct DriveAuditView: View {
             if selected == nil { selection = audit.rows.first?.path }
         }
         .alert(item: $pending) { row in
-            Alert(title: Text("Restore \(row.summary.failedCount + row.summary.missingCount) files?"),
-                  message: Text("Target\n\(row.path)\n\nSource\n\(donor ?? "")\n\nDumptruck verifies the donor and stages replacements against the target’s original checksums. Displaced files stay in a separate recovery folder. Stopping can leave a partially repaired roll."),
-                  primaryButton: .default(Text("Verify and Repair")) { audit.run(model, repair: row, donor: donor) },
-                  secondaryButton: .cancel())
+            let count = row.summary.failedCount + row.summary.missingCount
+            return Alert(
+                title: Text("Restore \(count) \(count == 1 ? "file" : "files")?"),
+                message: Text("Target\n\(row.path)\n\nSource\n\(donor ?? "")\n\nDumptruck verifies the backup copy and checks each replacement against the target’s original checksums. Replaced files are moved to a separate recovery folder. Stopping early can leave a partially repaired roll."),
+                primaryButton: .default(Text("Verify and repair")) { audit.run(model, repair: row, donor: donor) },
+                secondaryButton: .cancel())
         }
     }
 

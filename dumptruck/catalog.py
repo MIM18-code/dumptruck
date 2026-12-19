@@ -65,10 +65,17 @@ def _metadata(probe):
     out = {}
     for field in ("timecode", "duration_s", "container", "video", "audio"):
         value = probe.get(field)
-        if isinstance(value, dict):
+        if field in ("video", "audio"):
+            if not isinstance(value, dict):
+                continue
             value = {k: v for k, v in value.items() if k in
                      ("codec", "width", "height", "fps", "sample_rate", "channels", "bits")
                      and isinstance(v, (int, float, str))}
+        elif field == "duration_s":
+            if not isinstance(value, (int, float)):
+                continue
+        elif not isinstance(value, str):
+            continue
         if isinstance(value, str):
             value = value[:256]
         if isinstance(value, (int, float, str, dict)):
@@ -165,7 +172,7 @@ def facts(probe):
     seconds = probe.get("duration_s")
     if isinstance(seconds, (float, int)) and math.isfinite(seconds) and seconds > 0:
         parts.append(f"{seconds:.2f} s")
-    return "   /   ".join(parts)[:1024]
+    return " / ".join(parts)[:1024]
 
 
 def summary(row):
@@ -180,7 +187,7 @@ def search(db, query="", run="", flagged=False, offset=0, issues=False):
     conditions, values = [], []
     if query.strip():
         term = query.strip().casefold()
-        conditions.append("(instr(c.search,?) OR instr(lower(r.notes),?) OR instr(r.probe,?))")
+        conditions.append("(instr(c.search,?) OR instr(lower(r.notes),?) OR instr(lower(r.probe),?))")
         values.extend([term, term, term])
     if run:
         conditions.append("c.run=?")
@@ -197,7 +204,7 @@ def search(db, query="", run="", flagged=False, offset=0, issues=False):
     return dict(total=total, pageSize=PAGE_SIZE, rows=[summary(row) for row in rows])
 
 
-def copies(db, row):
+def copies(db, row, *, path=None):
     matches = db.execute("""
         SELECT k.root,k.path,k.state,c.run,c.secondary FROM copies k JOIN clips c ON c.id=k.id
         WHERE c.id=? OR (c.digest=? AND c.bytes=? AND c.digest <> '')
@@ -205,12 +212,14 @@ def copies(db, row):
     """, (row["id"], row["digest"], row["bytes"], row["id"]))
     seen = set()
     for loc in matches:
-        path = loc["path"]
-        if path in seen:
+        if path is not None and loc["path"] != path:
             continue
-        seen.add(path)
-        connected = (os.path.isfile(path) and not os.path.islink(path)
-                     and os.path.realpath(path) == path)
+        candidate = loc["path"]
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        connected = (os.path.isfile(candidate) and not os.path.islink(candidate)
+                     and os.path.realpath(candidate) == candidate)
         yield {**dict(loc), "online": connected, "secondary": bool(loc["secondary"])}
 
 

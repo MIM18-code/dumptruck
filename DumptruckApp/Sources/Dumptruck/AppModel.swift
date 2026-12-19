@@ -638,6 +638,7 @@ final class AppModel: ObservableObject {
                     let path = URL(fileURLWithPath: mountedPath).standardizedFileURL.path
                     let remembered = IngestPresetStore.shared.lastDestinations?.destinationAnchors ?? []
                     if !remembered.contains(where: { pathIsAtOrInsideLexically($0, root: path) }),
+                       !self.shootBook.expectsBackupVolume(path),
                        self.assignmentBlockedReason(path, as: .source) == nil {
                         self.setSource(path)
                     }
@@ -712,7 +713,7 @@ final class AppModel: ObservableObject {
     /// carry the newest fact about the copy, and revoke SAFE TO WIPE when the
     /// check found damage (Codex desktop QA 2026-09-15, DT-QA-04).
     func recordLaterVerification(folder: String, summary: ExistingVerificationSummary,
-                                 date: Date = Date()) {
+                                 date: Date = Date(), runID: UUID? = nil) {
         let target = URL(fileURLWithPath: folder).standardizedFileURL.path
         let targetID = Self.fileID(target)
         func result(for lane: String) -> LaterVerification {
@@ -724,6 +725,7 @@ final class AppModel: ObservableObject {
         }
         var touched = false
         for job in jobs where !job.isRunning {
+            if let runID, job.runID != runID { continue }
             // Card folders only. Checking a destination's parent folder (a
             // `Raws` holding many cards) used to match every job there and
             // record a custody failure the journal refuses to store. A card
@@ -3392,6 +3394,7 @@ final class AppModel: ObservableObject {
         job.fullyVerified = interrupted ? false : record.fullyVerified
         job.safeToWipe = interrupted ? false : record.safeToWipe
         job.approvals = record.approvals ?? []
+        job.transferScope = record.transferScope
         job.physicalDevices = record.physicalDevices
         job.copiesOnSourceDisk = record.copiesOnSourceDisk ?? 0
         job.mediaFlushConfirmed = record.mediaFlushConfirmed
@@ -4404,7 +4407,9 @@ final class AppModel: ObservableObject {
         if !d.bool(forKey: Pref.sourceReread) {
             args.append("--no-source-verify")
         }
-        if d.bool(forKey: Pref.reverifyExisting) { args.append("--reverify-existing") }
+        if d.bool(forKey: Pref.reverifyExisting) || shootBook.settings(shoot.project).secondary != nil {
+            args.append("--reverify-existing")
+        }
         if let extras = d.string(forKey: Pref.extraHashes), !extras.isEmpty {
             args += ["--hash", extras]
         }
@@ -5624,6 +5629,7 @@ final class AppModel: ObservableObject {
                 return false
             }
             job.physicalDevices = obj["distinct_physical_devices"] as? Int ?? 0
+            job.transferScope = (obj["source_scope"] as? String).flatMap(TransferScope.init(rawValue:))
             job.copiesOnSourceDisk = obj["copies_on_source_disk"] as? Int ?? 0
             if let context = job.launchPlanSnapshot?.shoot {
                 let policy = context.rules

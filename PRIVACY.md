@@ -6,6 +6,21 @@ identifiers, and media thumbnails or metadata. Destination copies and exported
 reports may disclose these details to anyone who receives them. Local job
 history and settings also retain information about jobs and selected paths.
 
+Shoot Day keeps project rules, expected cards, reviewer and recipient names,
+handoff notes and archive requests in a local file named `shoot-days.json`
+beside the job journal. The local clip index, `clips.sqlite3`, stores receipt
+metadata, recorded locations, take flags, notes and technical QC results.
+It retains this information while drives are disconnected and after older
+jobs leave the recent history list. Clip playback and QC use local tools.
+The index contains no video or audio files.
+
+Exporting a roll call CSV includes reviewer names and handoff notes. An
+automatic backup writes media, checksums and a receipt to the folder you
+choose, which may be on a shared drive. Turning off automatic backups leaves
+previously queued requests in place. Cancel those requests separately.
+When repairing a copy, Dumptruck keeps displaced media in a recovery folder
+outside the outermost roll on the same volume.
+
 When automatic checks are on, Dumptruck asks GitHub for the list of releases
 at most once a day. You can also check from the Dumptruck menu. GitHub sees
 your connection's IP address. Dumptruck sets the User-Agent header to its

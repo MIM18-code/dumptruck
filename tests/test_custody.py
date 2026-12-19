@@ -95,6 +95,53 @@ class Cards(unittest.TestCase):
         self.assertFalse((self.c / "A/B001/SECOND/take.wav").exists())
         self.assertFalse((self.c / "A/ascmhl").exists())
 
+    def test_camera_mismatch_is_saved_separately_and_never_resealed(self):
+        self.copy()
+        camera = self.a / "A001"
+        clip = camera / "FIRST/take.wav"
+        self.change(clip)
+        old = self.d / "Rescue/FIRST/take.wav"
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b"existing good version")
+        with patch.object(engine, "_is_volume_root", return_value=True):
+            for _ in range(2):
+                result = self.copy(camera, [self.c, self.d], label="Rescue")
+                self.assertFalse(result.fully_verified)
+                self.assertFalse(result.attestation()["safe_to_wipe_source"])
+                self.assertTrue(result.attestation()["incoming_failed"])
+                failed = next(f for f in result.files if f.rel_path == "FIRST/take.wav")
+                self.assertEqual(failed.outcome(), "failed")
+                self.assertTrue(all(v == "failed" for v in failed.dest_status.values()))
+        self.assertFalse((self.c / "Rescue/FIRST/take.wav").exists())
+        self.assertEqual(old.read_bytes(), b"existing good version")
+        for drive in (self.c, self.d):
+            target = drive / "Rescue"
+            saved, = (target / "FIRST").glob("*.mismatch")
+            self.assertEqual(saved.read_bytes(), clip.read_bytes())
+            self.assertEqual((target / "SECOND/take.wav").read_bytes(), (camera / "SECOND/take.wav").read_bytes())
+            problems, records, _ = mhl.load_validated_history_bound(str(target))
+            self.assertFalse(problems)
+            self.assertIn("SECOND/take.wav", records)
+            self.assertFalse(any(path.startswith("FIRST/") for path in records))
+            self.command("verify", target, success=False)
+
+    def test_unreadable_camera_history_keeps_readable_footage_without_new_seal(self):
+        self.copy()
+        camera = self.a / "A001"
+        (camera / "ascmhl/ascmhl_chain.xml").unlink()
+        (camera / "FIRST/last.wav").write_bytes(b"recorded after the last manifest")
+        with patch.object(engine, "_is_volume_root", return_value=True):
+            result = self.copy(camera, [self.c, self.d], label="Rescue")
+        self.assertFalse(result.ok)
+        self.assertTrue(result.attestation()["incoming_failed"])
+        self.assertFalse(result.attestation()["safe_to_wipe_source"])
+        self.assertFalse(result.manifests)
+        for drive in (self.c, self.d):
+            self.assertEqual((drive / "Rescue/FIRST/last.wav").read_bytes(),
+                             (camera / "FIRST/last.wav").read_bytes())
+            self.assertTrue((drive / "Rescue/ascmhl_camera").is_dir())
+            self.assertFalse((drive / "Rescue/ascmhl").exists())
+
     def test_selected_takes_inherit_the_roll_history(self):
         self.copy()
         roll = self.a / "A001"
@@ -134,6 +181,22 @@ class Cards(unittest.TestCase):
         self.assertTrue(target.with_name("take_2.wav").exists())
         self.assertFalse(result.attestation()["safe_to_wipe_source"])
         self.assertEqual(result.attestation()["distinct_physical_devices"], 1)
+
+    def test_midday_redump_keeps_both_intact_camera_index_versions(self):
+        index = self.card / "MEDIAPRO.XML"
+        index.write_bytes(b"morning")
+        with patch.object(engine, "_is_volume_root", return_value=True):
+            self.assertTrue(self.copy().attestation()["safe_to_wipe_source"])
+            index.write_bytes(b"morning and afternoon")
+            (self.card / "SECOND/new.wav").write_bytes(b"last take")
+            result = self.copy(reverify_existing=True)
+        att = result.attestation()
+        self.assertEqual(att["damaged_destinations"], 0)
+        self.assertTrue(att["safe_to_wipe_source"], att)
+        for drive in (self.a, self.b):
+            self.assertEqual((drive / "A001/MEDIAPRO.XML").read_bytes(), b"morning")
+            self.assertEqual((drive / "A001/MEDIAPRO_2.XML").read_bytes(), index.read_bytes())
+            self.audit(drive, success=True)
 
     def test_read_only_verification_and_missing_manifest(self):
         self.copy()
@@ -230,6 +293,18 @@ class Cards(unittest.TestCase):
         self.repair(target, self.b / "A001", data["confirmation"])
         self.assertTrue((target / "FIRST/take_2.wav").is_file())
         self.audit(target, success=True)
+
+    def test_repair_inside_shuttle_keeps_enclosing_roll_clean(self):
+        self.copy()
+        self.copy(self.a, [self.c, self.d], label="Shuttle")
+        target = self.c / "Shuttle/A001"
+        self.change(target / "FIRST/take.wav")
+        data, = self.audit(target)
+        recovered = self.repair(target, self.d / "Shuttle/A001", data["confirmation"])
+        self.assertEqual(Path(recovered).parent, self.c)
+        self.assertEqual(len(self.audit(self.c, success=True)), 2)
+        result = self.copy(self.c / "Shuttle", [self.b], label="Roundtrip")
+        self.assertTrue(result.fully_verified, result.errors)
 
     def test_repair_rejects_changed_damage_and_unrelated_donor(self):
         self.copy()

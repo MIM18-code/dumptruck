@@ -31,8 +31,8 @@ struct HelpGuideView: View {
                     on the left. Only a whole card can earn SAFE TO CLEAR.
 
                     2.  Choose Destination under each backup drive. One drive \
-                    works. Clearing the card requires at least two independent \
-                    backups. Two folders or partitions on one disk count as \
+                    works. Clearing the card requires two or three independent \
+                    backups, depending on the project. Two partitions count as \
                     at most one. A copy on the source disk counts as zero.
 
                     A network share (a NAS over SMB, for example) counts as \
@@ -65,8 +65,8 @@ struct HelpGuideView: View {
                     Leave the card and backup drives connected.
 
                     VERIFIED · SAFE TO CLEAR applies to the whole card as it \
-                    was copied. Dumptruck confirmed at least two independent \
-                    backups and all required checks passed. Adding footage or \
+                    was copied. Dumptruck confirmed the required independent \
+                    backups, checks and approvals. Adding footage or \
                     changing files means you need a new offload. History shows \
                     the result at the time of each job.
 
@@ -134,6 +134,38 @@ struct HelpGuideView: View {
                     used on every destination.
                     """)
 
+                    section("Shoot Day", """
+                    Set your project in Settings > Organize. Open Shoot Day \
+                    with Shift-Command-D. Use Project settings to choose two \
+                    or three independent drives and any required approvals. \
+                    For a night shoot, set the date before the first offload.
+
+                    Enter the expected camera and sound rolls in Roll call. \
+                    Use the same labels on the workbench. Mark arrivals and \
+                    record the names of the people who take the backups.
+
+                    Keep the card and backup drives connected while recording \
+                    QC or editorial approval. A reviewer can resolve only \
+                    their own step. A failed check still holds the card. \
+                    If you quit with approvals pending, offload the card \
+                    again after reopening to start a fresh review. \
+                    The receipt shows the original transfer result. Export \
+                    the roll call CSV to deliver later approvals and handoffs.
+                    """)
+
+                    section("Reviewing picture and sound", """
+                    Clips searches local receipts across all shoot days. \
+                    Choose a mounted copy for playback. Flag a take and save \
+                    your notes, or check a clip or roll against its receipt.
+
+                    Technical QC scans supported audio and video for decode \
+                    errors, timing gaps and changes in format or frame rate. \
+                    Roll checks also look for missing numbered segments. \
+                    Review any issues and check unsupported formats with the \
+                    camera software. Confirm picture and sound yourself \
+                    before recording QC approval.
+                    """)
+
                     section("Verifying old copies", """
                     Use Verify Old Copies (the shield in the toolbar) to check \
                     a backup against its saved checksums. Keep the folder idle \
@@ -142,6 +174,23 @@ struct HelpGuideView: View {
 
                     View checksums opens Checksums and reports. It shows the \
                     results from the offload without reading the files again.
+
+                    Verify and repair finds ASC MHL rolls in a project folder \
+                    or mounted drive. To restore missing or damaged files, \
+                    select a roll and choose Repair from another copy. \
+                    Dumptruck checks the donor and each replacement against \
+                    the recorded originals. Displaced files stay in a recovery \
+                    folder outside the outermost roll. Leave room for the new \
+                    files and check the entire roll after any interruption.
+                    """)
+
+                    section("Secondary backups", """
+                    In Shoot Day > Backup queue, choose an archive folder on \
+                    another drive or a mounted share. New verified rolls wait \
+                    for the saved drives and an idle queue. Leave Dumptruck \
+                    open. A secondary copy does not release the card. Turn \
+                    off automatic backups to stop adding jobs. Cancel existing \
+                    requests individually.
                     """)
 
                     section("Ejecting drives and cards", """

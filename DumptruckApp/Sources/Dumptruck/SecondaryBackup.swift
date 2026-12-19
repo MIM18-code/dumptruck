@@ -7,6 +7,19 @@ extension BackupRequest {
 }
 
 extension ShootBook {
+    /// A returning archive or queued source should wake the backup queue,
+    /// even when automatic card detection is on.
+    func expectsBackupVolume(_ mount: String) -> Bool {
+        func onVolume(_ location: BackupLocation) -> Bool {
+            pathIsAtOrInsideLexically(location.path, root: mount)
+        }
+        return data.profiles.values.contains { $0.secondary.map(onVolume) == true }
+            || data.backups.contains { request in
+                (request.state == .waiting || request.state == .running)
+                    && (onVolume(request.source) || onVolume(request.destination))
+            }
+    }
+
     @discardableResult
     func changeBackup(_ id: UUID, _ edit: (inout BackupRequest) -> Void) -> Bool {
         save { ledger in
@@ -65,18 +78,25 @@ extension AppModel {
         guard !shootBook.data.backups.contains(where: {
             $0.context.parentRun == run && $0.destination == destination && $0.state != .cancelled
         }) else { return "A backup of this roll is already listed for that folder." }
-        guard let source = roll.destinations.compactMap({ base in
-            BackupLocation(path: (base as NSString).appendingPathComponent(roll.label))
-        }).first(where: { !pathsOverlap($0.path, destination.path) }) else {
+        guard let source = roll.copyFolders.compactMap({ BackupLocation(path: $0) })
+            .first(where: { !pathsOverlap($0.path, destination.path) }) else {
             return "Connect a verified copy and choose a separate archive folder."
         }
-        guard let job = jobs.first(where: { $0.runID == run }),
-              !pathsOverlap(destination.path, job.sourcePath), !job.hasCustodyFailure,
-              !job.verifiedNeedsAttention, job.fullyVerified, !job.safeWithdrawnByCopyChange else {
-            return "This transfer has no current copy record. Verify the source before scheduling a backup."
+        // The recent job list is bounded. A retained roll can outlive its
+        // job. The engine still requires that run's original receipt and
+        // compares every file with it before accepting an archive.
+        let job = jobs.first(where: { $0.runID == run })
+        if let job, job.hasCustodyFailure || job.verifiedNeedsAttention
+            || !job.fullyVerified || job.safeWithdrawnByCopyChange {
+            return "This transfer has no current verified record. Verify the copy before scheduling a backup."
+        }
+        guard let original = job?.sourcePath ?? roll.sourcePath, !original.isEmpty,
+              !pathsOverlap(destination.path, original) else {
+            return "Choose a folder on a different drive from the original source."
         }
         let context = ShootContext(project: roll.project, day: roll.day, rules: ClearanceRules(), parentRun: run)
-        let request = BackupRequest(context: context, label: roll.label, source: source, destination: destination)
+        let request = BackupRequest(context: context, label: roll.label, source: source,
+                                    destination: destination, scope: roll.scope)
         guard shootBook.save({ $0.backups.insert(request, at: 0) }) else {
             return shootBook.error ?? "Could not save the backup request."
         }
@@ -126,13 +146,11 @@ extension AppModel {
               orphanRecoveryBlockedReason == nil, engineConfigurationError == nil,
               mediaTasks.isEmpty, !jobs.contains(where: \.isRunning),
               !shootBook.data.backups.contains(where: { $0.state == .running }) else { return }
+        let staged = (sourcePath.map { [$0] } ?? []) + batchStagingModel.candidates.map(\.path)
         for request in shootBook.data.backups.reversed() where request.state == .waiting {
             guard let plan = backupPlan(request) else { continue }
-            if let sourcePath, pathsOverlap(sourcePath, plan.src) || pathsOverlap(sourcePath, plan.rawRoots[0]) {
-                continue
-            }
-            if batchStagingModel.candidates.contains(where: {
-                pathsOverlap($0.path, plan.src) || pathsOverlap($0.path, plan.rawRoots[0])
+            if staged.contains(where: {
+                pathsOverlap($0, plan.src) || pathsOverlap($0, plan.rawRoots[0])
             }) { continue }
             let candidate = BatchSourceCandidate(path: plan.src)
             candidate.customLabel = request.label

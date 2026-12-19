@@ -411,6 +411,7 @@ def build_report(result, att, card_info, media_info, dataset=None, *, html=True)
         "runtime_seconds": max(0.0, float(result.finished_at - result.started_at)),
         "source": result.source,
         "destinations": result.destinations,
+        **({"retained_files": result.retained_files} if result.retained_files else {}),
         "verdict": verdict,
         "attestation": att,
         # The manifests that were ACTUALLY sealed — never assume both formats
@@ -603,7 +604,7 @@ def build_report(result, att, card_info, media_info, dataset=None, *, html=True)
 </table>
 
 <h2>Verification attestation</h2>
-<p>{_esc(result.project)} {_esc(result.shoot_day)} · {result.required_copies} independent copies required. Signed approvals are recorded separately in Shoot Day.</p>
+<p>{_esc(result.project)} {_esc(result.shoot_day)} · {result.required_copies} independent copies required. Approvals are recorded separately in Shoot Day.</p>
 <p>Incoming ASC MHL: {len(result.incoming.scopes)} roll(s), {len(result.incoming.expected)} file(s).{' Verification failed.' if result.incoming_failed else ''}</p>
 <table class="kv">
 <tr><td>Verification mode</td><td>{'full destination readback' if result.verify_mode == 'full'

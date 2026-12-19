@@ -64,5 +64,15 @@ def original_files(source, label, run):
                 raise ValueError("The original receipt does not verify this complete source.")
             files[name] = (item["size"], digest)
         if files and len(files) == receipt["files_total"]:
+            retained = receipt.get("retained_files", {})
+            if not isinstance(retained, dict) or not isinstance(retained.get(source, {}), dict):
+                raise ValueError("The prior file list in this receipt is invalid.")
+            for name, record in retained.get(source, {}).items():
+                hasher._validate_relative_path(name)
+                if (name in files or not isinstance(record, list) or len(record) != 2
+                        or type(record[0]) is not int or record[0] < 0
+                        or not isinstance(record[1], str) or len(record[1]) != 16):
+                    raise ValueError("A retained file has no usable original checksum.")
+                files[name] = tuple(record)
             return files
     raise ValueError("The local receipt for this transfer is unavailable. Keep the original copies.")

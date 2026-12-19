@@ -13,7 +13,7 @@ struct ClearanceRules: Codable, Hashable {
     }
 
     var summary: String {
-        (["\(copies) independent copies"] + approvals.map(\.title)).joined(separator: " + ")
+        (["\(copies) independent copies required"] + approvals.map(\.title)).joined(separator: " + ")
     }
 }
 
@@ -67,6 +67,18 @@ struct CardLogEntry: Codable, Hashable {
     let text: String
 }
 
+enum TransferScope: String, Codable {
+    case wholeCard = "whole_volume", folder, picks = "picked_files"
+
+    var title: String {
+        switch self {
+        case .wholeCard: "Whole card"
+        case .folder: "Folder only"
+        case .picks: "Selected files"
+        }
+    }
+}
+
 struct DayRoll: Identifiable, Codable, Hashable {
     enum Stage: String, Codable, CaseIterable {
         case expected = "Expected", received = "Received", copying = "Copying"
@@ -83,6 +95,9 @@ struct DayRoll: Identifiable, Codable, Hashable {
     var releaseRecorded = false
     var jobID: UUID?
     var runID: UUID?
+    var scope: TransferScope?
+    var sourcePath: String?
+    var volumeIDs: [String: String]?
     var bytes: Int64 = 0
     var copies = 0
     var destinations: [String] = []
@@ -98,7 +113,17 @@ struct DayRoll: Identifiable, Codable, Hashable {
     var missing: Bool { stage == .expected }
     var isDelivered: Bool { stage == .handedOff || stage == .returned }
     var hasCopy: Bool { stage == .verified || isDelivered }
-    var driveNames: String { destinations.map { volumeRelativePath($0) }.joined(separator: " · ") }
+    var wholeCardVerified: Bool { hasCopy && scope == .wholeCard }
+    var status: String {
+        if hasCopy && !wholeCardVerified {
+            let label = scope?.title ?? "Unknown scope"
+            return isDelivered ? "\(stage.rawValue) · \(label)" : label
+        }
+        return stage.rawValue
+    }
+    var copyFolders: [String] {
+        destinations.map { ($0 as NSString).appendingPathComponent(label) }
+    }
     var approvalSummary: String {
         approvals.map { "\($0.kind.title) by \($0.reviewer) at \($0.timestamp.ISO8601Format())" }
             .joined(separator: ", ")
@@ -150,6 +175,7 @@ struct BackupRequest: Identifiable, Codable, Hashable {
     var label: String
     var source: BackupLocation
     var destination: BackupLocation
+    var scope: TransferScope?
     var jobID: UUID?
     var state: State = .waiting
     var message = ""
@@ -169,7 +195,7 @@ final class ShootBook: ObservableObject {
             case .rolls: "list.clipboard"
             case .clips: "film.stack"
             case .verify: "checkmark.shield"
-            case .backups: "externaldrive.badge.clock"
+            case .backups: "externaldrive"
             case .rules: "slider.horizontal.3"
             }
         }
@@ -191,6 +217,13 @@ final class ShootBook: ObservableObject {
     @Published private(set) var data = Ledger()
     @Published private(set) var error: String?
     private var unreadable = false
+
+    var storageWarning: String? {
+        guard let error else { return nil }
+        let advice = unreadable ? "Restore the Shoot Day file and reopen Dumptruck."
+                                : "Retry the change in Shoot Day."
+        return "\(error) \(advice) New offloads can copy, but can’t release a card."
+    }
 
     init(url: URL) {
         self.url = url
@@ -287,6 +320,16 @@ final class ShootBook: ObservableObject {
         let retainDelivery = row.isDelivered && stage == .verified && row.runID == job.runID
         row.jobID = job.id
         row.runID = job.runID
+        row.sourcePath = job.sourcePath
+        row.scope = job.transferScope
+        if let plan = job.launchPlanSnapshot {
+            var volumes: [String: String] = [:]
+            for (destination, id) in zip(job.destinations, plan.rootVolumeUUIDs) {
+                let root = URL(fileURLWithPath: destination).appendingPathComponent(job.label)
+                volumes[root.standardizedFileURL.path] = id
+            }
+            row.volumeIDs = volumes.isEmpty ? nil : volumes
+        }
         row.rules = context.rules
         row.approvals = job.approvals
         row.copies = job.physicalDevices
@@ -306,19 +349,30 @@ final class ShootBook: ObservableObject {
         }
     }
 
-    func show(_ job: Job, in target: Section) {
+    func showRoll(_ job: Job) {
         selectedRoll = data.rolls.first(where: { $0.runID == job.runID })?.id
-        clipRun = job.runID
-        section = target
+        section = .rolls
     }
 
-    static func csv(_ rows: [DayRoll]) -> String {
-        let header = ["Project", "Shoot day", "Department", "Roll", "Status", "Verified drives",
-                      "Bytes", "Destinations", "Release rules", "Approvals", "Notes", "Log"]
+    func showClips(_ roll: DayRoll) {
+        library.query = ""
+        library.filter = .all
+        clipRun = roll.runID
+        section = .clips
+    }
+
+    func csv(_ rows: [DayRoll]) -> String {
+        let header = ["Project", "Shoot day", "Department", "Roll", "Status", "Scope", "Transfer ID",
+                      "Independent drives", "Bytes", "Destinations", "Verified secondary backups",
+                      "Release rules", "Approvals", "Notes", "Log"]
+        let archives = Dictionary(grouping: data.backups.filter { $0.state == .done },
+                                  by: { $0.context.parentRun })
         let body = rows.map { row -> [String] in
             let log = row.log.map { "\($0.at.ISO8601Format()) \($0.by) \($0.text)" }.joined(separator: "\n")
-            return [row.project, row.day, row.department, row.label, row.stage.rawValue,
-                    String(row.copies), String(row.bytes), row.driveNames, row.rules?.summary ?? "",
+            let copies = archives[row.runID, default: []].map(\.roll).joined(separator: "\n")
+            return [row.project, row.day, row.department, row.label, row.stage.rawValue, row.scope?.title ?? "",
+                    row.runID?.uuidString ?? "", String(row.copies), String(row.bytes),
+                    row.copyFolders.joined(separator: "\n"), copies, row.rules?.summary ?? "",
                     row.approvalSummary, row.notes, log]
         }
         return "\u{feff}" + ([header] + body).map { fields in

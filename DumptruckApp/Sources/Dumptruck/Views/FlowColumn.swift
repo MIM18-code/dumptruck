@@ -1,6 +1,20 @@
 import QuickLook
 import SwiftUI
 
+private struct ShootDayStorageNotice: View {
+    @ObservedObject var book: ShootBook
+
+    var body: some View {
+        if let warning = book.storageWarning {
+            Label(warning, systemImage: "exclamationmark.triangle.fill")
+                .font(Typo.safety).foregroundStyle(Semantics.warningText)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14).padding(.vertical, 6)
+                .background(Semantics.warning.opacity(Semantics.wash))
+        }
+    }
+}
+
 /// Center column: the bench (staging) pinned on top, then job cards whose
 /// lanes run left-to-right — source side to destination side. Direction of
 /// travel is physical, on screen.
@@ -36,6 +50,7 @@ struct FlowColumn: View {
                 .padding(.horizontal, 14).padding(.vertical, 6)
                 .background(Semantics.danger.opacity(Semantics.wash))
             }
+            ShootDayStorageNotice(book: model.shootBook)
             if let notice = model.journalQuarantineNotice {
                 Label(notice, systemImage: "archivebox.fill")
                     .font(Typo.safety)
@@ -479,7 +494,7 @@ struct EmptyFlowState: View {
                         : staged == 1 ? "1 destination selected." : "\(staged) destinations selected.",
                      done: staged > 0)
                 step(3, "Check the card name and click Start Offload.")
-                Text("One drive works. Clearing a card requires two independent backups of the whole card.")
+                Text("One drive works. Clearing a card requires at least two independent backups of the whole card.")
                     .font(Typo.evidenceQuiet)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2094,6 +2109,10 @@ struct JobHeaderBand: View {
         }
         if job.trustedPrior > 0 { return "Keep the card. Earlier copies still need checking." }
         if job.isFolderOffload { return "Keep the card. This job covered only the selected folder." }
+        if job.launchPlanSnapshot?.shoot?.rules.copies == 3, job.physicalDevices < 3 {
+            return "Keep the card. This project requires three independent backups."
+        }
+        if job.awaitingApproval { return "Keep the card. Record the remaining approvals in Shoot Day." }
         if job.physicalDevices < 2 { return "Keep the card. Clearing it requires two independent backups." }
         return "Keep the card."
     }
@@ -2183,7 +2202,7 @@ struct JobHeaderBand: View {
                         .foregroundStyle(Semantics.successText)
                     if job.awaitingApproval {
                         Button("Review approvals…") {
-                            model.shootBook.show(job, in: .rolls)
+                            model.shootBook.showRoll(job)
                             openWindow(id: "shoot")
                         }
                     }
