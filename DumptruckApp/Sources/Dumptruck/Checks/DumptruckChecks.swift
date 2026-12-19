@@ -68,6 +68,6 @@ package enum DumptruckChecks {
         try await WebhookNotificationCheck.run()
         print("WebhookNotificationCheck: PASS")
 
-        print("All 19 check suites passed.")
+        print("All registered check suites passed.")
     }
 }

@@ -35,3 +35,4 @@ if [ "$passed" != "$declared" ]; then
   echo "run_checks.sh: $declared Check suites declared but $passed reported PASS. Register the new suite in DumptruckChecks.runAll." >&2
   exit 1
 fi
+echo "All $passed check suites passed."
