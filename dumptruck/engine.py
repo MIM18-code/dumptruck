@@ -2997,7 +2997,10 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                         # has the card file's exact size and date but other
                         # bytes, is damage, and the operator is told.
                         sealed = (history[cr].get(histkey) or {}).get("hashes", {}).get("xxh64")
-                        if sealed and sealed != existing:
+                        if ASCMHL_DIRNAME in entry.rel_path.casefold().split("/")[:-1]:
+                            damaged[cr] = ("is part of a different checksum history. "
+                                           "Choose a new shuttle label")
+                        elif sealed and sealed != existing:
                             damaged[cr] = ("no longer matches its own checksum record, "
                                            "so it is damaged")
                         elif cr in twins:
@@ -3238,6 +3241,10 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
             # replaced at any point before sealing completes. A post-return
             # stat here would already be too late — it could pin an impostor.
             result.history_binding_by_root[cr] = _hist_ident
+
+    # A numbered chain file would leave a nested roll unreadable. Check every
+    # drive before adding a new take or generation to any existing shuttle.
+    custody.check_shuttle_chains(source_fd, entries, root_fds)
 
     # Free-space preflight: refuse before the first byte, not at ENOSPC.
     # Files not there yet consume space, and so do files saved beside a

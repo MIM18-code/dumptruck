@@ -306,6 +306,24 @@ class Cards(unittest.TestCase):
         result = self.copy(self.c / "Shuttle", [self.b], label="Roundtrip")
         self.assertTrue(result.fully_verified, result.errors)
 
+    def test_repeat_shuttle_never_splits_a_nested_checksum_chain(self):
+        self.copy()
+        for _ in range(2):
+            same = self.copy(self.a, [self.c, self.d], label="Shuttle")
+            self.assertTrue(same.fully_verified, same.errors)
+        (self.card / "SECOND/new.wav").write_bytes(b"last take")
+        self.copy(reverify_existing=True)
+        with self.assertRaisesRegex(RuntimeError, "new shuttle label"):
+            self.copy(self.a, [self.c, self.d], label="Shuttle")
+        for drive in (self.c, self.d):
+            roll = drive / "Shuttle/A001"
+            self.assertFalse((roll / "SECOND/new.wav").exists())
+            self.assertFalse((roll / "ascmhl/ascmhl_chain_2.xml").exists())
+            self.audit(drive, success=True)
+        wrap = self.copy(self.a, [self.c, self.d], label="Wrap")
+        self.assertTrue(wrap.fully_verified, wrap.errors)
+        self.audit(self.c, success=True)
+
     def test_repair_rejects_changed_damage_and_unrelated_donor(self):
         self.copy()
         target = self.a / "A001"

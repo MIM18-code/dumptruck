@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import unicodedata
 
-from . import mhl
+from . import hasher, mhl
 
 _GENERATION = re.compile(r"^[0-9]{4,}_.*\.mhl$")
 _SIDECAR = re.compile(r"^.+_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}Z?(?:_[0-9]+)?\.mhl$")
@@ -14,6 +14,28 @@ _SIDECAR = re.compile(r"^.+_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}Z?(?:_[0-9]+)?\.m
 
 def key(path):
     return unicodedata.normalize("NFC", path)
+
+
+def check_shuttle_chains(source_fd, entries, destinations):
+    """An existing nested roll must keep its original, single chain file."""
+    for entry in entries:
+        path = entry.rel_path
+        if not path.casefold().endswith("/ascmhl/ascmhl_chain.xml"):
+            continue
+        incoming = None
+        for root, fd in destinations.items():
+            try:
+                existing = hasher.file_identity_at(fd, path)
+            except FileNotFoundError:
+                continue
+            if existing[2] == entry.size:
+                if incoming is None:
+                    incoming, _ = hasher.hash_file_at(source_fd, path, ["xxh64"])
+                current, _ = hasher.hash_file_at(fd, path, ["xxh64"])
+                if current == incoming:
+                    continue
+            raise RuntimeError(f"{root} already contains a different checksum history at {path}. "
+                               "Choose a new shuttle label to keep both rolls intact.")
 
 
 @dataclass

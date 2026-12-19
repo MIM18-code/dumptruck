@@ -74,6 +74,10 @@ The older version must still match its own checksum record. A damaged
 original or one with no prior record holds the card even if the newer
 numbered copy verifies.
 
+If a roll on a shuttle has a newer ASC MHL history than a previous copy,
+use a new shuttle label. Dumptruck checks the nested checksum lists before
+copying so both versions can verify independently.
+
 ## Install
 
 Download `Dumptruck-<version>-arm64.dmg` from the
