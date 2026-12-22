@@ -13,8 +13,9 @@ struct ConnectedShelf: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("focusJobs") private var focusJobs = false
     @State private var selection = Set<String>()
-    @State private var shelfWidth: CGFloat = 600
-    @State private var selectionAnchor: String?
+    /// Follows the Text Size setting, like the text in the rows.
+    @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 38
+        @State private var selectionAnchor: String?
     @State private var tileFrames: [String: CGRect] = [:]
     @State private var sectionTileFrames: [String: CGRect] = [:]
     @State private var shelfViewport: CGRect = .zero
@@ -94,7 +95,7 @@ struct ConnectedShelf: View {
             if !entries.isEmpty || somethingStaged, !focusJobs || coldOpen {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        RailSectionHeader(title: "Connected")
+                        RailSectionHeader(title: "Available drives and folders")
                         let dumped = model.dumpedCardVolumes
                         if !dumped.isEmpty {
                             // The pile at wrap: every card a settled job
@@ -143,19 +144,19 @@ struct ConnectedShelf: View {
                             Text("\(selection.count) selected")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
-                        if !entries.isEmpty {
-                            Text("Drag to select · ⌘/⇧ click")
-                                .font(.caption2).foregroundStyle(.tertiary)
+                        else if entries.count > 2 {
+                            Text("⌘-click to select several")
+                                .font(Typo.hint).foregroundStyle(.secondary)
+                                .help("Or drag across the margin, or ⇧-click for a range")
                         }
                     }
                     if entries.isEmpty {
                         RailDropSlot(title: "Everything connected is staged",
-                                     subtitle: "drop a card here to take it off a rail",
-                                     tint: Brand.amber)
+                                     subtitle: "Drop a card here to take it off a rail.")
                             .frame(maxWidth: .infinity)
                     } else {
                     ScrollView {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 240), spacing: 8)], spacing: 8) {
+                        LazyVStack(spacing: 0) {
                             ForEach(entries) { entry in
                                 ShelfTile(endpoint: entry.endpoint,
                                           canSource: entry.canSource,
@@ -197,7 +198,6 @@ struct ConnectedShelf: View {
                                     })
                             }
                         }
-                        .padding(8)
                         // Fill the visible shelf so the strip under the last
                         // row starts a marquee too.
                         .frame(maxWidth: .infinity, minHeight: shelfHeight(count: entries.count),
@@ -211,16 +211,14 @@ struct ConnectedShelf: View {
                     }
                     .frame(height: shelfHeight(count: entries.count))
                     .background(GeometryReader { geometry in
-                        Color.clear.preference(key: ConnectedShelfWidthKey.self, value: geometry.size.width)
-                            .preference(key: ConnectedShelfViewportKey.self,
-                                        value: geometry.frame(in: .named("ConnectedShelfSection")))
+                        Color.clear.preference(key: ConnectedShelfViewportKey.self,
+                                               value: geometry.frame(in: .named("ConnectedShelfSection")))
                     })
-                    .onPreferenceChange(ConnectedShelfWidthKey.self) { shelfWidth = $0 }
                     .onPreferenceChange(ConnectedShelfViewportKey.self) { shelfViewport = $0 }
                     }
 
                 }
-                .padding(.horizontal, 14).padding(.vertical, 10)
+                .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 12)
                 .coordinateSpace(name: "ConnectedShelfSection")
                 // The grid's own surface covers only the gaps between tiles.
                 // A sweep started from the header or the margins around the
@@ -294,10 +292,14 @@ struct ConnectedShelf: View {
         selectionAnchor = path
     }
 
+    /// Whole rows up to a cap, then half a row so the list visibly scrolls.
+    /// With nothing staged the drives are the point of the window, so they get
+    /// more of it.
     private func shelfHeight(count: Int) -> CGFloat {
-        let columns = max(1, Int((max(0, shelfWidth - 16) + 8) / 248))
-        let rows = max(1, (count + columns - 1) / columns)
-        return min(190, CGFloat(rows) * 84 + 24)
+        // Two or more jobs on the stage need the height more than the drives.
+        let jobs = model.jobs.lazy.filter { !$0.restoredFromJournal && !model.isDismissed($0) }.prefix(2).count
+        let cap = coldOpen ? 8 : jobs > 1 ? 2 : 4
+        return count > cap ? (CGFloat(cap) + 0.5) * rowHeight : CGFloat(count) * rowHeight
     }
 
     private func stage(_ path: String, as role: EndpointRole, entries: [ShelfEntry]) {
@@ -315,11 +317,6 @@ struct ConnectedShelf: View {
     }
 }
 
-private struct ConnectedShelfWidthKey: PreferenceKey {
-    static let defaultValue: CGFloat = 600
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
-}
-
 /// The visible shelf, in the section's space, so the header marquee only
 /// reaches tiles on screen.
 private struct ConnectedShelfViewportKey: PreferenceKey {
@@ -327,7 +324,7 @@ private struct ConnectedShelfViewportKey: PreferenceKey {
     static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
 }
 
-/// A drive or folder with staging buttons and a selection outline.
+/// One connected drive or folder: name, room, and what it can be used as.
 private struct ShelfTile: View {
     @EnvironmentObject var model: AppModel
     let endpoint: Endpoint
@@ -337,6 +334,7 @@ private struct ShelfTile: View {
     @Binding var forceEjectTarget: Volume?
     let stage: (EndpointRole) -> Void
     let toggleSelection: () -> Void
+    @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 38
 
     /// Folder endpoints have no volume of their own.
     private var volume: Volume? {
@@ -356,36 +354,35 @@ private struct ShelfTile: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
                 Image(systemName: endpoint.kind == .folder ? "folder" : "externaldrive")
                     .foregroundStyle(.secondary)
-                Text(displayName)
-                    .font(.callout.weight(.medium))
-                    .lineLimit(1).truncationMode(.middle)
-                    .help(displayName + "\n" + endpoint.path)
-                Spacer()
-                if let cap = capacity {
-                    Text("\(bytesString(cap.free)) free")
-                        .font(Typo.evidenceQuiet.monospacedDigit())
-                        .foregroundStyle(.tertiary)
+                    .frame(width: 18)
+                // Beside the name when it fits, under it when it doesn't.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        nameText.fixedSize()
+                        Spacer(minLength: 8)
+                        freeText
+                    }
+                    VStack(alignment: .leading, spacing: 0) {
+                        nameText
+                        freeText
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if let vol = volume {
-                    EjectControl(volume: vol, forceEjectTarget: $forceEjectTarget)
-                }
-            }
-            HStack(spacing: 6) {
+                .help(displayName + "\n" + endpoint.path)
                 if canSource {
                     stageButton("Source", role: .source,
                                 help: "Add \(displayName) as a source. Unstarted cards collect in a batch.")
                 }
                 if canDestination {
                     stageButton("Destination", role: .destination,
-                                help: "Copy TO \(displayName)")
+                                help: "Copy to \(displayName)")
                 }
-                Spacer(minLength: 0)
                 // The folder-inside affordance the old AVAILABLE rows kept
-                // visible — a context menu alone hides it (facelift review).
+                // visible: a context menu alone hides it (facelift review).
                 if endpoint.kind == .volume, canSource || canDestination {
                     Menu {
                         folderInsideItems
@@ -393,23 +390,23 @@ private struct ShelfTile: View {
                         Image(systemName: "folder.badge.plus")
                     }
                     .menuStyle(.borderlessButton).hoverHighlight()
-                    .menuIndicator(.hidden)
+                    .menuIndicator(.visible)
                     .fixedSize()
                     .foregroundStyle(.secondary)
                     .help("Choose a folder or files inside \(displayName) instead of the whole drive")
                     .accessibilityLabel("Choose a folder or files inside \(displayName)")
                 }
+                if let vol = volume {
+                    EjectControl(volume: vol, forceEjectTarget: $forceEjectTarget)
+                }
             }
+            .frame(minHeight: rowHeight - 1)
             SetupRefusalLine(place: .shelfTile(endpoint.path))
         }
-        .padding(.horizontal, 10).padding(.vertical, 8)
-        .background(.background.secondary, in: .rect(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8)
-            .fill(isSelected ? Color.accentColor.opacity(0.12) : .clear)
-            .allowsHitTesting(false))
-        .overlay(RoundedRectangle(cornerRadius: 8)
-            .strokeBorder(isSelected ? Color.accentColor : Color(nsColor: .separatorColor),
-                          lineWidth: isSelected ? 2 : 1))
+        .padding(.horizontal, 6)
+        .background(isSelected ? Color.accentColor.opacity(0.22) : .clear,
+                    in: .rect(cornerRadius: 5))
+        .overlay(alignment: .top) { if !isSelected { Divider() } }
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityAction(named: isSelected ? "Deselect" : "Select") { toggleSelection() }
         .contextMenu {
@@ -428,6 +425,22 @@ private struct ShelfTile: View {
                 NSWorkspace.shared.activateFileViewerSelecting(
                     [URL(fileURLWithPath: endpoint.path)])
             }
+        }
+    }
+
+    private var nameText: some View {
+        Text(displayName)
+            .font(.body.weight(.medium))
+            .lineLimit(1).truncationMode(.middle)
+    }
+
+    @ViewBuilder
+    private var freeText: some View {
+        if let capacity {
+            Text("\(bytesString(capacity.free)) free")
+                .font(Typo.evidenceQuiet.monospacedDigit())
+                .foregroundStyle(Typo.factInk)
+                .fixedSize()
         }
     }
 
@@ -453,14 +466,11 @@ private struct ShelfTile: View {
         Button {
             stage(role)
         } label: {
-            Label(title, systemImage: role == .source
-                  ? "arrow.up.forward.square" : "arrow.down.forward.square")
-                .font(.caption)
+            Text(title)
         }
         .buttonStyle(.bordered)
         .controlSize(.small)
         .fixedSize()
-        .tint(role == .source ? Semantics.source : Semantics.destination)
         .help(help)
         .accessibilityLabel("Stage \(displayName) as \(title.lowercased())")
     }

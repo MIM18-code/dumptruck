@@ -92,7 +92,7 @@ def audit(root, notify=emit):
     with directory(root) as fd:
         rolls, problems = _discover(root, fd)
         if not rolls:
-            problems.append("No ASC MHL histories found. Choose a backup containing sealed rolls.")
+            problems.append("No ASC MHL histories found. Choose a backup whose rolls have saved checksums.")
         failed = 0
         for number, (folder, pin) in enumerate(rolls.items(), 1):
             notify("progress", path=folder, index=number, total=len(rolls))
@@ -126,7 +126,7 @@ def audit(root, notify=emit):
 def _records(path, fd):
     errors, records, pin = mhl.load_validated_history_bound(path, root_fd=fd)
     if errors or not records:
-        raise RuntimeError(errors[0] if errors else f"No sealed files at {path}")
+        raise RuntimeError(errors[0] if errors else f"No files with saved checksums at {path}")
     return records, pin
 
 
@@ -231,7 +231,7 @@ def repair(folder, donor, notify=emit, *, confirmed):
         original = os.fstat(roll)
         pin = (original.st_dev, original.st_ino)
         if original.st_dev != os.fstat(base).st_dev:
-            raise RuntimeError("Choose an audited roll folder on this volume.")
+            raise RuntimeError("Choose a checked roll folder on this volume.")
         if os.path.samestat(original, os.fstat(good)):
             raise RuntimeError("Choose another copy of this roll.")
         lock = os.open(engine.JOB_LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW

@@ -1784,7 +1784,7 @@ def scenario_overlapped_source_reread(base):
         try:
             check("overlapped: a source swapped after the drain still fails the job",
                   swapped4["done"] and not res4.ok
-                  and any("source changed identity" in e for e in res4.errors)
+                  and any("source changed" in e for e in res4.errors)
                   and not res4.attestation()["safe_to_wipe_source"],
                   str(res4.errors)[:300])
         finally:
@@ -3715,7 +3715,7 @@ def main():
     os.utime(victim_src, ns=(stv.st_mtime_ns, stv.st_mtime_ns))  # same mtime
     res18 = engine.offload(src, [d12, d13], label="CARD", source_reread=False)
     check("divergence between trusted copy and current source fails loudly",
-          not res18.ok and any("DIVERGES" in e for e in res18.errors))
+          not res18.ok and any("earlier copy no longer matches" in e for e in res18.errors))
 
     print("[21] vanished destination root is refused (never recreated on the boot disk)")
     ghost = os.path.join(base, "GHOST_DEST")  # never created
@@ -4072,7 +4072,7 @@ def main():
             planted["path"] = target
     res22 = engine.offload(src, [d20], label="CARD", source_reread=False, event=_planter)
     check("post-adjudication appearance fails the job as a collision",
-          not res22.ok and any("appeared at the final path" in e for e in res22.errors),
+          not res22.ok and any("appeared at the destination" in e for e in res22.errors),
           str(res22.errors)[:300])
     check("planted file preserved bit-for-bit",
           open(planted["path"], "rb").read() == b"PLANTED-DIFFERENT-CONTENT")
@@ -4165,7 +4165,7 @@ def main():
     gen34b = next((m for m in res34b.manifests if "/ascmhl/" in m), None)
     check("sealing resumes after quarantining the orphan (was: refused forever)",
           gen34b is not None
-          and any("quarantined UNCHAINED" in w for w in res34b.warnings),
+          and any("set aside incomplete ASC MHL manifest" in w for w in res34b.warnings),
           str(res34b.warnings)[:300])
     mhl_dir34 = os.path.dirname(gen34)
     check("orphan preserved as evidence, never blessed, chain stays clean",
@@ -4416,7 +4416,7 @@ def main():
             engine.offload(src42, [d42], label="CARD42", source_reread=False)
             refused_history42 = False
         except RuntimeError as e:
-            refused_history42 = "after reading sealed history" in str(e)
+            refused_history42 = "after reading checksum history" in str(e)
     finally:
         engine._load_history = real_load42
         if os.path.isdir(cr42):
@@ -4442,7 +4442,7 @@ def main():
             engine.offload(src42, [d42], label="CARD42", source_reread=False)
             refused_space42 = False
         except RuntimeError as e:
-            refused_space42 = "after free-space preflight" in str(e)
+            refused_space42 = "after the free-space check" in str(e)
     finally:
         engine.os.statvfs = real_statvfs42
         if os.path.isdir(cr42):
@@ -4525,7 +4525,7 @@ def main():
     try:
         check("re-read against a swapped source fails the job",
               swapped43["done"] and not res43.ok
-              and any("source changed identity" in e for e in res43.errors),
+              and any("source changed" in e for e in res43.errors),
               str(res43.errors)[:300])
         check("swapped source can never be safe to wipe",
               not res43.attestation()["safe_to_wipe_source"])
@@ -4561,7 +4561,7 @@ def main():
     ct45.write(chain44, encoding="UTF-8", xml_declaration=True)
     probs45 = mhl.verify_chain(cr44)
     check("duplicate chain rows refuse validation",
-          any("unparseable" in p for p in probs45), str(probs45)[:200])
+          any("unreadable" in p for p in probs45), str(probs45)[:200])
 
     print("[46] camera history vanishing mid-job closes both wipe gates")
     src46, d46 = os.path.join(base, "CARD46"), os.path.join(base, "D46")
@@ -4969,7 +4969,7 @@ except OSError:
     card55 = type("Card", (), {"format_name": "Generic"})()
     att55 = fake55.attestation()
     doc55, _receipt55 = report.build_report(fake55, att55, card55, {})
-    footer55 = doc55.split("manifests sealed this job — ", 1)[1].split("</div>", 1)[0]
+    footer55 = doc55.split("manifests written this job: ", 1)[1].split("</div>", 1)[0]
     parent_part55, child_part55 = footer55.split(" · ", 1)
     check("parent footer excludes child manifests",
           "parent_asc.mhl" in parent_part55

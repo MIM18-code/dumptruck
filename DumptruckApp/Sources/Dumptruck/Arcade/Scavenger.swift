@@ -5,15 +5,16 @@ import AppKit
 
 /// What lies around the yard. Each kind is worth a fixed number of points
 /// while it rides in the bed; nothing counts until it is dumped at the bay.
-private enum ScrapKind: Int, CaseIterable {
+enum ScrapKind: Int, CaseIterable {
     case clip, frame, card, drive
 
-    var symbol: String {
+    /// The drawn sprite, shared with the other games.
+    var media: ArcadeMedia {
         switch self {
-        case .clip: return "film.fill"
-        case .frame: return "photo.fill"
-        case .card: return "sdcard.fill"
-        case .drive: return "externaldrive.fill"
+        case .clip: return .video
+        case .frame: return .still
+        case .card: return .card
+        case .drive: return .drive
         }
     }
 
@@ -26,17 +27,9 @@ private enum ScrapKind: Int, CaseIterable {
         }
     }
 
-    /// Game ART, so the vibrant tokens (SemanticColors.swift's rule of use).
-    /// Red and orange are kept for hazards: nothing worth picking up may wear
-    /// the colour of the thing that scrambles the load.
-    var color: Color {
-        switch self {
-        case .clip: return Semantics.source
-        case .frame: return Semantics.destination
-        case .card: return Semantics.running
-        case .drive: return Semantics.success
-        }
-    }
+    /// Game ART. Red and orange are kept for hazards: nothing worth picking
+    /// up may wear the colour of the thing that scrambles the load.
+    var color: Color { media.color }
 }
 
 private struct ScrapPiece: Identifiable {
@@ -207,17 +200,6 @@ private enum ScavengerTuning {
     static let bayInset: CGFloat = 10
     static let gravelCount = 70
 
-    static let cream = Color(red: 0.992, green: 0.953, blue: 0.863)   // TruckAnimations' Ink.cream
-}
-
-/// Deterministic per-index noise in 0...1 for the static gravel texture, so
-/// the yard does not reshuffle on every frame and costs no allocation.
-private func scavengerNoise(_ i: Int, _ salt: Int) -> CGFloat {
-    var h = UInt64(truncatingIfNeeded: i &* 0x9E3779B1) &+ UInt64(truncatingIfNeeded: salt &* 0x85EBCA6B)
-    h ^= h >> 30; h = h &* 0xBF58476D1CE4E5B9
-    h ^= h >> 27; h = h &* 0x94D049BB133111EB
-    h ^= h >> 31
-    return CGFloat(h & 0xFF_FFFF) / CGFloat(0xFF_FFFF)
 }
 
 // MARK: - Truck sprite
@@ -225,37 +207,26 @@ private func scavengerNoise(_ i: Int, _ salt: Int) -> CGFloat {
 /// The dump truck seen from above, facing +x. Canvas-drawn rather than the
 /// logo raster: the logo is a side view, which cannot rotate to a heading,
 /// and the top-down bed is where the load has to be seen piling up.
-private struct ScavengerRig: View {
-    let load: [ScrapKind]
-    /// 0 level ... 1 fully raised. Tipping about the rear hinge foreshortens
-    /// the bed toward the tailgate when seen from above.
-    let bedLift: CGFloat
-
-    var body: some View {
-        Canvas { ctx, size in
-            ScavengerRig.paint(ctx, size: size, load: load, lift: bedLift)
-        }
-        .frame(width: ScavengerTuning.truckLength, height: ScavengerTuning.truckWidth)
-    }
-
-    private static func paint(_ ctx: GraphicsContext, size: CGSize,
-                              load: [ScrapKind], lift: CGFloat) {
-        let sx = size.width / ScavengerTuning.truckLength
-        let sy = size.height / ScavengerTuning.truckWidth
+enum ScavengerRig {
+    /// Draws the truck with its frame's top-left corner at `origin`. `lift`
+    /// is 0 level ... 1 fully raised; tipping about the rear hinge
+    /// foreshortens the bed toward the tailgate when seen from above.
+    static func paint(_ ctx: GraphicsContext, origin: CGPoint,
+                      load: [ScrapKind], lift: CGFloat) {
         func box(_ x0: CGFloat, _ y0: CGFloat, _ x1: CGFloat, _ y1: CGFloat) -> CGRect {
-            CGRect(x: x0 * sx, y: y0 * sy, width: (x1 - x0) * sx, height: (y1 - y0) * sy)
+            CGRect(x: origin.x + x0, y: origin.y + y0, width: x1 - x0, height: y1 - y0)
         }
         let line = StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round)
 
         // Contact shadow, offset down-right.
         ctx.fill(Path(roundedRect: box(3, 5, 56, 32), cornerRadius: 5),
-                 with: .color(Color.black.opacity(0.16)))
+                 with: .color(Color.black.opacity(0.18)))
 
         // Tyres first, so the body overlaps their inner halves.
         for (x0, x1) in [(CGFloat(8), CGFloat(17)), (CGFloat(40), CGFloat(49))] {
             for (y0, y1) in [(CGFloat(0), CGFloat(5)), (CGFloat(27), CGFloat(32))] {
                 ctx.fill(Path(roundedRect: box(x0, y0, x1, y1), cornerRadius: 1.5),
-                         with: .color(Brand.ink))
+                         with: .color(ArcadeInk.tyre))
             }
         }
 
@@ -298,11 +269,11 @@ private struct ScavengerRig: View {
         ctx.fill(cab, with: .color(Brand.amber))
         ctx.stroke(cab, with: .color(Brand.ink), style: line)
         let screen = Path(roundedRect: box(46, 7, 50.5, 25), cornerRadius: 1.5)
-        ctx.fill(screen, with: .color(ScavengerTuning.cream))
+        ctx.fill(screen, with: .color(ArcadeInk.cream))
         ctx.stroke(screen, with: .color(Brand.ink), lineWidth: 0.8)
         for y in [CGFloat(8), CGFloat(24)] {
             ctx.fill(Path(ellipseIn: box(52.2, y - 1.6, 55.4, y + 1.6)),
-                     with: .color(ScavengerTuning.cream))
+                     with: .color(ArcadeInk.cream))
         }
     }
 }
@@ -375,9 +346,33 @@ struct ScavengerView: View {
         VStack(spacing: 0) {
             header
             field
+                .overlay {
+                    switch phase {
+                    case .ready:
+                        ArcadeStartPanel(
+                            title: "Scavenger",
+                            goal: "Scoop up loose media and haul it to the dump before the tank runs dry. Points count once dumped, and a full bed of \(ScavengerTuning.capacity) pays 1.5×. Bugs scramble half your load, and mud slows you down.",
+                            controls: [ArcadeKeyHint(keys: ["←", "→", "↑", "↓"], text: "drive (or W A S D)"),
+                                       ArcadeKeyHint(keys: ["Click"], text: "drive to a spot")],
+                            start: begin)
+                        .disabled(paused)
+                    case .over:
+                        ArcadeResultPanel(
+                            title: "Out of fuel",
+                            score: "\(score)",
+                            detail: "\(trips) \(trips == 1 ? "load" : "loads") dumped"
+                                + (loadValue > 0 ? ", \(loadValue) left in the bed" : ""),
+                            newBest: score > bestAtStart,
+                            previousBest: ArcadeGame.scavenger.bestText(bestAtStart),
+                            restart: begin)
+                        .disabled(paused)
+                    case .playing:
+                        EmptyView()
+                    }
+                }
         }
         .frame(minWidth: 460, minHeight: 360)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .background(ArcadeInk.ground)
         .focusable()
         .focused($focused)
         .focusEffectDisabled()
@@ -531,36 +526,27 @@ struct ScavengerView: View {
     // MARK: Header
 
     private var header: some View {
-        HStack(spacing: 12) {
-            Label("\(score)", systemImage: "shippingbox.fill")
-                .font(.system(size: 13, weight: .semibold, design: .rounded))
-                .foregroundStyle(Semantics.successText)
-                .monospacedDigit()
-                .contentTransition(.numericText())
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: score)
-                .accessibilityLabel("Banked")
-                .accessibilityValue("\(score) points")
+        ArcadeHUDBar {
+            ArcadeStat(label: "Banked", value: "\(score)", tint: Semantics.successText,
+                       spoken: "\(score) points")
             bedGauge
             fuelGauge
-            Spacer()
+        } trailing: {
             // The record as it stood at kick-off, not the live `best`.
-            Text("BEST \(bestAtStart)")
-                .font(.system(size: 11, weight: .medium, design: .rounded))
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-                .accessibilityLabel("Best score")
-                .accessibilityValue("\(bestAtStart)")
+            ArcadeStat(label: "Best", value: bestAtStart > 0 ? "\(bestAtStart)" : "–", tint: .secondary)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(.quaternary.opacity(0.35))
     }
 
     /// The bed, repeated in the HUD: one pip per slot in the piece's colour,
     /// and a FULL chip once it is time to head for the dump.
     private var bedGauge: some View {
         let full = load.count >= ScavengerTuning.capacity
-        return HStack(spacing: 5) {
+        return VStack(alignment: .leading, spacing: 2) {
+            Text("BED")
+                .font(.system(size: 9, weight: .semibold, design: .rounded))
+                .tracking(0.6)
+                .foregroundStyle(.secondary)
+        HStack(spacing: 5) {
             HStack(spacing: 2) {
                 ForEach(0..<ScavengerTuning.capacity, id: \.self) { i in
                     RoundedRectangle(cornerRadius: 1.5)
@@ -573,9 +559,10 @@ struct ScavengerView: View {
                 .foregroundStyle(full ? Semantics.runningText : Color.secondary)
                 .monospacedDigit()
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
+        .padding(.horizontal, full ? 6 : 0)
+        .padding(.vertical, 1)
         .background(full ? Semantics.running.opacity(Semantics.chip) : Color.clear, in: Capsule())
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Truck bed")
         .accessibilityValue("\(load.count) of \(ScavengerTuning.capacity), worth \(loadValue) points")
@@ -588,17 +575,18 @@ struct ScavengerView: View {
     private var fuelGauge: some View {
         let frac = fuelFraction
         let low = frac < ScavengerTuning.lowFuel
-        return HStack(spacing: 4) {
-            Image(systemName: "fuelpump.fill")
-                .font(.system(size: 10, weight: .semibold))
+        return VStack(alignment: .leading, spacing: 3) {
+            Text(low ? "FUEL LOW" : "FUEL")
+                .font(.system(size: 9, weight: .semibold, design: .rounded))
+                .tracking(0.6)
                 .foregroundStyle(low ? Semantics.dangerText : Color.secondary)
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.secondary.opacity(0.2))
                 Capsule()
                     .fill(fuelColor(frac))
-                    .frame(width: 64 * frac)
+                    .frame(width: 72 * frac)
             }
-            .frame(width: 64, height: 6)
+            .frame(width: 72, height: 7)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Fuel")
@@ -615,68 +603,16 @@ struct ScavengerView: View {
 
     private var field: some View {
         GeometryReader { geo in
-            let bay = Self.yardBay(for: geo.size)
             ZStack(alignment: .topLeading) {
-                LinearGradient(
-                    colors: [Brand.amber.opacity(0.08), Semantics.destination.opacity(0.12)],
-                    startPoint: .top, endPoint: .bottom
-                )
-                .accessibilityHidden(true)
-
+                // The still ground below, then one Canvas for everything
+                // that moves: mud, bay, salvage, bugs, the truck, the load
+                // in flight and the score pops.
+                ScavengerGround()
                 Canvas { ctx, size in
                     paintYard(ctx, size: size)
                 }
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
-
-                Text("DUMP")
-                    .font(.system(size: 9, weight: .heavy, design: .rounded))
-                    .foregroundStyle(.secondary)
-                    .position(x: bay.midX, y: bay.minY + 11)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-
-                ForEach(scraps) { piece in
-                    scrapGlyph(piece)
-                }
-
-                ForEach(bugs) { bug in
-                    // ladybug.fill faces up; the heading is measured from +x.
-                    Image(systemName: "ladybug.fill")
-                        .font(.system(size: ScavengerTuning.bugSize * 0.85, weight: .semibold))
-                        .foregroundStyle(Semantics.danger)
-                        .frame(width: ScavengerTuning.bugSize, height: ScavengerTuning.bugSize)
-                        .rotationEffect(.radians(Double(bug.dir) + .pi / 2))
-                        .position(bug.pos)
-                        .accessibilityHidden(true)
-                }
-
-                ScavengerRig(load: rigLoad, bedLift: bedLift)
-                    // Pickup: a small pulse, tick-decayed like GravelDrop's
-                    // bedBounce and inert under Reduce Motion.
-                    .scaleEffect(1 + bedBounce * 0.08)
-                    .rotationEffect(.radians(Double(heading)))
-                    .opacity(rigOpacity)
-                    .position(truckPos)
-                    .accessibilityHidden(true)
-
-                // The load in flight sits ABOVE the truck: it leaves the bed.
-                Canvas { ctx, _ in
-                    paintFlyers(ctx)
-                }
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-
-                ForEach(pops) { p in
-                    Text(p.text)
-                        .font(.system(size: 11, weight: .bold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(p.color.opacity(Double(min(1, p.life * 1.5))))
-                        .fixedSize()
-                        .position(x: p.x, y: p.y)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
 
                 if reduceMotion {
                     // Reduce Motion: a held border, not a full-viewport wash
@@ -691,12 +627,6 @@ struct ScavengerView: View {
                         .fill(Semantics.danger.opacity(damageFlash * 0.3))
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
-                }
-
-                switch phase {
-                case .ready: readyPanel
-                case .over: gameOverPanel
-                case .playing: EmptyView()
                 }
             }
             // Game art stays inside the yard; it may never paint over the HUD
@@ -722,64 +652,44 @@ struct ScavengerView: View {
         }
     }
 
-    private func scrapGlyph(_ piece: ScrapPiece) -> some View {
-        // A rare piece fades over its last three seconds — a fade, not a
-        // blink, so it needs no Reduce Motion branch.
-        let fade: Double = piece.ttl.map { min(1, Double($0) / 3) } ?? 1
-        return ZStack {
-            Circle().fill(piece.kind.color.opacity(0.16))
-            Circle().strokeBorder(piece.kind.color.opacity(0.45), lineWidth: 1)
-            Image(systemName: piece.kind.symbol)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(piece.kind.color)
-        }
-        .frame(width: ScavengerTuning.scrapSize, height: ScavengerTuning.scrapSize)
-        .opacity(max(0.3, fade))
-        .position(piece.pos)
-        // Up to a dozen of these come and go; they are a11y-tree noise.
-        .accessibilityHidden(true)
-    }
-
-    /// Ground texture, mud, the bay and its heap, dust, and the click target.
-    /// One Canvas instead of a view per speck keeps the 60 Hz redraw cheap.
+    /// Ground texture, mud, the bay and its heap, salvage, bugs, the truck,
+    /// the load in flight, dust, pops and the click target. One Canvas
+    /// instead of a view per sprite keeps the 60 Hz redraw cheap.
     private func paintYard(_ ctx: GraphicsContext, size: CGSize) {
-        for i in 0..<ScavengerTuning.gravelCount {
-            let x = scavengerNoise(i, 1) * size.width
-            let y = scavengerNoise(i, 2) * size.height
-            let r = 1 + scavengerNoise(i, 3) * 1.6
-            ctx.fill(Path(ellipseIn: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2)),
-                     with: .color(Color.primary.opacity(0.07)))
-        }
+        // The ground and its gravel are ScavengerGround's, below this layer.
 
         for p in puddles {
             let rect = CGRect(x: p.center.x - p.rx, y: p.center.y - p.ry,
                               width: p.rx * 2, height: p.ry * 2)
-            ctx.fill(Path(ellipseIn: rect), with: .color(Color.brown.opacity(0.30)))
-            ctx.stroke(Path(ellipseIn: rect), with: .color(Color.brown.opacity(0.45)), lineWidth: 1.2)
+            ctx.fill(Path(ellipseIn: rect.insetBy(dx: -3, dy: -2)), with: .color(Color.brown.opacity(0.16)))
+            ctx.fill(Path(ellipseIn: rect), with: .color(Color.brown.opacity(0.42)))
+            ctx.stroke(Path(ellipseIn: rect), with: .color(Color.brown.opacity(0.6)), lineWidth: 1.2)
             let sheen = rect.insetBy(dx: p.rx * 0.45, dy: p.ry * 0.5)
                 .offsetBy(dx: -p.rx * 0.15, dy: -p.ry * 0.2)
-            ctx.fill(Path(ellipseIn: sheen), with: .color(Color.white.opacity(0.10)))
+            ctx.fill(Path(ellipseIn: sheen), with: .color(Color.white.opacity(0.16)))
         }
 
         // The bay wears brand amber: it is the app's own ground, not a
         // warning. Dashed so it reads as a zone, not a wall.
         let bay = Self.yardBay(for: size)
         let bayPath = Path(roundedRect: bay, cornerRadius: 8)
-        ctx.fill(bayPath, with: .color(Brand.amber.opacity(0.16)))
-        ctx.stroke(bayPath, with: .color(Brand.amber.opacity(0.85)),
+        ctx.fill(bayPath, with: .color(ArcadeInk.amber.opacity(0.18)))
+        ctx.stroke(bayPath, with: .color(ArcadeInk.amber),
                    style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+        ctx.draw(Text("DUMP").font(.system(size: 9, weight: .heavy, design: .rounded)).foregroundColor(.secondary),
+                 at: CGPoint(x: bay.midX, y: bay.minY + 11))
         for (i, kind) in pile.enumerated() {
             let c = Self.pileSlot(i, bay: bay)
             let r = Path(roundedRect: CGRect(x: c.x - 4, y: c.y - 4, width: 8, height: 8),
                          cornerRadius: 1.5)
-            ctx.fill(r, with: .color(kind.color.opacity(0.85)))
-            ctx.stroke(r, with: .color(Brand.ink.opacity(0.5)), lineWidth: 0.8)
+            ctx.fill(r, with: .color(kind.color.opacity(0.9)))
+            ctx.stroke(r, with: .color(Brand.ink.opacity(0.6)), lineWidth: 0.8)
         }
 
         for puff in puffs {
             let rect = CGRect(x: puff.pos.x - puff.r, y: puff.pos.y - puff.r,
                               width: puff.r * 2, height: puff.r * 2)
-            let tint = puff.mud ? Color.brown : Color.secondary
+            let tint = puff.mud ? Color.brown : ArcadeInk.mark
             ctx.fill(Path(ellipseIn: rect), with: .color(tint.opacity(Double(max(0, puff.life)) * 0.25)))
         }
 
@@ -787,9 +697,50 @@ struct ScavengerView: View {
         // unaffected by Reduce Motion.
         if let t = target, phase == .playing {
             let ring = CGRect(x: t.x - 7, y: t.y - 7, width: 14, height: 14)
-            ctx.stroke(Path(ellipseIn: ring), with: .color(Semantics.running.opacity(0.55)), lineWidth: 1.5)
+            ctx.stroke(Path(ellipseIn: ring), with: .color(Semantics.running.opacity(0.6)), lineWidth: 1.5)
             ctx.fill(Path(ellipseIn: ring.insetBy(dx: 5, dy: 5)),
-                     with: .color(Semantics.running.opacity(0.55)))
+                     with: .color(Semantics.running.opacity(0.6)))
+        }
+
+        // Salvage. A rare piece fades over its last three seconds: a fade,
+        // not a blink, so it needs no Reduce Motion branch.
+        for piece in scraps {
+            var g = ctx
+            g.opacity = piece.ttl.map { max(0.3, min(1, Double($0) / 3)) } ?? 1
+            let shadow = CGRect(x: piece.pos.x - 9, y: piece.pos.y + 6, width: 18, height: 5)
+            g.fill(Path(ellipseIn: shadow), with: .color(Color.black.opacity(0.14)))
+            ArcadeArt.media(g, piece.kind.media, at: piece.pos, size: ScavengerTuning.scrapSize - 2)
+        }
+
+        let legs = calmMotion ? 0 : elapsed * 14
+        for bug in bugs {
+            ArcadeArt.bug(ctx, at: bug.pos, heading: bug.dir,
+                          size: ScavengerTuning.bugSize + 2, step: legs)
+        }
+
+        // The truck: pickup pulse, heading, and a dim while it shrugs off a hit.
+        var rig = ctx
+        rig.opacity = rigOpacity
+        // Before the first size report the truck has no spot yet: park it
+        // in the bay rather than in the top-left corner.
+        let parked = truckPos == .zero ? CGPoint(x: Self.yardBay(for: size).midX,
+                                                 y: Self.yardBay(for: size).midY) : truckPos
+        rig.translateBy(x: parked.x, y: parked.y)
+        rig.rotate(by: .radians(Double(heading)))
+        rig.scaleBy(x: 1 + bedBounce * 0.08, y: 1 + bedBounce * 0.08)
+        ScavengerRig.paint(rig, origin: CGPoint(x: -ScavengerTuning.truckLength / 2,
+                                                y: -ScavengerTuning.truckWidth / 2),
+                           load: rigLoad, lift: bedLift)
+
+        // The load in flight sits ABOVE the truck: it leaves the bed.
+        paintFlyers(ctx)
+
+        for p in pops {
+            ctx.draw(Text(p.text)
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundColor(p.color.opacity(Double(min(1, p.life * 1.5)))),
+                     at: CGPoint(x: p.x, y: p.y))
         }
     }
 
@@ -805,79 +756,6 @@ struct ScavengerView: View {
             c.fill(cube, with: .color(f.kind.color))
             c.stroke(cube, with: .color(Brand.ink.opacity(0.6)), lineWidth: 0.8)
         }
-    }
-
-    private var readyPanel: some View {
-        VStack(spacing: 9) {
-            Text("SCAVENGER")
-                .font(.system(size: 15, weight: .bold, design: .rounded))
-                .foregroundStyle(Semantics.runningText)
-            Text("Scoop up loose footage around the yard and haul it to the dump before the tank runs dry.")
-                .font(.system(size: 12, design: .rounded))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 290)
-                .fixedSize(horizontal: false, vertical: true)
-            VStack(alignment: .leading, spacing: 4) {
-                ruleRow("shippingbox.fill", Semantics.successText,
-                        "Points count once dumped; a full bed of \(ScavengerTuning.capacity) pays ×1.5")
-                ruleRow("fuelpump.fill", Color.secondary, "Every dump tops up the tank")
-                ruleRow("ladybug.fill", Semantics.dangerText, "Bugs scramble half your load")
-                ruleRow("drop.fill", Color.secondary, "Mud slows you down")
-            }
-            Button("Start") { begin() }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-                .tint(Semantics.running)
-            Text("arrows, WASD or click to drive  ·  space or return to start")
-                .font(.system(size: 10, design: .rounded))
-                .foregroundStyle(.tertiary)
-        }
-        .padding(22)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private func ruleRow(_ symbol: String, _ tint: Color, _ text: String) -> some View {
-        HStack(spacing: 7) {
-            Image(systemName: symbol)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(tint)
-                .frame(width: 14)
-                .accessibilityHidden(true)
-            Text(text)
-                .font(.system(size: 11, design: .rounded))
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private var gameOverPanel: some View {
-        VStack(spacing: 10) {
-            Text("OUT OF FUEL")
-                .font(.system(size: 15, weight: .bold, design: .rounded))
-                .foregroundStyle(Semantics.dangerText)
-            Text("\(score) banked  ·  \(trips) \(trips == 1 ? "load" : "loads") dumped"
-                 + (score > bestAtStart ? "  ·  new best" : ""))
-                .font(.system(size: 12, design: .rounded))
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-            if loadValue > 0 {
-                Text("\(loadValue) left in the bed")
-                    .font(.system(size: 11, design: .rounded))
-                    .foregroundStyle(.tertiary)
-                    .monospacedDigit()
-            }
-            Button("Restart") { begin() }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-                .tint(Semantics.running)
-            Text("space or return to restart")
-                .font(.system(size: 10, design: .rounded))
-                .foregroundStyle(.tertiary)
-        }
-        .padding(22)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: Loop
@@ -1454,5 +1332,20 @@ struct ScavengerView: View {
         if v > .pi { v -= 2 * .pi }
         if v <= -.pi { v += 2 * .pi }
         return v
+    }
+}
+
+/// The yard floor. It has no inputs, so SwiftUI keeps its drawing while the
+/// yard redraws at 60 Hz on top; it repaints only on a resize or an
+/// appearance change.
+private struct ScavengerGround: View, Equatable {
+    var body: some View {
+        Canvas { ctx, size in
+            ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(ArcadeInk.ground))
+            ArcadeArt.gravelGround(ctx, in: CGRect(origin: .zero, size: size),
+                                   count: ScavengerTuning.gravelCount, salt: 1)
+        }
+        .accessibilityHidden(true)
+        .allowsHitTesting(false)
     }
 }

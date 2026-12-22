@@ -114,7 +114,7 @@ def probe(path):
     return out
 
 
-def thumbnails(path, duration_s, count=3, width=320, slate_first=False):
+def thumbnails(path, duration_s, count=3, width=320, slate_first=False, *, video_codec=None):
     """[(position_label, jpeg_base64), ...] — best effort, empty on failure."""
     if not duration_s or duration_s <= 0:
         positions = [0.0]
@@ -122,13 +122,16 @@ def thumbnails(path, duration_s, count=3, width=320, slate_first=False):
         positions = list(VIDEO_THUMB_POSITIONS[:count])
         if slate_first:
             positions[0] = 0.0
+    # Each ProRes frame stands alone. Decode its slices in parallel without
+    # starting the following frames for a single still.
+    threads = ["-thread_type:v:0", "slice"] if video_codec == "prores" else []
     thumbs = []
     for pos in positions:
         t = max(0.0, (duration_s or 0) * pos)
         with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf:
             tmp = tf.name
         try:
-            r = _run(["ffmpeg", "-v", "quiet", "-ss", f"{t:.3f}", "-i", path,
+            r = _run(["ffmpeg", "-v", "quiet", "-ss", f"{t:.3f}", *threads, "-i", path,
                       "-frames:v", "1", "-vf", f"scale={width}:-2", "-q:v", "6",
                       "-y", tmp], timeout=45)
             if r.returncode == 0 and os.path.getsize(tmp) > 0:
@@ -701,7 +704,8 @@ def analyze_card(card_root, rel_paths, thumbs=True, slate_first=False, event=Non
             continue
         entry = {"probe": info, "thumbs": []}
         if thumbs and info.get("video"):
-            entry["thumbs"] = thumbnails(full, info["duration_s"], slate_first=slate_first)
+            entry["thumbs"] = thumbnails(full, info["duration_s"], slate_first=slate_first,
+                                         video_codec=info["video"].get("codec"))
         out[rel] = entry
         ev({"event": "media_analyzed", "path": rel, "n": i + 1, "of": len(rel_paths)})
     return out

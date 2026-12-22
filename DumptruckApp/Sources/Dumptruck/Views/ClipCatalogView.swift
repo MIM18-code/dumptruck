@@ -7,19 +7,21 @@ struct CatalogClip: Decodable, Identifiable {
     let bytes: Int64
     let flagged, secondary: Bool
     var name: String { (relative as NSString).lastPathComponent }
+    var passed: Bool { status == "Passed" || status == "Quick pass" }
     var heading: String {
-        [day, project, label, secondary ? "Archive" : ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        [day, project, label, secondary ? "Archive" : ""].filter { !$0.isEmpty }.joined(separator: ", ")
     }
 }
 
 struct ClipLocation: Decodable, Identifiable {
     let path, root, state, run: String
     let online, secondary: Bool
+    let roll, day: String?
     var id: String { path }
     var label: String {
         let copyState = state == "size-only" ? "Size only" : state.capitalized
         return [online ? "Mounted" : "Offline", secondary ? "Archive" : "Copy", copyState]
-            .joined(separator: " · ")
+            .joined(separator: ", ")
     }
 
     @MainActor
@@ -112,12 +114,13 @@ final class ClipLibrary: ObservableObject {
         })
     }
 
-    func scan(_ model: AppModel, location: ClipLocation, wholeRoll: Bool) {
+    func scan(_ model: AppModel, location: ClipLocation, wholeRoll: Bool, quick: Bool = false) {
         guard let clip = detail?.clip else { return }
         let rate = model.shootBook.settings(clip.project).expectedFPS
         var args = [clip.run, "--root=\(location.root)"]
         if !wholeRoll { args += ["--clip=\(clip.id)", "--path=\(location.path)"] }
         if let rate { args.append("--expected-fps=\(rate)") }
+        if quick { args.append("--quick") }
         outcome = ""
         var reportedDamage = false
         qcTask.start(model, module: "qc", arguments: args, media: [location.root], consume: { [self] line in
@@ -163,27 +166,26 @@ struct ClipCatalogView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Clips").font(.title2.weight(.semibold))
-                if book.clipRun != nil {
-                    Button("All shoot days") {
-                        library.query = ""
-                        library.filter = .all
-                        book.clipRun = nil
-                    }
-                }
-                Spacer()
-                if search.running { ProgressView().controlSize(.small) }
-                Button { library.search(model, run: book.clipRun, offset: library.offset) } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
-                }.disabled(search.running)
-            }
-            HStack {
                 TextField("Find a clip, roll, date, project, timecode or drive", text: $library.query)
                     .textFieldStyle(.roundedBorder).onSubmit { library.search(model, run: book.clipRun) }
                 Picker("Filter", selection: $library.filter) {
                     ForEach(ClipFilter.allCases) { Text($0.rawValue).tag($0) }
                 }.labelsHidden().pickerStyle(.segmented).fixedSize()
                 Button("Search") { library.search(model, run: book.clipRun) }
+                if book.clipRun != nil {
+                    Button("All Shoot Days") {
+                        library.query = ""
+                        library.filter = .all
+                        book.clipRun = nil
+                    }
+                }
+                if search.running {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button { library.search(model, run: book.clipRun, offset: library.offset) } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
+                    }.help("Refresh the clip list")
+                }
             }
             if let error = search.error ?? details.error ?? qc.error {
                 Text(error).foregroundStyle(Semantics.dangerText).lineLimit(4).textSelection(.enabled)
@@ -212,7 +214,7 @@ struct ClipCatalogView: View {
                                 Spacer()
                                 if !clip.status.isEmpty {
                                     Text(clip.status).font(.caption.bold())
-                                        .foregroundStyle(clip.status == "Passed" ? Semantics.successText : Semantics.warningText)
+                                        .foregroundStyle(clip.passed ? Semantics.successText : Semantics.warningText)
                                 }
                             }
                             Text(clip.heading).lineLimit(1).foregroundStyle(.secondary)
@@ -246,7 +248,7 @@ struct ClipCatalogView: View {
                         .frame(minWidth: 350, maxWidth: .infinity)
                 }
             }
-        }.padding(18)
+        }.padding(20)
         .onAppear { library.search(model, run: book.clipRun) }
         .onChange(of: book.clipRun) { _, value in library.search(model, run: value) }
         .onChange(of: library.filter) { _, _ in library.search(model, run: book.clipRun) }
@@ -285,28 +287,32 @@ private struct ClipInspector: View {
                 if let loc = current, loc.online {
                     playback(loc)
                     HStack {
-                        Button("Check clip") { library.scan(model, location: loc, wholeRoll: false) }
+                        Button("Check Clip") { library.scan(model, location: loc, wholeRoll: false) }
                             .disabled(busy)
-                        Button("Check roll") { library.scan(model, location: loc, wholeRoll: true) }
-                            .disabled(busy || loc.run != clip.run)
-                        Spacer()
                         Button("Quick Look") { preview = checkCopy(loc) }
                         Button("Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: loc.path)]) }
                     }
+                    HStack {
+                        Button("Check Roll") { library.scan(model, location: loc, wholeRoll: true) }
+                            .disabled(busy || loc.run != clip.run)
+                        Button("Quick Check Roll") { library.scan(model, location: loc, wholeRoll: true, quick: true) }
+                            .disabled(busy || loc.run != clip.run)
+                            .help("Look for damaged frames in every ProRes clip on this roll. Much faster than Check Roll, but picture only.")
+                    }
                 } else {
-                    Label("Offline · Connect a listed drive and refresh.", systemImage: "externaldrive")
+                    Label("Offline. Connect a listed drive and refresh.", systemImage: "externaldrive")
                         .foregroundStyle(.secondary)
                 }
                 if let playbackError { Text(playbackError).foregroundStyle(Semantics.warningText) }
                 if !clip.spec.isEmpty { Text(clip.spec).textSelection(.enabled) }
-                Text([clip.camera, clip.reel, clip.timecode, ByteCountFormatter.string(fromByteCount: clip.bytes, countStyle: .file)]
-                        .filter { !$0.isEmpty }.joined(separator: " · ")).monospacedDigit().textSelection(.enabled)
+                Text([clip.camera == "Generic data" ? "" : clip.camera, clip.reel, clip.timecode, ByteCountFormatter.string(fromByteCount: clip.bytes, countStyle: .file)]
+                        .filter { !$0.isEmpty }.joined(separator: ", ")).monospacedDigit().textSelection(.enabled)
                 if !clip.digest.isEmpty {
                     Text("xxHash64 \(clip.digest)").font(.caption.monospaced()).textSelection(.enabled)
                 }
                 if !clip.status.isEmpty {
-                    Text("QC · \(clip.status)").font(.headline)
-                    let summaryLine = [checkedText, data.checkedPath].filter { !$0.isEmpty }.joined(separator: " · ")
+                    Text("QC: \(clip.status)").font(.headline)
+                    let summaryLine = [checkedText, data.checkedPath].filter { !$0.isEmpty }.joined(separator: ", ")
                     if !summaryLine.isEmpty {
                         Text(summaryLine).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     }
@@ -320,7 +326,7 @@ private struct ClipInspector: View {
                 HStack {
                     Toggle("Flag take", isOn: $flagged).toggleStyle(.checkbox)
                     Spacer()
-                    Button("Save notes") { library.show(model, save: (flagged, notes)) }
+                    Button("Save Notes") { library.show(model, save: (flagged, notes)) }
                         .disabled(busy || (flagged == clip.flagged && notes == data.notes))
                 }
                 TextField("Notes for editorial", text: $notes, axis: .vertical)
@@ -329,16 +335,12 @@ private struct ClipInspector: View {
                 Text("Recorded copies").font(.headline)
                 Text("Locations come from receipts. Mounted means a file is present. Run a check to confirm its contents.")
                     .font(.caption).foregroundStyle(.secondary)
-                ForEach(data.copies) { loc in
-                    HStack {
-                        Image(systemName: current?.id == loc.id ? "largecircle.fill.circle" : "circle")
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(loc.label).font(.caption.weight(.medium))
-                            Text(loc.path).textSelection(.enabled).font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if loc.online && current?.id != loc.id { Button("Use") { chosen = loc.path } }
-                    }
+                ForEach(ownCopies) { copyRow($0) }
+                if !matches.isEmpty {
+                    Text("Same file in other offloads").font(.headline).padding(.top, 4)
+                    Text("Matched by checksum and size. These belong to another roll or backup.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    ForEach(matches) { copyRow($0) }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16)
         }
@@ -351,12 +353,35 @@ private struct ClipInspector: View {
         .quickLookPreview($preview)
     }
 
+    /// This offload's own copies, apart from files elsewhere that happen to
+    /// match. In one list, another roll's path looked like a backup of this one.
+    private var ownCopies: [ClipLocation] { data.copies.filter { $0.run == clip.run } }
+    private var matches: [ClipLocation] { data.copies.filter { $0.run != clip.run } }
+
+    private func copyRow(_ loc: ClipLocation) -> some View {
+        HStack {
+            Image(systemName: current?.id == loc.id ? "largecircle.fill.circle" : "circle")
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    if loc.run != clip.run, let roll = loc.roll, !roll.isEmpty {
+                        RollTape(name: roll, size: .small)
+                        Text(loc.day ?? "").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text(loc.label).font(.caption.weight(.medium))
+                }
+                Text(loc.path).textSelection(.enabled).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if loc.online && current?.id != loc.id { Button("Use") { chosen = loc.path } }
+        }
+    }
+
     @ViewBuilder
     private func playback(_ location: ClipLocation) -> some View {
         if let player {
             VideoPlayer(player: player).aspectRatio(16.0 / 9, contentMode: .fit)
             HStack {
-                Button("Close player", action: stopPlayback)
+                Button("Close Player", action: stopPlayback)
                 Text("If playback is unavailable, try Quick Look.").font(.caption).foregroundStyle(.secondary)
             }
         } else {
@@ -366,7 +391,7 @@ private struct ClipInspector: View {
                 self.player = player
                 player.play()
             } label: {
-                Label("Play clip", systemImage: "play.circle.fill")
+                Label("Play Clip", systemImage: "play.circle.fill")
                     .font(.headline).padding(.vertical, 12).frame(maxWidth: .infinity)
             }
         }

@@ -57,7 +57,7 @@ def _load():
         except OSError:
             moved = False
         print(f"WARNING: card registry was unreadable ({e}); moved to {quarantine}. "
-              "Label memory and collision protection start fresh — review that file.",
+              "Card name history and duplicate protection start fresh. Review that file.",
               file=sys.stderr)
         db = {"datasets": [], "recovered_from": quarantine}
         if moved:

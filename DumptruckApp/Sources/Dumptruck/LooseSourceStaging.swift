@@ -176,13 +176,13 @@ enum LooseSourceStaging {
             }
             let mode = st.st_mode & S_IFMT
             if mode == S_IFLNK {
-                throw Refusal(message: "\(display(path)) is a symlink, drop the real file")
+                throw Refusal(message: "\(display(path)) is a symlink. Drop the real file.")
             }
             if mode == S_IFDIR {
-                throw Refusal(message: "\(display(path)) is a folder, folders stage on their own")
+                throw Refusal(message: "\(display(path)) is a folder. Drop folders on their own.")
             }
             guard mode == S_IFREG else {
-                throw Refusal(message: "\(display(path)) is not a regular file")
+                throw Refusal(message: "\(display(path)) is not a file")
             }
             guard access(path, R_OK) == 0 else {
                 throw Refusal(message: "\(display(path)) is not readable")
@@ -191,8 +191,8 @@ enum LooseSourceStaging {
             // clonefile blocks the main thread while iCloud downloads it
             // (Opus review 2026-09-15, finding 4). Say so instead.
             if st.st_flags & UInt32(SF_DATALESS) != 0 {
-                throw Refusal(message: "\(display(path)) is not downloaded from iCloud yet, "
-                    + "download it first, then drop it again")
+                throw Refusal(message: "\(display(path)) is not downloaded from iCloud yet. "
+                    + "Download it first, then drop it again.")
             }
             let name = (path as NSString).lastPathComponent
             if name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) {
@@ -222,7 +222,7 @@ enum LooseSourceStaging {
             let key = name.precomposedStringWithCanonicalMapping.lowercased()
             if let first = seenNames[key] {
                 throw Refusal(message: "Two files are both named \(name) "
-                    + "(\(display(first)) and \(display(path))), a flat set can hold only one. "
+                    + "(\(display(first)) and \(display(path))). Picked files can't share a name. "
                     + "Rename one, or drop their folders instead")
             }
             seenNames[key] = path
@@ -352,8 +352,8 @@ enum LooseSourceStaging {
         if err == EDEADLK {
             // The dataless probe above missed it (evicted between the two
             // calls): the kernel refuses to materialize under this policy.
-            throw Refusal(message: "\(display(src)) is not downloaded from iCloud yet, "
-                + "download it first, then drop it again")
+            throw Refusal(message: "\(display(src)) is not downloaded from iCloud yet. "
+                + "Download it first, then drop it again.")
         }
         throw Refusal(message: "Cannot stage \(display(src)): \(String(cString: strerror(err)))")
     }

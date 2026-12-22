@@ -1,20 +1,26 @@
 import SwiftUI
 
 /// Workbench type tiers. macOS collapses .footnote/.caption/.caption2 to
-/// 10 pt (.caption2 is 10 pt Medium), so the only genuine size step below
-/// .callout is .subheadline at 11 pt. Never use .system(size:) — fixed
+/// 10 pt, and a cart is read from standing height, so nothing the operator
+/// needs is set below .subheadline (11 pt). Never use .system(size:): fixed
 /// sizes ignore the Text Size preference (Pref.textScale).
 enum Typo {
-    /// 11 pt semibold — verdict-bearing lines the operator acts on.
-    static let safety = Font.subheadline.weight(.semibold)
-    /// 11 pt regular — safety prose that is read, not scanned.
-    static let safetyBody = Font.subheadline
-    /// 10 pt medium — supporting evidence: counts, paths, phases.
-    static let evidence = Font.footnote.weight(.medium)
-    /// 10 pt regular — quiet supporting text.
-    static let evidenceQuiet = Font.footnote
-    /// 10 pt medium — decorative hints; identical to the old .caption2.
+    /// 12 pt semibold: lines the operator acts on.
+    static let safety = Font.callout.weight(.semibold)
+    /// 12 pt regular: safety prose that is read, not scanned.
+    static let safetyBody = Font.callout
+    /// 11 pt medium: counts, paths, phases.
+    static let evidence = Font.subheadline.weight(.medium)
+    /// 11 pt regular: quiet supporting text.
+    static let evidenceQuiet = Font.subheadline
+    /// 10 pt medium: hints that can be missed.
     static let hint = Font.caption2
+    /// Percent done. Condensed and large, so it reads from across the cart.
+    static let readout = Font.system(.title, weight: .bold).width(.condensed).monospacedDigit()
+    /// Colour for quantities and evidence an operator reads. The system
+    /// secondary colour is about 4:1 on a light panel, too faint for a byte
+    /// count at a cart. `.secondary` stays for timestamps and explanation.
+    static let factInk = Color.primary.opacity(0.78)
 }
 
 enum TextScale: String, CaseIterable, Identifiable {

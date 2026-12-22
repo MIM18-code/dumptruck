@@ -14,7 +14,7 @@ struct AuditRow: Identifiable {
                       ("Unreadable", summary.unverifiableCount, summary.unverifiable),
                       ("Checksum list", summary.chainProblemsCount, summary.chainProblems)]
         return groups.flatMap { label, count, paths in
-            paths.map { "\(label) · \($0)" } + (count > paths.count ? ["\(label) · \(count - paths.count) more"] : [])
+            paths.map { "\(label): \($0)" } + (count > paths.count ? ["\(label): \(count - paths.count) more"] : [])
         }
     }
 }
@@ -55,7 +55,7 @@ final class DriveAudit: ObservableObject {
         recovery = nil
         var complete = false
         task.start(model, module: "maintenance", arguments: arguments, media: media, consume: { [self] data in
-            let invalid = ProductionError("The drive check returned incomplete evidence. Run it again.")
+            let invalid = ProductionError("The drive check returned incomplete results. Run it again.")
             guard !complete, let item = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let event = item["event"] as? String else { throw invalid }
             let path = item["path"] as? String ?? ""
@@ -92,7 +92,7 @@ final class DriveAudit: ObservableObject {
                         problems.append("\(remaining) more \(remaining == 1 ? "folder needs" : "folders need") review.")
                     }
                     let unit = total == 1 ? "roll" : "rolls"
-                    result = "\(total - failed) of \(total) \(unit) verified" + (skipped > 0 ? " · Scan incomplete" : "")
+                    result = "\(total - failed) of \(total) \(unit) verified" + (skipped > 0 ? ". Scan incomplete." : "")
                 }
                 complete = true
             default: throw invalid
@@ -100,7 +100,7 @@ final class DriveAudit: ObservableObject {
         }, finished: { [self] succeeded in
             repairing = false
             if !succeeded { result = nil }
-            else if !complete { task.error = "No completion result. Check the drive again." }
+            else if !complete { task.error = "The drive check ended without a result. Check the drive again." }
         })
     }
 }
@@ -124,11 +124,10 @@ struct DriveAuditView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Verify and repair").font(.title2.weight(.semibold))
             Text("Check every verified roll on a drive or in a project folder against its saved checksums. A later check can put a card on hold. It never clears a card for reuse.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
-                Button("Choose folder or drive…") {
+                Button("Choose Folder or Drive…") {
                     if let path = selectProductionFolder("Choose a roll, project or drive", prompt: "Choose") {
                         audit.select(path)
                     }
@@ -139,7 +138,7 @@ struct DriveAuditView: View {
                     ProgressView().controlSize(.small)
                     Button(task.stopping ? "Stopping…" : "Stop") { task.stop() }.disabled(task.stopping)
                 } else {
-                    Button("Run check") { audit.run(model) }
+                    Button("Run Check") { audit.run(model) }
                         .disabled(audit.folder == nil).buttonStyle(.borderedProminent)
                 }
             }
@@ -163,7 +162,7 @@ struct DriveAuditView: View {
                             Text(row.path).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                             Text(row.summary.issueCount == 0
                                  ? "\(row.summary.passed) matched"
-                                 : "\(row.summary.passed) matched · \(row.summary.issueCount) \(row.summary.issueCount == 1 ? "issue" : "issues")")
+                                 : "\(row.summary.passed) matched, \(row.summary.issueCount) \(row.summary.issueCount == 1 ? "issue" : "issues")")
                                 .font(.caption)
                         }
                     }.tag(row.path).padding(.vertical, 4)
@@ -179,19 +178,19 @@ struct DriveAuditView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                             }
                             if row.confirmation != nil {
-                                Button("Repair from another copy…") {
-                                    if let source = selectProductionFolder("Choose a good backup of this roll", prompt: "Use this copy") {
+                                Button("Repair from Another Copy…") {
+                                    if let source = selectProductionFolder("Choose a good backup of this roll", prompt: "Use This Copy") {
                                         donor = source
                                         pending = row
                                     }
                                 }.disabled(task.running)
                             } else {
-                                Text("Resolve any checksum list errors, unreadable paths or extra files, then run the check again.")
+                                Text("Fix any checksum list errors, unreadable paths or extra files, then run the check again.")
                                     .foregroundStyle(.secondary)
                             }
                         }
                         if !row.summary.fNocache {
-                            Text("Some reads may have come from memory.")
+                            Text("Some reads may have come from macOS disk cache instead of the drive.")
                                 .font(.caption).foregroundStyle(Semantics.warningText)
                         }
                     } else {
@@ -201,7 +200,7 @@ struct DriveAuditView: View {
                 }.padding(16).frame(minWidth: 280, maxWidth: .infinity, alignment: .leading)
             }.frame(maxHeight: .infinity).background(.background)
             if let path = audit.recovery {
-                Button("Show recovery folder in Finder") {
+                Button("Show Recovery Folder in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
                 }.help(path)
             }
@@ -217,7 +216,7 @@ struct DriveAuditView: View {
             return Alert(
                 title: Text("Restore \(count) \(count == 1 ? "file" : "files")?"),
                 message: Text("Target\n\(row.path)\n\nSource\n\(donor ?? "")\n\nDumptruck verifies the backup copy and checks each replacement against the target’s original checksums. Replaced files are moved to a separate recovery folder. Stopping early can leave a partially repaired roll."),
-                primaryButton: .default(Text("Verify and repair")) { audit.run(model, repair: row, donor: donor) },
+                primaryButton: .default(Text("Verify and Repair")) { audit.run(model, repair: row, donor: donor) },
                 secondaryButton: .cancel())
         }
     }

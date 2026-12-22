@@ -18,15 +18,20 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
         require(bulk.messagePage(Int.max).count == 100, "out-of-range page must clamp safely")
         require(Date().timeIntervalSince(begin) < 5, "message append must not copy or scan the entire history per row")
         let progress = Job(label: "PROGRESS", sourcePath: "/source", destinations: ["/dest"])
+        progress.verifyingCopies = true
         var updates = 0
         let subscription = progress.objectWillChange.sink { updates += 1 }
         for i in 0..<1000 {
+            require(AppModel.apply(event: ["event": "verify_progress", "path": "f\(i)",
+                "destination": "/dest", "done": 4, "size": 4], to: progress), "readback event rejected")
             require(AppModel.apply(event: ["event": "file_done", "path": "f\(i)", "bytes": 4,
                 "outcome": "verified", "status": ["/dest": "verified"]], to: progress), "file event rejected")
         }
         require(progress.filesCopied == 1000 && progress.bytesFinished == 4000
             && progress.destProgress["/dest"]?.filesVerified == 1000,
             "coalescing view updates must never lose accounting")
+        require(progress.readBackInFlight.isEmpty && progress.readBackBytes("/dest") == 4000,
+                "settled readback must not double count progress")
         require(updates == 0, "file events must not synchronously publish each counter change")
         progress.phase = .failed
         require(updates > 0, "terminal safety state must still publish immediately")
@@ -300,7 +305,7 @@ require(noTerminal.acceptAttestation(safe: true, blockers: []),
 AppModel.settleTermination(noTerminal, exitStatus: 0, uncaughtSignal: false,
                            streamFailed: false, stderr: "")
 require(noTerminal.phase == .failed && !noTerminal.safeToWipe
-            && messageText(noTerminal).contains("without its terminal event"),
+            && messageText(noTerminal).contains("exited before finishing"),
         "exit 0 without the terminal event did not fail with its reason")
 let refusedJob = Job(label: "CARD", sourcePath: "/source", destinations: ["/dest"])
 refusedJob.phase = .refused
@@ -481,10 +486,10 @@ stallTier.recordThroughput(0, phase: "copy")
 stallTier.noteFileActivity()
 let tierT0 = Date()
 stallTier.sampleThroughput(at: tierT0.addingTimeInterval(20))
-require(stallTier.stallObservation == "I/O stalled 20s: check cables and drives",
+require(stallTier.stallObservation == "Transfer stalled 20s: check cables and drives",
         "the existing 20-second stall tier changed")
 stallTier.sampleThroughput(at: tierT0.addingTimeInterval(120))
-require(stallTier.stallObservation == "engine may have hung: no bytes for 2 minutes",
+require(stallTier.stallObservation == "Copy may have stalled: no data for 2 minutes",
         "the 120-second engine-hang observation did not raise")
 stallTier.recordThroughput(1, phase: "copy")
 require(stallTier.stallSeconds == 0 && stallTier.stallObservation == nil,
@@ -515,7 +520,7 @@ verifyTail.sampleThroughput(at: tailT0.addingTimeInterval(33))
 require(verifyTail.stallSeconds == 3 && !verifyTail.verifyingCopies,
         "silence after the verify heartbeat did not count as a stall")
 verifyTail.sampleThroughput(at: tailT0.addingTimeInterval(53))
-require(verifyTail.stallObservation == "I/O stalled 23s: check cables and drives",
+require(verifyTail.stallObservation == "Transfer stalled 23s: check cables and drives",
         "a real stall after the verify tail did not escalate")
 
 let heartbeatEvent = Job(label: "CARD", sourcePath: "/source", destinations: ["/dest"])
@@ -859,7 +864,7 @@ require(EngineRootResolver.resolve(bundleURL: resolverBundle,
                                    defaults: resolverDefaults) == resolverRoot.path,
         "explicit engine override stopped winning when the embedded root was stale")
 require(EngineRootResolver.embeddedRejectionNotice?
-            .contains("operator-selected engine at \(resolverRoot.path)") == true,
+            .contains("custom engine at \(resolverRoot.path)") == true,
         "stale embedded root stayed silent behind an explicit engine override")
 resolverDefaults.removeObject(forKey: "engineRoot")
 require(EngineRootResolver.resolve(bundleURL: resolverBundle,
@@ -1052,6 +1057,10 @@ longClip.noteReadBack(root: "/B/A007", path: "C001.mov", done: 0, size: clipSize
 longClip.noteReadBack(root: "/A/A007", path: "C001.mov", done: clipSize, size: clipSize, at: t0.addingTimeInterval(300))
 longClip.noteReadBack(root: "/B/A007", path: "C001.mov", done: 18_000_000_000, size: clipSize, at: t0.addingTimeInterval(300))
 require(longClip.onlyCheckingCopies, "a fully read card with copies reading back is the checking stage")
+require(Job.checkingCopiesLine(failed: 0) == "Card fully read"
+        && Job.checkingCopiesLine(failed: 1) == "1 file failed"
+        && Job.checkingCopiesLine(failed: 2) == "2 files failed",
+        "the checking stage must own up to a failed file")
 require(longClip.readBackBytes("/B/A007") == 18_000_000_000, "a lane counts bytes it has read back")
 let checkETA = longClip.copyETASeconds(at: t0.addingTimeInterval(300))
 require(checkETA == 200,

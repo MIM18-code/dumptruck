@@ -37,9 +37,9 @@ enum WebhookValidationError: Error, Equatable, CustomStringConvertible, Sendable
         case .invalidURL:
             return "Webhook URL is not a valid URL"
         case .schemeNotHTTPS:
-            return "Webhook URL must use the HTTPS scheme"
+            return "Webhook URL must start with https://"
         case .containsCredentials:
-            return "Webhook URL must not contain embedded username or password credentials"
+            return "Webhook URL can't include a username or password"
         case .containsFragment:
             return "Webhook URL must not contain a URL fragment (#)"
         case .missingHost:

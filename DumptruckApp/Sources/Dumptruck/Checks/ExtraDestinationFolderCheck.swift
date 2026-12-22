@@ -318,7 +318,7 @@ static func run() throws {
 
     // The running header counts every finished file once and names reuse.
     require(Job.copyFilesLine(copied: 15, alreadyOffloaded: 42, total: 129)
-                == "57 of 129 files done · 42 already offloaded",
+                == "57 of 129 files done, 42 already offloaded",
             "a retry's file line counts reused files and says so")
     require(Job.copyFilesLine(copied: 57, alreadyOffloaded: 0, total: 129) == "57 of 129 files done",
             "a fresh copy's file line")

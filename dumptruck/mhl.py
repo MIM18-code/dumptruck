@@ -66,12 +66,12 @@ def _reject_dtd(data):
     if b"\x00" in data:
         # UTF-16/32 prologs interleave NULs and could smuggle a DOCTYPE past
         # a byte scan; ASC MHL is UTF-8 and camera vendors write UTF-8.
-        return ("document contains NUL bytes (non-UTF-8 encoding?) — "
-                "refusing to parse")
+        return ("document contains NUL bytes (non-UTF-8 encoding?). "
+                "Refusing to read it.")
     for marker in (b"<!DOCTYPE", b"<!ENTITY"):
         if marker in data:
-            return ("document declares a DTD/entity — ASC MHL never does; "
-                    "refusing to parse untrusted entity expansion")
+            return ("document declares a DTD or XML entity, which ASC MHL never uses. "
+                    "Refusing to read it.")
     return None
 
 # XSD sequence order (xsd/ASCMHL.xsd HashType): c4, md5, sha1, xxh128, xxh3, xxh64.
@@ -142,7 +142,7 @@ def _open_mhl_fd(root_fd, create=False):
                 continue  # deleted between mkdir and open — retry
         raise OSError(errno.ENOENT,
                       f"{ASCMHL_DIR}/ keeps disappearing while being created "
-                      "— the card folder is being interfered with")
+                      "(something else is modifying the card folder)")
     try:
         return _open_dir_fd(ASCMHL_DIR, dir_fd=root_fd)
     except FileNotFoundError:
@@ -577,8 +577,8 @@ def write_ascmhl_bound(card_root, file_results, action="original", author=None,
                 recorded = _read_chain_fd(mhl_fd)
                 if recorded is None:
                     raise RuntimeError(
-                        "existing ASC MHL custody is broken; refusing to append a new "
-                        "generation: chain file unparseable")
+                        "existing ASC MHL history is damaged; cannot add a new "
+                        "manifest because the chain file is unreadable")
                 if recorded:
                     unchained = [name for _seq, name in gens if name not in recorded]
                     problems = _verify_chain_fd(mhl_fd, computed=chain_c4s)
@@ -593,14 +593,14 @@ def write_ascmhl_bound(card_root, file_results, action="original", author=None,
                     hard_problems = []
                 if hard_problems:
                     raise RuntimeError(
-                        "existing ASC MHL custody is broken; refusing to append a new "
+                        "existing ASC MHL history is damaged; cannot add a new "
                         f"generation: {'; '.join(hard_problems)}")
                 if unchained:
                     quarantined = _quarantine_unchained_locked(mhl_fd, unchained,
                                                                card_root)
-                    msg = (f"quarantined UNCHAINED generation evidence at {card_root}: "
+                    msg = (f"set aside incomplete ASC MHL manifest at {card_root}: "
                            f"{', '.join(os.path.basename(p) for p in quarantined)} "
-                           "(interrupted seal; preserved, NOT trusted or blessed)")
+                           "(interrupted write; kept for review, NOT trusted)")
                     if warnings is not None:
                         warnings.append(msg)
                     else:
@@ -624,9 +624,9 @@ def write_ascmhl_bound(card_root, file_results, action="original", author=None,
                                          author, chain_c4s)
                 if not _mhl_still_bound(_rfd, mhl_fd):
                     raise RuntimeError(
-                        f"{ASCMHL_DIR}/ was renamed or replaced during sealing "
-                        "— the sealed generation is not reachable at its "
-                        "canonical name")
+                        f"{ASCMHL_DIR}/ was renamed or replaced while writing checksums. "
+                        "The new manifest is not at its "
+                        "expected path.")
                 pin = os.fstat(mhl_fd)
                 return mhl_path, (pin.st_dev, pin.st_ino)
             except BaseException:
@@ -697,8 +697,8 @@ def _update_chain_locked(mhl_fd, new_generation, precomputed=None):
     recorded = _read_chain_fd(mhl_fd)
     if recorded is None:
         raise RuntimeError(
-            f"{_CHAIN_NAME} is unparseable — chain custody is broken; refusing to "
-            "reseal. Investigate the card folder before offloading to it again.")
+            f"{_CHAIN_NAME} is unreadable, so the checksum history is broken. Refusing to "
+            "write a new manifest. Inspect the card folder before offloading to it again.")
     generations = _generations_fd(mhl_fd)
     on_disk = {name for _seq, name in generations}
     recorded_names = set(recorded)
@@ -709,13 +709,13 @@ def _update_chain_locked(mhl_fd, new_generation, precomputed=None):
                   if unexpected else
                   f"new generation {new_generation} is missing from disk")
         raise RuntimeError(
-            f"ASC MHL chain is not append-only ({detail}) — refusing to bless "
-            "records that were not created by this transaction")
+            f"ASC MHL chain changed unexpectedly ({detail}). Refusing to accept "
+            "records that were not created by this offload.")
     missing = recorded_names - on_disk
     if missing:
         raise RuntimeError(
-            f"ASC MHL chain references missing generation(s): {sorted(missing)} — "
-            "refusing to rewrite the chain")
+            f"ASC MHL chain references missing manifests: {sorted(missing)}. "
+            "Refusing to update the chain.")
 
     ET.register_namespace("", ASCMHL_CHAIN_NS)
     root = ET.Element(f"{{{ASCMHL_CHAIN_NS}}}ascmhldirectory")
@@ -744,9 +744,9 @@ def _update_chain_locked(mhl_fd, new_generation, precomputed=None):
         prior = recorded.get(name)
         if prior is not None and prior != actual:
             raise RuntimeError(
-                f"generation {name} no longer matches its sealed chain entry "
-                "(manifest tampered or rotted) — REFUSING to reseal over the "
-                "evidence. Run 'dumptruck verify' and investigate.")
+                f"manifest {name} no longer matches its recorded chain entry "
+                "(file changed or damaged). REFUSING to write a new manifest over "
+                "it. Run Verify Old Copies (or 'dumptruck verify') and inspect the folder.")
         hl = ET.SubElement(root, f"{{{ASCMHL_CHAIN_NS}}}hashlist", {"sequencenr": str(seq)})
         ET.SubElement(hl, f"{{{ASCMHL_CHAIN_NS}}}path").text = name
         ET.SubElement(hl, f"{{{ASCMHL_CHAIN_NS}}}c4").text = prior if prior is not None else actual
@@ -886,17 +886,17 @@ def load_validated_history_bound(card_root, root_fd=None):
                     history = _read_history_fd(mhl_fd, card_root)
                 except (FileNotFoundError, RuntimeError, OSError, ET.ParseError,
                         ValueError, TypeError, AttributeError, KeyError) as e:
-                    return ([f"sealed history unreadable: {e}"], {}, None)
+                    return ([f"checksum history unreadable: {e}"], {}, None)
                 if not locked and (before != _read_chain_fd(mhl_fd)
                                    or _verify_chain_fd(mhl_fd)):
                     return (["ASC MHL history changed while it was read"], {}, None)
                 if not _mhl_still_bound(_rfd, mhl_fd):
                     return ([f"{ASCMHL_DIR}/ was renamed or replaced while its "
-                             "history was being read — not trusted"], {}, None)
+                             "history was being read. Not trusted."], {}, None)
                 pin = os.fstat(mhl_fd)
                 return ([], history, (pin.st_dev, pin.st_ino))
     except (RuntimeError, OSError) as e:
-        return ([f"sealed history unreadable: {e}"], {}, None)
+        return ([f"checksum history unreadable: {e}"], {}, None)
 
 
 def _verify_chain_fd(mhl_fd, computed=None):
@@ -905,9 +905,9 @@ def _verify_chain_fd(mhl_fd, computed=None):
         return [f"no {ASCMHL_DIR}/ generations found"]
     chain = _read_chain_fd(mhl_fd)
     if chain is None:
-        return ["chain file unparseable"]
+        return ["the chain file is unreadable"]
     if not chain:
-        return ["ascmhl_chain.xml missing — generation manifests cannot be trusted"]
+        return ["ascmhl_chain.xml is missing, so manifests cannot be trusted"]
     problems = []
     on_disk = {name for _seq, name in gens}
     for _seq, name in gens:
@@ -922,13 +922,13 @@ def _verify_chain_fd(mhl_fd, computed=None):
             # (round-10 finding 2 + round-11 findings 2/4).
             actual, sig = _c4_pinned(name, dir_fd=mhl_fd)
         except OSError as e:
-            problems.append(f"generation {name} unreadable as self-contained "
-                            f"custody ({e}) — refused")
+            problems.append(f"manifest {name} could not be read safely "
+                            f"({e}), refused")
             continue
         if computed is not None:
             computed[name] = (actual, sig)
         if actual != expected:
-            problems.append(f"generation {name} C4 MISMATCH — manifest tampered or rotted")
+            problems.append(f"manifest {name} C4 MISMATCH (file changed or damaged)")
     # Reverse direction: every chain entry must still exist, non-truncated —
     # a deleted or zeroed generation (and the files only it sealed) must never
     # pass a completeness audit (round-3 finding).
@@ -965,7 +965,7 @@ def verify_chain(card_root, computed=None, root_fd=None):
                     f"{ASCMHL_DIR}/ was renamed or replaced during verification"]
             return problems
     except (OSError, RuntimeError) as e:
-        return [f"{ASCMHL_DIR}/ is not a self-contained directory ({e}) — refused"]
+        return [f"{ASCMHL_DIR}/ is not a plain folder ({e}), refused"]
 
 
 def _read_history_fd(mhl_fd, card_root):
@@ -981,16 +981,16 @@ def _read_history_fd(mhl_fd, card_root):
                 data = f.read(MAX_MANIFEST_BYTES + 1)
         except ET.ParseError as e:
             raise RuntimeError(
-                f"generation manifest {name} is unparseable — the card's history "
-                f"is corrupt or tampered ({e}); refuse to trust it") from e
+                f"manifest {name} is unreadable; the card's history "
+                f"may be damaged or altered ({e}), so it is not trusted") from e
         except OSError as e:
             raise RuntimeError(
-                f"generation manifest {name} could not be read — refuse to trust "
-                f"the card's history ({e})") from e
+                f"manifest {name} could not be read, so the card's history "
+                f"is not trusted ({e})") from e
         if len(data) > MAX_MANIFEST_BYTES:
             raise RuntimeError(
                 f"generation manifest {name} exceeds the {MAX_MANIFEST_BYTES}-byte "
-                "safety limit — refuse to trust the card's history")
+                "safety limit, so the card's history is not trusted")
         if (dtd_problem := _reject_dtd(data)):
             raise RuntimeError(
                 f"generation manifest {name}: {dtd_problem}")
@@ -998,8 +998,8 @@ def _read_history_fd(mhl_fd, card_root):
             tree = ET.ElementTree(ET.fromstring(data))
         except ET.ParseError as e:
             raise RuntimeError(
-                f"generation manifest {name} is unparseable — the card's history "
-                f"is corrupt or tampered ({e}); refuse to trust it") from e
+                f"manifest {name} is unreadable; the card's history "
+                f"may be damaged or altered ({e}), so it is not trusted") from e
         root = tree.getroot()
         if root.tag != f"{{{ASCMHL_NS}}}hashlist":
             raise RuntimeError(
@@ -1012,7 +1012,7 @@ def _read_history_fd(mhl_fd, card_root):
             total_entries += 1
             if total_entries > MAX_MANIFEST_ENTRIES:
                 raise RuntimeError(
-                    f"sealed history exceeds the {MAX_MANIFEST_ENTRIES}-entry "
+                    f"checksum history exceeds the {MAX_MANIFEST_ENTRIES}-entry "
                     "safety limit")
             p = h.find("m:path", ns)
             if p is None or not p.text:
@@ -1072,7 +1072,7 @@ def _read_history_fd(mhl_fd, card_root):
             files[rel] = entry
     if total_entries > 0 and not files:
         raise RuntimeError(
-            "sealed history contains no usable hash records; refuse to trust it")
+            "checksum history contains no usable hash records, so it is not trusted")
     return files
 
 

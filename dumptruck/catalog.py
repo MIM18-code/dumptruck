@@ -117,7 +117,7 @@ def _import(db, path, stamp, receipt):
     camera, reel = _text(receipt.get("camera")), _text(receipt.get("reel"))
     old = db.execute("SELECT run FROM imports WHERE path=?", (str(path),)).fetchone()
     if old and old[0] != run:
-        raise ValueError("The receipt changed identity.")
+        raise ValueError("The receipt file changed while being read.")
     db.execute("DELETE FROM clips WHERE run=?", (run,))
     for item in receipt.get("files", []):
         relative = item["path"]
@@ -157,22 +157,25 @@ def metadata(row):
     return json.loads(row["probe"]) or json.loads(row["metadata"])
 
 
+_CODEC_NAMES = {"prores": "ProRes", "h264": "H.264", "hevc": "HEVC", "dnxhd": "DNxHD"}
+
+
 def facts(probe):
     parts = []
     video = probe.get("video")
     if isinstance(video, dict):
-        parts.append(f'{video.get("width", "?")} × {video.get("height", "?")} · '
-                     f'{video.get("codec", "?")} · {video.get("fps", "?")} fps')
+        parts.append(f'{video.get("width", "?")} × {video.get("height", "?")}, '
+                     f'{_CODEC_NAMES.get(video.get("codec"), video.get("codec", "?"))}, {video.get("fps", "?")} fps')
     audio = probe.get("audio")
     if isinstance(audio, dict):
-        parts.append(" · ".join(str(s) for s in (
+        parts.append(", ".join(str(s) for s in (
             audio.get("codec"), f'{audio.get("channels", "?")} ch',
             f'{audio.get("sample_rate", "?")} Hz',
             f'{audio["bits"]} bit' if audio.get("bits") else "") if s))
     seconds = probe.get("duration_s")
     if isinstance(seconds, (float, int)) and math.isfinite(seconds) and seconds > 0:
         parts.append(f"{seconds:.2f} s")
-    return " / ".join(parts)[:1024]
+    return ", ".join(parts)[:1024]
 
 
 def summary(row):
@@ -206,7 +209,7 @@ def search(db, query="", run="", flagged=False, offset=0, issues=False):
 
 def copies(db, row, *, path=None):
     matches = db.execute("""
-        SELECT k.root,k.path,k.state,c.run,c.secondary FROM copies k JOIN clips c ON c.id=k.id
+        SELECT k.root,k.path,k.state,c.run,c.secondary,c.label AS roll,c.day FROM copies k JOIN clips c ON c.id=k.id
         WHERE c.id=? OR (c.digest=? AND c.bytes=? AND c.digest <> '')
         ORDER BY c.id=? DESC, c.generated DESC
     """, (row["id"], row["digest"], row["bytes"], row["id"]))

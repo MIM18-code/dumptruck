@@ -92,7 +92,7 @@ final class ProductionTask: ObservableObject {
                             if !line.isEmpty { try await consume(line) }
                         }
                         if buffer.count > 8 * 1024 * 1024 {
-                            throw ProductionError("The task output exceeded the display limit.")
+                            throw ProductionError("There is too much output to show. Try a smaller folder or a single roll.")
                         }
                     } catch {
                         problem = error.localizedDescription
@@ -108,9 +108,9 @@ final class ProductionTask: ObservableObject {
             let reason = await diagnostic.value
             if let problem { return problem }
             if child.terminationStatus != 0 {
-                return reason.isEmpty ? "The background task stopped before finishing." : reason
+                return reason.isEmpty ? "The task stopped before finishing. Try again." : reason
             }
-            return buffer.isEmpty ? "" : "The background task returned an incomplete result."
+            return buffer.isEmpty ? "" : "The task returned an incomplete result. Try again."
         }
         Task {
             let failure = await worker.value

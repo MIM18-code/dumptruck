@@ -201,21 +201,21 @@ static func requireThrows(_ body: () throws -> Void, _ message: String) {
 
         // Absolute path (leading /)
         let errAbs = TemplateRenderer.validate("/Project/Raws", context: ctx)
-        require(errAbs != nil && errAbs!.contains("relative path"),
+        require(errAbs != nil && errAbs!.contains("can't start with /"),
                 "Absolute path should be rejected: \(String(describing: errAbs))")
 
         // Traversal (..)
         let errTrav1 = TemplateRenderer.validate("../escape", context: ctx)
-        require(errTrav1 != nil && errTrav1!.contains("traversal"),
+        require(errTrav1 != nil && errTrav1!.contains("can't contain . or .."),
                 "Parent traversal should be rejected: \(String(describing: errTrav1))")
 
         let errTrav2 = TemplateRenderer.validate("{Project}/../../etc", context: ctx)
-        require(errTrav2 != nil && errTrav2!.contains("traversal"),
+        require(errTrav2 != nil && errTrav2!.contains("can't contain . or .."),
                 "Embedded traversal should be rejected: \(String(describing: errTrav2))")
 
         // Dot (.)
         let errDot = TemplateRenderer.validate("./local/Raws", context: ctx)
-        require(errDot != nil && errDot!.contains("traversal"),
+        require(errDot != nil && errDot!.contains("can't contain . or .."),
                 "Dot component should be rejected: \(String(describing: errDot))")
     }
 
@@ -229,12 +229,12 @@ static func requireThrows(_ body: () throws -> Void, _ message: String) {
 
         // Empty component //
         let errEmptyComp = TemplateRenderer.validate("{Project}//Raws", context: ctx)
-        require(errEmptyComp != nil && errEmptyComp!.contains("empty path components"),
+        require(errEmptyComp != nil && errEmptyComp!.contains("can't contain //"),
                 "Double slash should be rejected: \(String(describing: errEmptyComp))")
 
         // Whitespace only
         let errWhitespace = TemplateRenderer.validate("   ", context: ctx)
-        require(errWhitespace != nil && errWhitespace!.contains("whitespace"),
+        require(errWhitespace != nil && errWhitespace!.contains("blank"),
                 "Whitespace-only template should be rejected: \(String(describing: errWhitespace))")
 
         // Folder name starting with space
@@ -514,7 +514,7 @@ static func requireThrows(_ body: () throws -> Void, _ message: String) {
 
         require(report.renderedPath == "FEATURE_DOC/CARD_A01/ROLL_A01/20260822/2026/08/22/ARRI_RAW/A001R2/JOB_ABCD1234",
                 "Rendered path mismatch: \(report.renderedPath)")
-        require(report.summaryDescription == "All 10 tokens resolved",
+        require(report.summaryDescription == "All 10 placeholders filled in",
                 "Summary description mismatch: \(report.summaryDescription)")
     }
 
@@ -658,7 +658,7 @@ static func requireThrows(_ body: () throws -> Void, _ message: String) {
         // Excessive path component count (> 64)
         let excessiveComps = (1...65).map { "f\($0)" }.joined(separator: "/")
         let errComps = TemplateRenderer.validate(excessiveComps, context: ctx)
-        require(errComps != nil && errComps!.contains("maximum component count"),
+        require(errComps != nil && errComps!.contains("too many nested folders"),
                 "Excessive component count must fail closed: \(String(describing: errComps))")
         require(!TemplateRenderer.preflight(excessiveComps, context: ctx).isSafe,
                 "Excessive component count preflight must fail safe check")
@@ -666,7 +666,7 @@ static func requireThrows(_ body: () throws -> Void, _ message: String) {
         // Excessive component length (> 255)
         let longComp = String(repeating: "c", count: 256)
         let errCompLen = TemplateRenderer.validate("\(longComp)/Raws", context: ctx)
-        require(errCompLen != nil && errCompLen!.contains("component exceeds maximum length"),
+        require(errCompLen != nil && errCompLen!.contains("is too long"),
                 "Excessive component length must fail closed: \(String(describing: errCompLen))")
         require(!TemplateRenderer.preflight("\(longComp)/Raws", context: ctx).isSafe,
                 "Excessive component length preflight must fail safe check")

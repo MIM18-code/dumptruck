@@ -205,6 +205,12 @@ extension ShootDayCheck {
             }
             try require(clips.qcTask.error == nil && clips.detail?.clip.status == "Passed",
                         "sound check · \(clips.qcTask.error ?? clips.detail?.findings.joined() ?? "")")
+            clips.scan(model, location: location, wholeRoll: true, quick: true)
+            try await wait("quick check") {
+                !clips.qcTask.running && !clips.searchTask.running && !clips.detailsTask.running
+            }
+            try require(clips.outcome.contains("1 not ProRes, skipped") && clips.detail?.clip.status == "Passed",
+                        "quick check replaced a full result · \(clips.qcTask.error ?? clips.outcome)")
             try require(!location.secondary, "search selected the archive instead of the primary")
             try Data("short".utf8).write(to: URL(fileURLWithPath: location.path))
             try require(location.playbackURL(bytes: Int64(wav.count), book: book) == nil,

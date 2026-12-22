@@ -680,7 +680,7 @@ def _load_history(card_root, warn=None, root_fd=None):
     if problems:
         real = [p for p in problems if "no ascmhl/ generations" not in p]
         if real and warn:
-            warn(f"{card_root}: sealed history NOT trusted this run: {'; '.join(real)}")
+            warn(f"{card_root}: saved checksum history NOT trusted this run: {'; '.join(real)}")
         return {}, None
     return history, ident
 
@@ -920,7 +920,7 @@ def _commit_noreplace(dir_fd, tmp_name, final_name):
         err = ctypes.get_errno()
         if err == errno.EEXIST:
             raise FileExistsError(errno.EEXIST,
-                                  "file appeared at the final path after adjudication",
+                                  "file appeared at the destination while copying",
                                   final_name)
         if err not in (errno.ENOTSUP, errno.EINVAL):
             raise OSError(err, os.strerror(err), final_name)
@@ -930,7 +930,7 @@ def _commit_noreplace(dir_fd, tmp_name, final_name):
         pass
     else:
         raise FileExistsError(errno.EEXIST,
-                              "file appeared at the final path after adjudication",
+                              "file appeared at the destination while copying",
                               final_name)
     os.rename(tmp_name, final_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
 
@@ -1552,7 +1552,7 @@ def _seal_manifests(result, card_roots, root_fds, root_pins, ev):
         try:
             if not _still_pinned(cr, root_pins[cr]):
                 result.identity_failed_roots.append(cr)
-                raise RuntimeError("destination changed identity at sealing time")
+                raise RuntimeError("destination changed while writing checksums")
             _drop_vanished_copies(result, cr, root_fds[cr], ev)
             # Binding reference: the ascmhl/ identity trusted history was
             # loaded from (round-14 finding 1). A fresh card has none yet —
@@ -1573,8 +1573,8 @@ def _seal_manifests(result, card_roots, root_fds, root_pins, ev):
                 # after write_ascmhl returned (round-15 PR review finding 1).
                 if expected is not None and gen_ident != expected:
                     raise _SealBindingError(
-                        f"{ASCMHL_DIRNAME}/ was replaced between trust and "
-                        "sealing, so the checksum list did not land where "
+                        f"{ASCMHL_DIRNAME}/ was replaced before "
+                        "writing checksums, so the checksum list did not land where "
                         "this run checked")
                 expected = gen_ident
             legacy = mhl.write_mhl_v11(cr, result.files, result.started_at,
@@ -1588,7 +1588,7 @@ def _seal_manifests(result, card_roots, root_fds, root_pins, ev):
             if expected is not None and _ascmhl_ident(root_fds[cr]) != expected:
                 raise _SealBindingError(
                     f"{ASCMHL_DIRNAME}/ was renamed or replaced during "
-                    "sealing, so what is there now is not what this run "
+                    "writing checksums, so what is there now is not what this run "
                     "verified")
             if expected is not None:
                 bindings[cr] = expected
@@ -1776,7 +1776,7 @@ def offload(
             # they were left out.
             raise RuntimeError(
                 f"There are no copyable files on {source_root}: "
-                f"{len(scan_warnings)} item(s) were skipped, for example "
+                f"{len(scan_warnings)} {'item was' if len(scan_warnings) == 1 else 'items were'} skipped, for example "
                 f"{scan_warnings[0]}. Nothing was copied.")
         raise RuntimeError(
             f"There are no copyable files on {source_root}. The card is empty, "
@@ -1887,7 +1887,7 @@ def offload(
         source_pin = (_sst.st_dev, _sst.st_ino)
         if source_pin != _scan_pin:
             raise RuntimeError(
-                "The source changed identity between the scan and the start "
+                "The source changed between the scan and the start "
                 "(the card was swapped or remounted). Start again. Nothing was copied.")
         result.source_identity = source_pin
         result.whole_volume = original is None and not result.loose_files and _is_volume_root(
@@ -1978,10 +1978,9 @@ def offload(
                 if stores == macio.UNKNOWN_DEVICE and not macio.share_on_this_mac(volume):
                     result.counted_shares.add(cr)
                     share_volumes[cr] = volume
-        result.verify_schedule = _verify_schedule(
-            card_roots, result.physical_stores_by_root)
         verify_admission = _VerifyAdmissionGovernor(
             card_roots, result.physical_stores_by_root)
+        result.verify_schedule = verify_admission.schedule
 
         for cr in card_roots:
             # Another offload refused before writing takes its folder and
@@ -2199,7 +2198,7 @@ def _overlap_source_reread(source_root):
     return not any(_device_is_solid_state(s) is False for s in stores)
 
 
-def _verify_schedule(card_roots, physical_stores_by_root):
+def _verify_schedule(card_roots, physical_stores_by_root, solid_state_by_store=None):
     """Choose once from the pinned topology. Unknown media retain overlap."""
     override = os.environ.get("DUMPTRUCK_VERIFY_PER_FILE")
     if override == "1":
@@ -2215,7 +2214,10 @@ def _verify_schedule(card_roots, physical_stores_by_root):
     if len(stores) != 1:
         return "overlap"
     try:
-        return "per_file" if _device_is_solid_state(next(iter(stores))) is True else "overlap"
+        store = next(iter(stores))
+        solid = (solid_state_by_store[store] if solid_state_by_store is not None
+                 else _device_is_solid_state(store))
+        return "per_file" if solid is True else "overlap"
     except Exception:
         return "overlap"
 
@@ -2237,13 +2239,16 @@ class _VerifyAdmissionGovernor:
                 if store not in solid_state_by_store:
                     try:
                         solid_state_by_store[store] = _device_is_solid_state(store)
-                    except Exception:  # classification failure preserves SSD scheduling
-                        solid_state_by_store[store] = True
+                    except Exception:  # Unknown media retain overlap.
+                        solid_state_by_store[store] = None
                 if solid_state_by_store[store] is False:
                     locks_by_store.setdefault(store, threading.Lock())
                     rotational.append(store)
             self._stores_by_root[cr] = tuple(rotational)
         self._locks_by_store = locks_by_store
+        # Use this job's medium probe for both decisions. A second diskutil
+        # call on the same whole disk delays even a fully duplicated roll.
+        self.schedule = _verify_schedule(card_roots, physical_stores_by_root, solid_state_by_store)
 
     @contextlib.contextmanager
     def _admit(self, stores):
@@ -2408,8 +2413,8 @@ class _VerifyCommitWorker(threading.Thread):
         except FileExistsError:
             return FileExistsError(
                 errno.EEXIST,
-                "NAME COLLISION: a file appeared at the final path after "
-                "adjudication. Existing file preserved; staged copy discarded.")
+                "NAME COLLISION: a file appeared at the destination while "
+                "copying. Existing file kept; new copy discarded.")
         except OSError as e:
             return e
 
@@ -2947,9 +2952,9 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                         fr.dest_status[cr] = "failed"
                         with iolock:
                             result.errors.append(
-                                f"{entry.rel_path} -> {cr}: TRUSTED COPY DIVERGES from current "
-                                "source (source changed in place, or the sealed history no "
-                                "longer matches). Nothing skipped; resolve manually.")
+                                f"{entry.rel_path} -> {cr}: earlier copy no longer matches current "
+                                "source (the source changed, or the saved checksum history no "
+                                "longer matches). Nothing skipped. Compare both files before clearing the card.")
                         ev({"event": "trusted_divergence", "path": entry.rel_path,
                             "destination": cr})
                         continue
@@ -3193,7 +3198,7 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
         ok = _still_pinned(source_root, source_pin)
         if not ok:
             result.errors.append(
-                f"The source changed identity {when} (the card was swapped or "
+                f"The source changed {when} (the card was swapped or "
                 "remounted), so this run's read of the card proves nothing. "
                 "Offload again from the card.")
         return ok
@@ -3222,7 +3227,7 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
     def _require_pinned(cr, when):
         if not _still_pinned(cr, root_pins[cr]):
             raise RuntimeError(
-                f"{cr}: the destination changed identity {when} (the drive was "
+                f"{cr}: the destination changed {when} (the drive was "
                 "swapped or remounted). Start again. Nothing was copied.")
 
     def _hist_warn(msg):
@@ -3230,10 +3235,10 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
         ev({"event": "source_warning", "message": msg})
     history = {}
     for cr in card_roots:
-        _require_pinned(cr, "before reading sealed history")
+        _require_pinned(cr, "before reading checksum history")
         history[cr], _hist_ident = _load_history(cr, warn=_hist_warn,
                                                  root_fd=root_fds[cr])
-        _require_pinned(cr, "after reading sealed history")
+        _require_pinned(cr, "after reading checksum history")
         if history[cr]:
             # Custody identity captured UNDER the validation lock, for the
             # sealing-time binding recheck (round-14 finding 1): trust
@@ -3254,7 +3259,7 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
     needed_by_dev, free_by_dev, roots_by_dev = {}, {}, {}
     reserved_names = frozenset(_name_key(e.rel_path) for e in entries)
     for cr in card_roots:
-        _require_pinned(cr, "before free-space preflight")
+        _require_pinned(cr, "before the free-space check")
         try:
             dev = os.stat(cr).st_dev
             # APFS volumes of one container (/dev/diskNsM, same diskN) have
@@ -3285,10 +3290,10 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
             needed_by_dev[dev] = needed_by_dev.get(dev, 0) + needed
         except OSError as e:
             raise RuntimeError(
-                f"{cr}: free-space preflight could not inspect the pinned "
+                f"{cr}: free-space check could not inspect "
                 f"destination: {e}") from e
         finally:
-            _require_pinned(cr, "after free-space preflight")
+            _require_pinned(cr, "after the free-space check")
     for dev, needed in needed_by_dev.items():
         free = free_by_dev[dev]
         need = int(needed * 1.02 + 64 * 1024 * 1024)
@@ -3405,8 +3410,8 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
             result.identity_failed_roots.append(cr)
             result.errors.append(
                 f"{cr}: destination volume changed during the job (unmounted or "
-                "replaced) — the verified set may be split across two volumes. "
-                "Nothing at this destination can be attested; re-run the offload.")
+                "replaced). The verified files may be split across two drives. "
+                "Nothing at this destination counts as verified. Run the offload again.")
 
     # Preserve camera-written ASC MHL history: copied verbatim into a
     # quarantine folder so OUR chain in ascmhl/ never mutates verified bytes.
@@ -3427,7 +3432,7 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
         result.source_grew_after_scan = True
         result.warnings.append(
             f"camera-written {ASCMHL_DIRNAME}/ appeared on the source during "
-            "the offload — the source tree changed; re-run the offload.")
+            "the offload. The card changed; run the offload again.")
     if _hist_now and not _source_intact("before camera-history preservation"):
         result.camera_history_failed = True
         _hist_now = False
@@ -3463,8 +3468,8 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
                     result.camera_history_failed = True
                     result.warnings.append(
                         f"camera-written {ASCMHL_DIRNAME}/ changed between the "
-                        "initial scan and preservation — custody evidence is "
-                        "not the scan-time evidence; do not wipe.")
+                        "initial scan and the copy, so the saved records are not the "
+                        "ones first scanned. Keep the card and run the offload again.")
                 result.warnings.append(
                     f"camera-written {ASCMHL_DIRNAME}/ preserved as {archive}/ at {cr}")
             except (OSError, RuntimeError) as e:
@@ -3612,19 +3617,19 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
             result.source_grew_after_scan = True
             result.uncopied_source_objects += len(new_warnings)
             result.warnings.append(
-                f"{len(new_warnings)} uncopyable object(s) appeared on the source "
-                f"DURING the offload (e.g. {new_warnings[0]}) — their content is "
-                "NOT at the destinations. Resolve and run the offload again.")
+                f"{len(new_warnings)} uncopyable {'item' if len(new_warnings) == 1 else 'items'} appeared on the card "
+                f"DURING the offload (for example {new_warnings[0]}). Their content is "
+                "NOT at the destinations. Check the card and run the offload again.")
         if dir_changes:
             result.source_grew_after_scan = True
             result.warnings.append(
-                f"the source directory tree changed during the offload "
-                f"(e.g. {dir_changes[0]}) — run the offload again.")
+                f"folders on the card changed during the offload "
+                f"(for example {dir_changes[0]}). Run the offload again.")
         if appeared or changed:
             result.source_grew_after_scan = True
             examples = (appeared + changed)[0]
             msg = (f"{len(appeared)} file(s) appeared and {len(changed)} changed on the "
-                   f"source DURING the offload (e.g. {examples}) — those bytes were NOT "
+                   f"card DURING the offload (for example {examples}). Those bytes were NOT "
                    "copied. Run the offload again.")
             result.warnings.append(msg)
             ev({"event": "source_changed_after_scan",
@@ -3664,8 +3669,8 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
                 result.source_grew_after_scan = True
                 result.camera_history_failed = True
                 result.warnings.append(
-                    "camera-written ascmhl/ changed after it was preserved — "
-                    "run the offload again before wiping the source")
+                    "camera-written ascmhl/ changed after it was copied. "
+                    "Run the offload again before clearing the card")
     except (OSError, RuntimeError) as e:
         if result.incoming.scopes:
             result.incoming_unusable = True

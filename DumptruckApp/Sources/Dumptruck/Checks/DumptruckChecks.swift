@@ -8,6 +8,9 @@ package enum DumptruckChecks {
             print("ShootDayCheck: PASS")
             return
         }
+        ArcadeRulesCheck.run()
+        print("ArcadeRulesCheck: PASS")
+
         await BatchSourceStagingCheck.run()
         print("BatchSourceStagingCheck: PASS")
 

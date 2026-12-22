@@ -147,19 +147,19 @@ enum ReceiptParseError: LocalizedError, Equatable {
         case let .unreadableFile(reason):
             return "Cannot read receipt file: \(reason)"
         case let .receiptNotRegular(path):
-            return "Receipt path is not a regular file: \(path)."
+            return "Receipt path is not a file: \(path)."
         case let .receiptChangedDuringRead(path):
             return "Receipt changed while it was being read: \(path). Dumptruck discarded the result."
         case let .invalidReceiptPath(path):
-            return "Receipt path is not a canonical, authorized receipt path: \(path)."
+            return "Receipt path is outside this job's allowed folders: \(path)."
         case let .fileTooLarge(current, max):
-            return "Receipt file size (\(current) bytes) exceeds safe parsing cap of \(max) bytes."
+            return "Receipt file is too large to read (\(current) bytes; limit is \(max) bytes)."
         case let .tooManyItems(field, count, maximum):
             return "Receipt field '\(field)' contains \(count) items; the safe limit is \(maximum)."
         case let .pathOutsideJobScope(path, scope):
             return "The path '\(path)' is outside the job folder '\(scope)'."
         case let .pathTraversalDetected(path):
-            return "Path traversal ('..' or invalid characters) detected in '\(path)'."
+            return "Path '\(path)' contains '..' or invalid characters."
         case let .invalidJSON(detail):
             return "Receipt contains invalid JSON: \(detail)"
         case let .missingRequiredField(field):

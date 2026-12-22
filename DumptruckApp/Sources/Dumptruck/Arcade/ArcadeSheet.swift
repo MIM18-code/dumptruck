@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-/// The Dump Yard: four mini games for the wait while a card hauls. Opened
+/// The Dump Yard: seven mini games for the wait while a card hauls. Opened
 /// from the toolbar; entirely cosmetic — no game may ever obscure a verdict
 /// (it lives in a sheet the operator dismisses).
 struct ArcadeSheet: View {
@@ -9,7 +9,14 @@ struct ArcadeSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(ReceiptVisibility.clearedIDsKey) private var clearedIDsRaw = ""
-    @State private var game = 0
+    /// nil shows the game list.
+    @State private var game: ArcadeGame? = nil
+    /// Highlighted in the list; follows the pointer and the arrow keys.
+    @State private var menuSelection: ArcadeGame = .gravelDrop
+    /// Games opened this session stay mounted, paused, when the player goes
+    /// back to the list, so stepping out never throws a run away. Only the
+    /// game on screen is ever unpaused.
+    @State private var opened: [ArcadeGame] = []
     @State private var windowVisible = true
     /// The sheet's window is key. Opening Settings (⌘,) or Help on top keeps
     /// the app active and the sheet visible, so scenePhase and occlusion both
@@ -22,21 +29,28 @@ struct ArcadeSheet: View {
     @State private var seenFailures: Set<UUID> = []
 
     private var title: some View {
-        Label("The Dump Yard", systemImage: "gamecontroller.fill")
-            .labelStyle(.titleAndIcon)
-            .font(.headline)
-            .fixedSize()
-    }
-
-    private var gamePicker: some View {
-        Picker("Game", selection: $game) {
-            Text("Gravel Drop").tag(0)
-            Text("Checksum Pairs").tag(1)
-            Text("Convoy").tag(2)
-            Text("Scavenger").tag(3)
+        HStack(spacing: 8) {
+            if let current = game {
+                Button {
+                    showMenu()
+                } label: {
+                    Label("All Games", systemImage: "chevron.left")
+                        .labelStyle(.titleAndIcon)
+                }
+                .buttonStyle(HoverHighlightButtonStyle())
+                .foregroundStyle(.secondary)
+                .keyboardShortcut("[", modifiers: .command)
+                .help("Back to the game list (⌘[). Your run waits here.")
+                Text(current.title)
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+            } else {
+                Label("The Dump Yard", systemImage: "gamecontroller.fill")
+                    .labelStyle(.titleAndIcon)
+                    .font(.headline)
+            }
         }
-        .pickerStyle(.segmented)
-        .labelsHidden()
+        .fixedSize()
     }
 
     private var closeButton: some View {
@@ -47,25 +61,39 @@ struct ArcadeSheet: View {
             .fixedSize()
     }
 
+    private func showMenu() {
+        if let current = game { menuSelection = current }
+        ArcadeSounds.stopAll()
+        game = nil
+    }
+
+    private func open(_ g: ArcadeGame) {
+        if !opened.contains(g) { opened.append(g) }
+        game = g
+    }
+
+    @ViewBuilder
+    private func gameView(_ g: ArcadeGame, paused: Bool) -> some View {
+        switch g {
+        case .gravelDrop: GravelDropView(paused: paused)
+        case .convoy: ConvoyView(paused: paused)
+        case .scavenger: ScavengerView(paused: paused)
+        case .syncSlate: SyncSlateView(paused: paused)
+        case .checksumPairs: ChecksumPairsView(paused: paused)
+        case .drivePacker: DrivePackerView(paused: paused)
+        case .patchBay: PatchBayView(paused: paused)
+        }
+    }
+
     var body: some View {
         let status = statusJob
         let alarm = alarmJob(excluding: status?.id)
         let interruption = interruptingAlarm
         VStack(spacing: 12) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 12) {
-                    title
-                    gamePicker.fixedSize()
-                    closeButton
-                }
-                VStack(spacing: 8) {
-                    HStack {
-                        title
-                        Spacer()
-                        closeButton
-                    }
-                    gamePicker
-                }
+            HStack(spacing: 12) {
+                title
+                Spacer(minLength: 8)
+                closeButton
             }
             if let job = status {
                 ArcadeJobStatus(job: job)
@@ -85,16 +113,23 @@ struct ArcadeSheet: View {
             Group {
                 let live = scenePhase == .active && windowVisible && windowKey && interruption == nil
                 ZStack {
-                    Group {
-                        switch game {
-                        case 0: GravelDropView(paused: !live)
-                        case 1: ChecksumPairsView(paused: !live)
-                        case 2: ConvoyView(paused: !live)
-                        default: ScavengerView(paused: !live)
-                        }
+                    ForEach(opened) { g in
+                        let shown = g == game
+                        gameView(g, paused: !live || !shown)
+                            .opacity(shown ? 1 : 0)
+                            .allowsHitTesting(live && shown)
+                            .accessibilityHidden(!live || !shown)
+                            // A hidden game must not take focus or answer
+                            // Return with its own default button.
+                            .disabled(!shown)
                     }
-                    .allowsHitTesting(live)
-                    .accessibilityHidden(!live)
+                    if game == nil {
+                        ArcadeMenu(play: open, selection: $menuSelection)
+                            // The alert covers the menu, so keys and
+                            // VoiceOver must not reach the games behind it.
+                            .disabled(interruption != nil)
+                            .accessibilityHidden(interruption != nil)
+                    }
                     if let alarm = interruption {
                         VStack(spacing: 10) {
                             ContentUnavailableView("A card needs you",
@@ -108,7 +143,7 @@ struct ArcadeSheet: View {
                             }
                         }
                         .background(.regularMaterial)
-                    } else if !live {
+                    } else if !live, game != nil {
                         ContentUnavailableView("Dump Yard paused",
                                                systemImage: "pause.circle",
                                                description: Text(scenePhase == .active && windowVisible
@@ -121,8 +156,10 @@ struct ArcadeSheet: View {
                             .onTapGesture { refreshWindowVisibility() }
                     }
                 }
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .environment(\.arcadeShowMenu, showMenu)
             }
-            .frame(minWidth: 480, minHeight: 380)
+            .frame(minWidth: 600, minHeight: 440)
         }
         .padding(16)
         .onChange(of: game) { _, _ in
@@ -287,35 +324,5 @@ struct ArcadeJobStatus: View {
         .padding(.horizontal, 10).padding(.vertical, 6)
         .background(.quaternary.opacity(0.35), in: .rect(cornerRadius: 8))
         .accessibilityElement(children: .combine)
-    }
-}
-
-/// Keep the timer stopped until the player has read the controls and chosen
-/// Start. Returning to a window must preserve that choice.
-enum ArcadeRunPhase { case ready, playing, over }
-
-struct ArcadeStartPanel: View {
-    let title: String
-    let goal: String
-    let controls: String
-    let start: () -> Void
-
-    var body: some View {
-        VStack(spacing: 10) {
-            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
-            Text(goal).font(.body)
-            Text(controls).font(.callout)
-            Button("Start", action: start)
-                .buttonStyle(.borderedProminent)
-                .tint(Semantics.running)
-                .keyboardShortcut(.defaultAction)
-            Text("Press Space or Return to start.")
-                .font(Typo.hint)
-                .foregroundStyle(.secondary)
-        }
-        .multilineTextAlignment(.center)
-        .padding(20)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-        .padding(.horizontal, 16)
     }
 }

@@ -16,18 +16,17 @@ struct BackupQueueView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("Backup queue").font(.title2.weight(.semibold))
-                Spacer()
-                if model.isDispatchPaused { Label("Queue paused", systemImage: "pause.circle") }
-                Button("Check connections") {
-                    model.refreshVolumes()
-                    model.dispatchBackupIfIdle()
-                }
-            }
-            GroupBox {
+            Group {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Automatic backups for \(project.isEmpty ? "Untitled" : project)").font(.headline)
+                    HStack {
+                        Text("Automatic backups for \(project.isEmpty ? "Untitled" : project)").font(.headline)
+                        Spacer()
+                        if model.isDispatchPaused { Label("Queue paused", systemImage: "pause.circle") }
+                        Button("Check Connections") {
+                            model.refreshVolumes()
+                            model.dispatchBackupIfIdle()
+                        }
+                    }
                     if let destination {
                         HStack {
                             Label(destination.connected ? "Connected" : "Waiting for drive",
@@ -35,13 +34,13 @@ struct BackupQueueView: View {
                             Text(destination.path).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
                             Spacer()
                             Button("Change…", action: chooseTarget)
-                            Button("Turn off") { book.update(project) { $0.secondary = nil } }
+                            Button("Turn Off") { book.update(project) { $0.secondary = nil } }
                         }
                     } else {
-                        Button("Choose archive folder…", action: chooseTarget)
+                        Button("Choose Archive Folder…", action: chooseTarget)
                             .buttonStyle(.borderedProminent)
                     }
-                    Text("Choose a separate drive or network folder. New offloads recheck existing files. Dumptruck archives verified copies when the queue is idle and checks them against the original receipt. Backups never release a card.")
+                    Text("Choose a separate drive or network folder. Dumptruck copies verified rolls there when the queue is idle and checks them against the original receipt. While this is on, new offloads also recheck files already on your drives. Backups never release a card.")
                         .fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary)
                     if !book.data.backups.isEmpty {
                         Text("Changing the folder or turning off automatic backups keeps existing backups in the list.")
@@ -53,10 +52,10 @@ struct BackupQueueView: View {
                             Picker("Earlier roll", selection: $rollID) {
                                 Text("Choose a verified roll").tag(UUID?.none)
                                 ForEach(rolls) { row in
-                                    Text("\(row.day) · \(row.label) · \(row.scope?.title ?? "Copy")").tag(Optional(row.id))
+                                    Text("\(row.label), \(row.day), \(row.scope?.title ?? "Copy")").tag(Optional(row.id))
                                 }
                             }.frame(maxWidth: 350)
-                            Button("Queue backup") {
+                            Button("Queue Backup") {
                                 if let roll = rolls.first(where: { $0.id == rollID }) {
                                     issue = model.queueBackup(roll, to: destination)
                                 }
@@ -64,19 +63,23 @@ struct BackupQueueView: View {
                         }
                     }
                     if let issue { Text(issue).foregroundStyle(Semantics.warningText) }
-                }.padding(9).frame(maxWidth: .infinity, alignment: .leading)
+                }.padding(14).frame(maxWidth: .infinity, alignment: .leading).stagePanel()
             }
             if book.data.backups.isEmpty {
                 ContentUnavailableView("No backups queued", systemImage: "externaldrive",
                                        description: Text("Each backup copies from an existing verified drive, never the original camera card."))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(book.data.backups) { item in
                     HStack(alignment: .top, spacing: 14) {
                         Image(systemName: item.state == .done ? "checkmark.circle.fill" : "externaldrive")
                             .foregroundStyle(item.state == .done ? Semantics.successText : Color.secondary)
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("\(item.label) · \(item.context.day) · \(item.state.rawValue) · \(item.scope?.title ?? "Copy")")
-                                .font(.headline)
+                            HStack {
+                                RollTape(name: item.label, size: .small)
+                                Text(item.state.rawValue).font(.headline)
+                                Text("\(item.scope?.title ?? "Copy"), \(item.context.day)").foregroundStyle(.secondary)
+                            }
                             if !item.context.project.isEmpty { Text(item.context.project) }
                             Text("From \(item.source.path)").lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                             Text("To \(item.roll)").lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
@@ -95,7 +98,7 @@ struct BackupQueueView: View {
                         case .failed, .cancelled:
                             Button("Retry") { model.retryBackup(item) }
                         case .done:
-                            Button("Check copy…") { book.verifyPath = item.roll; book.section = .verify }
+                            Button("Check Copy…") { book.verifyPath = item.roll; book.section = .verify }
                         }
                     }.padding(.vertical, 6)
                 }
@@ -105,14 +108,14 @@ struct BackupQueueView: View {
         .alert(item: $cancelling) { item in
             Alert(title: Text("Cancel the backup of \(item.label)?"),
                   message: Text("Files already copied stay on the archive drive."),
-                  primaryButton: .destructive(Text("Cancel backup")) { model.cancelBackup(item) },
-                  secondaryButton: .cancel(Text("Keep backup")))
+                  primaryButton: .destructive(Text("Cancel Backup")) { model.cancelBackup(item) },
+                  secondaryButton: .cancel(Text("Keep Backup")))
         }
     }
 
     private func chooseTarget() {
         guard let path = selectProductionFolder("Choose a folder for automatic backups",
-                                                prompt: "Enable backups", create: true) else { return }
+                                                prompt: "Enable Backups", create: true) else { return }
         guard let target = BackupLocation(path: path) else {
             issue = "Choose an available archive folder."
             return

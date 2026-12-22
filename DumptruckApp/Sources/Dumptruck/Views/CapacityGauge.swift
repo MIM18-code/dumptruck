@@ -9,20 +9,21 @@ import SwiftUI
 struct SegmentedLevelGauge: View {
     let fraction: Double  // 0...1 of the container used/occupied
     let tint: Color
-    private let cells = 12
+    private let cells = 10
 
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 1.5) {
             ForEach(0..<cells, id: \.self) { index in
-                RoundedRectangle(cornerRadius: 1.5)
+                RoundedRectangle(cornerRadius: 1)
                     // Neutral track, not a tint of the same hue: the tinted
                     // track failed the 3:1 non-text boundary in light mode
                     // (1.76:1 for destination) and implied partial fill.
                     .fill(filled(index) ? tint
                           : Color(nsColor: .quaternaryLabelColor))
-                    .frame(height: 5)
+                    .frame(width: 5, height: 9)
             }
         }
+        .fixedSize()
         .accessibilityHidden(true)
     }
 
@@ -47,21 +48,22 @@ struct CapacityGauge: View {
     var body: some View {
         if total > 0 {
             let usedFrac = Double(total - free) / Double(total)
-            VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                // Grey while there is room. The one time this gauge takes a
+                // colour is when the drive is short.
                 SegmentedLevelGauge(
                     fraction: usedFrac,
-                    tint: belowFullCard ? Semantics.warning
-                          : (Double(free) / Double(total) < 0.1
-                             ? Semantics.warning : Semantics.destination))
+                    tint: belowFullCard || Double(free) / Double(total) < 0.1
+                          ? Semantics.warning : .secondary)
                 Text(belowFullCard
-                     ? "\(bytesString(free)) free · full card is \(bytesString(needed ?? 0))"
+                     ? "\(bytesString(free)) free, full card is \(bytesString(needed ?? 0))"
                      : "\(bytesString(free)) free of \(bytesString(total))")
                     .font(belowFullCard ? Typo.safety.monospacedDigit()
                                         : Typo.evidence.monospacedDigit())
-                    .foregroundStyle(belowFullCard ? Semantics.warningText : .secondary)
+                    .foregroundStyle(belowFullCard ? Semantics.warningText : Typo.factInk)
             }
             .help(belowFullCard
-                  ? "Free space is below the card's full size. This is not an exact requirement: continuations may need far less, and the engine checks the exact absent bytes at Start."
+                  ? "Free space is below the card's full size. A top-up may need much less, and Dumptruck checks the exact bytes still to copy when you start."
                   : "How full this drive is, not transfer progress")
         }
     }
@@ -76,13 +78,13 @@ struct FullnessGauge: View {
 
     var body: some View {
         if total > 0 {
-            VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 SegmentedLevelGauge(
                     fraction: Double(total - free) / Double(total),
-                    tint: Semantics.source)
+                    tint: .secondary)
                 Text("\(bytesString(total - free)) on card")
                     .font(Typo.evidence.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Typo.factInk)
             }
             .help("How much footage is on the card, not transfer progress")
         }

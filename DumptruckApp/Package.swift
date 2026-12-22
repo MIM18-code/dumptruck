@@ -18,6 +18,10 @@ let package = Package(
             name: "ChecksRunner",
             dependencies: ["DumptruckCore"],
             path: "Sources/ChecksRunner"
+        ),
+        .executableTarget(
+            name: "prores-check",
+            path: "Sources/ProResCheck"
         )
     ]
 )

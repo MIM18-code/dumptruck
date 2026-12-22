@@ -193,7 +193,7 @@ final class ExistingVerificationModel: ObservableObject {
             selectedFolderPath = path
             summary = nil
             status = .failed
-            failureReason = "The selected path is not a stable, readable folder. "
+            failureReason = "The selected path is not a folder Dumptruck can read. "
                 + "Choose the actual destination folder, not a symlink."
             stderrText = ""
             return
@@ -222,7 +222,7 @@ final class ExistingVerificationModel: ObservableObject {
         }
         guard Self.isExistingDirectory(selectedFolderPath),
               !Self.isSymlink(selectedFolderPath) else {
-            failBeforeLaunch("The selected folder changed or is no longer a stable directory. "
+            failBeforeLaunch("The selected folder changed or is no longer the same folder. "
                              + "Choose it again before verifying.")
             return
         }

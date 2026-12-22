@@ -8,8 +8,10 @@ private struct DropItem: Identifiable {
     var x: CGFloat
     var y: CGFloat
     var speed: CGFloat
-    let symbol: String
+    let kind: ArcadeMedia
     let corrupted: Bool
+    /// Spin of a damaged clip's burst, so the hazards look alive.
+    let spin: CGFloat
 }
 
 /// A "+N" that lifts off a caught clip. Purely cosmetic, and aged by the same
@@ -20,20 +22,21 @@ private struct GravelPop: Identifiable {
     var x: CGFloat
     var y: CGFloat
     var life: CGFloat        // 1 -> 0
+    /// 0 marks a clip that hit the ground: the reason the combo reset.
     let points: Int
 }
 
 private enum GravelDropTuning {
     static let truckWidth: CGFloat = 64          // layout frame, not the art
     static let truckHeight: CGFloat = 40
-    static let itemSize: CGFloat = 22
+    static let itemSize: CGFloat = 24
     static let startingLives = 3                 // hoisted: the HUD pip count,
                                                  // the initial value and the
                                                  // restart value must agree.
 
     // MARK: Collision, measured against the DRAWN INK
     //
-    // logo.png is 1024x1024 and TruckSprite draws it `.fit` inside a 64x40
+    // logo.png is 1024x1024 and ArcadeArt.logoTruck draws it `.fit` inside a 64x40
     // frame, so it renders 40x40 CENTRED: the visible truck spans truckX
     // +/- 16.9, never the +/- 32 the frame implies. The shipped box
     // (truckWidth / 2 - catchInset = 26) therefore swallowed clips that were
@@ -75,16 +78,16 @@ private enum GravelDropTuning {
     /// Corrupt clips bite only well inside the ink. Forgiveness belongs on the
     /// catch; a damage box must never be wider than what the player can see.
     static let hitHalf: CGFloat = GravelDropTuning.inkHalfW - 3              //  13.9
-    /// `truck.box.fill` (the missing-asset fallback, and the only truck in
-    /// `swift run` outside the .app) mirrors the logo — cab on the RIGHT — so
-    /// a bed-aligned window is backwards there. Fall back to a symmetric box.
-    static let fallbackCatchHalf: CGFloat = GravelDropTuning.inkHalfW
-        + GravelDropTuning.itemSize / 2 - 6                                  //  21.9
+    // The missing-asset fallback is now ArcadeArt.sideTruck, drawn with the
+    // cab on the LEFT like the logo, so the bed window holds for both and the
+    // old symmetric fallback box is gone.
 
-    static let baseSpeed: CGFloat = 70          // pt/sec at 0 catches
+    /// Playtest 2026-12-22: at 70 pt/s and one clip a second the first
+    /// twenty seconds were dead air. The ramp and caps are unchanged.
+    static let baseSpeed: CGFloat = 90          // pt/sec at 0 catches
     static let speedPerPoint: CGFloat = 1.6
     static let maxSpeed: CGFloat = 260
-    static let baseSpawn: Double = 1.05         // seconds between drops at 0 catches
+    static let baseSpawn: Double = 0.95         // seconds between drops at 0 catches
     static let minSpawn: Double = 0.36
     static let truckSpeed: CGFloat = 320        // pt/sec keyboard glide
     /// Keyboard parity, not difficulty: the mouse path is a 1:1 teleport while
@@ -93,7 +96,7 @@ private enum GravelDropTuning {
     /// playable span inside the fastest clip's flight.
     static let maxTruckSpeed: CGFloat = 430
     static let corruptRate: Double = 0.15
-    /// Fall speed caps at ~119 catches and the spawn interval at ~58, so past
+    /// Fall speed caps at ~106 catches and the spawn interval at ~49, so past
     /// that the run is a fixed-difficulty treadmill. Hazard density is the one
     /// dial left that can make the catch risky, and it self-throttles: more
     /// hazards means fewer scorable spawns.
@@ -105,36 +108,10 @@ private enum GravelDropTuning {
     static let comboStep = 8
     static let maxMultiplier = 4
 
-    static let goodSymbols = ["film", "waveform", "photo", "video", "music.note"]
-    // Must not match any verdict badge glyph: the sheet shows the real
-    // COPIED · NOT VERIFIED triangle right above this field.
-    static let corruptSymbol = "burst.fill"
-}
-
-// MARK: - Truck sprite
-
-private struct TruckSprite: View {
-    static let image: NSImage? = {
-        guard let url = Bundle.main.url(forResource: "logo", withExtension: "png") else { return nil }
-        return NSImage(contentsOf: url)
-    }()
-
-    var body: some View {
-        Group {
-            if let img = TruckSprite.image {
-                Image(nsImage: img)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-            } else {
-                Image(systemName: "truck.box.fill")
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .foregroundStyle(Semantics.destination)
-            }
-        }
-        .frame(width: GravelDropTuning.truckWidth, height: GravelDropTuning.truckHeight)
-    }
+    static let goodKinds: [ArcadeMedia] = [.video, .audio, .still, .card]
+    // The damaged clip is ArcadeArt.glitch: a spiky red burst, which matches
+    // no verdict badge glyph (the sheet shows the real COPIED · NOT VERIFIED
+    // triangle right above this field).
 }
 
 // MARK: - Primary view
@@ -187,6 +164,7 @@ struct GravelDropView: View {
     /// read "new best" on every run — and the header pill would just mirror
     /// the live score for the whole record stretch.
     @State private var bestAtStart = 0
+    @State private var diedAt: Date? = nil
     @State private var lastTick: Date? = nil
     @State private var ticker: Timer? = nil
 
@@ -200,7 +178,7 @@ struct GravelDropView: View {
     }
 
     /// Bonuses raise the score without adding clips to the truck.
-    static func result(score: Int, catches: Int, separator: String = " · ") -> String {
+    static func result(score: Int, catches: Int, separator: String = ", ") -> String {
         "\(score) \(score == 1 ? "point" : "points")"
             + separator + "\(catches) \(catches == 1 ? "clip" : "clips")"
     }
@@ -216,17 +194,24 @@ struct GravelDropView: View {
                 .overlay {
                     if phase == .ready {
                         ArcadeStartPanel(title: "Gravel Drop",
-                                         goal: "Catch clips in the truck bed. Dodge the red bursts.",
-                                         controls: "Use the left and right arrows or drag to steer.",
+                                         goal: "Catch good clips in the truck bed and dodge the red bursts. Each hit costs a tire. Eight catches in a row raise your multiplier.",
+                                         controls: [ArcadeKeyHint(keys: ["←", "→"], text: "steer (or A and D)"),
+                                                    ArcadeKeyHint(keys: ["Drag"], text: "steer with the mouse")],
                                          start: restart)
+                            .disabled(paused)
+                    } else if phase == .over {
+                        ArcadeResultPanel(title: "Bed full of junk",
+                                          score: "\(score)",
+                                          detail: Self.result(score: score, catches: catches),
+                                          newBest: score > bestAtStart,
+                                          previousBest: ArcadeGame.gravelDrop.bestText(bestAtStart),
+                                          restart: restart)
                             .disabled(paused)
                     }
                 }
         }
         .frame(minWidth: 460, minHeight: 360)
-        // controlBackgroundColor, not underPage: the mid-gray put every
-        // glyph between 1.10:1 and 1.38:1 in light mode (2026-08-28 audit).
-        .background(Color(nsColor: .controlBackgroundColor))
+        .background(ArcadeInk.ground)
         .focusable()
         .focused($focused)
         // Kept: a system focus ring around the whole playfield is worse than
@@ -251,7 +236,10 @@ struct GravelDropView: View {
             heldRight = false; return .handled
         }
         .onKeyPress(.space) {
-            if !paused, phase != .playing { restart() }
+            // A key still mashed as the last tyre went must not wipe the
+            // result before it can be read.
+            if !paused, phase != .playing,
+               (diedAt.map { Date().timeIntervalSince($0) > 0.6 } ?? true) { restart() }
             return .handled
         }
         .onAppear {
@@ -294,62 +282,34 @@ struct GravelDropView: View {
     // MARK: Header
 
     private var header: some View {
-        HStack(spacing: 14) {
-            Label("\(score) pts", systemImage: "shippingbox.fill")
-                .font(.system(size: 13, weight: .semibold, design: .rounded))
-                .foregroundStyle(Semantics.successText)
-                .monospacedDigit()
-                .contentTransition(.numericText())
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: score)
-                .accessibilityLabel("Score")
-                .accessibilityValue(spokenResult)
-            if multiplier > 1 {
-                Text("×\(multiplier)")
-                    .font(.system(size: 11, weight: .bold, design: .rounded))
-                    .foregroundStyle(Semantics.runningText)
-                    .monospacedDigit()
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(Semantics.running.opacity(Semantics.chip), in: Capsule())
-                    .accessibilityLabel("Score multiplier")
-                    .accessibilityValue("\(multiplier) times")
-            }
+        ArcadeHUDBar {
+            ArcadeStat(label: "Score", value: "\(score)", tint: Semantics.successText, spoken: spokenResult)
+            ArcadeStat(label: "Combo", value: "×\(multiplier)",
+                       tint: multiplier > 1 ? Semantics.runningText : .secondary,
+                       spoken: "\(multiplier) times, \(combo % GravelDropTuning.comboStep) of \(GravelDropTuning.comboStep) to the next")
+            comboMeter
+            ArcadeLives(left: lives, total: GravelDropTuning.startingLives, flash: damageFlash > 0)
+        } trailing: {
             // The record as it stood at kick-off, not the live `best`: the
             // record is committed on every point now, so `best` would simply
             // track the score for the whole of a record run.
-            Text("BEST \(bestAtStart)")
-                .font(.system(size: 11, weight: .medium, design: .rounded))
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-                .accessibilityLabel("Best score")
-                .accessibilityValue("\(bestAtStart)")
-            Spacer()
-            Text("← → or drag to steer")
-                .font(.system(size: 10, weight: .medium, design: .rounded))
-                .foregroundStyle(.tertiary)
-                .fixedSize()
-            HStack(spacing: 3) {
-                ForEach(0..<GravelDropTuning.startingLives, id: \.self) { i in
-                    Image(systemName: i < lives ? "circle.fill" : "circle")
-                        .font(.system(size: 9))
-                        .foregroundStyle(pipColor(i))
-                }
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Lives")
-            .accessibilityValue("\(lives) of \(GravelDropTuning.startingLives)")
+            ArcadeStat(label: "Best", value: bestAtStart > 0 ? "\(bestAtStart)" : "–", tint: .secondary)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(.quaternary.opacity(0.35))
     }
 
-    /// The pip that just went out carries the damage read-out, so the primary
-    /// feedback lands where the state actually lives instead of on a
-    /// full-viewport wash.
-    private func pipColor(_ i: Int) -> Color {
-        if i < lives { return Semantics.warning }
-        if i == lives, damageFlash > 0 { return Semantics.danger }
-        return Color.secondary.opacity(0.4)
+    /// Eight notches toward the next multiplier; full at the cap.
+    private var comboMeter: some View {
+        let step = GravelDropTuning.comboStep
+        let filled = multiplier >= GravelDropTuning.maxMultiplier ? step : combo % step
+        return HStack(spacing: 2) {
+            ForEach(0..<step, id: \.self) { i in
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(i < filled ? Semantics.running : Color.secondary.opacity(0.22))
+                    .frame(width: 4, height: i < filled ? 12 : 8)
+            }
+        }
+        .frame(height: 14, alignment: .bottom)
+        .accessibilityHidden(true)
     }
 
     // MARK: Playfield
@@ -357,65 +317,8 @@ struct GravelDropView: View {
     private var field: some View {
         GeometryReader { geo in
             ZStack(alignment: .topLeading) {
-                LinearGradient(
-                    colors: [Semantics.source.opacity(0.10), Semantics.destination.opacity(0.16)],
-                    startPoint: .top, endPoint: .bottom
-                )
-                .accessibilityHidden(true)
-
-                ForEach(items) { item in
-                    Image(systemName: item.symbol)
-                        .font(.system(size: GravelDropTuning.itemSize * 0.8, weight: .semibold))
-                        .foregroundStyle(item.corrupted ? Semantics.danger : Semantics.source)
-                        .frame(width: GravelDropTuning.itemSize, height: GravelDropTuning.itemSize)
-                        .position(x: item.x, y: item.y)
-                        // A dozen of these appear and vanish per second; they
-                        // are the real a11y-tree pollution, not the shapes.
-                        .accessibilityHidden(true)
-                }
-
-                ForEach(pops) { p in
-                    ZStack {
-                        if !reduceMotion {
-                            Circle()
-                                .stroke(Semantics.success.opacity(Double(p.life) * 0.5), lineWidth: 2)
-                                .frame(width: 16 + (1 - p.life) * 24,
-                                       height: 16 + (1 - p.life) * 24)
-                        }
-                        Text("+\(p.points)")
-                            .font(.system(size: 11, weight: .bold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(Semantics.success.opacity(Double(p.life)))
-                    }
-                    .position(x: p.x, y: p.y)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                }
-
-                // The bed mouth, drawn at the TRUE catch window so the player
-                // can see what the collision test uses. Static — no animation,
-                // so Reduce Motion is unaffected.
-                if TruckSprite.image != nil {
-                    Capsule()
-                        .fill(Semantics.destination.opacity(0.28))
-                        .frame(width: GravelDropTuning.bedWindowWidth, height: 4)
-                        .position(x: truckX + GravelDropTuning.bedWindowCentre,
-                                  y: geo.size.height - 6 - GravelDropTuning.truckHeight
-                                     + GravelDropTuning.inkTopInset)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-
-                TruckSprite()
-                    // Catch: squash into the suspension and recover (~0.17s,
-                    // tick-decayed). Hit: a small wince tilt riding the
-                    // existing damageFlash decay — no new state, and inert
-                    // under Reduce Motion like the wash it accompanies.
-                    .scaleEffect(x: 1 + CGFloat(bedBounce) * 0.05,
-                                 y: 1 - CGFloat(bedBounce) * 0.10,
-                                 anchor: .bottom)
-                    .rotationEffect(.degrees(reduceMotion ? 0 : -damageFlash * 5))
-                    .position(x: truckX, y: geo.size.height - GravelDropTuning.truckHeight / 2 - 6)
+                GravelDropBackdrop()
+                Canvas { ctx, size in drawField(ctx, size: size) }
                     .accessibilityHidden(true)
 
                 if reduceMotion {
@@ -432,12 +335,10 @@ struct GravelDropView: View {
                         .accessibilityHidden(true)
                 } else {
                     Rectangle()
-                        .fill(Semantics.danger.opacity(damageFlash * 0.35))
+                        .fill(Semantics.danger.opacity(damageFlash * 0.3))
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
-
-                if phase == .over { gameOverPanel }
             }
             // Sprites spawn at y: -itemSize; keep game art inside the field so
             // it can never paint over the HUD — or, if itemSize grows, the
@@ -462,26 +363,60 @@ struct GravelDropView: View {
         }
     }
 
-    private var gameOverPanel: some View {
-        VStack(spacing: 10) {
-            Text("BED FULL OF JUNK")
-                .font(.system(size: 15, weight: .bold, design: .rounded))
-                .foregroundStyle(Semantics.dangerText)
-            Text(Self.result(score: score, catches: catches) + (score > bestAtStart ? "  ·  new best" : ""))
-                .font(.system(size: 12, design: .rounded))
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-            Button("Restart") { restart() }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-                .tint(Semantics.running)
-            Text("space or return to restart")
-                .font(.system(size: 10, design: .rounded))
-                .foregroundStyle(.tertiary)
+    /// The whole field in one Canvas: a loading yard at dusk-paper, falling
+    /// clips, the truck and the score pops.
+    /// Items, the bed mouth, the truck and the pops. The ground, chute and
+    /// floor are GravelDropBackdrop's, which does not redraw every frame.
+    private func drawField(_ ctx: GraphicsContext, size: CGSize) {
+        let h = size.height
+
+        for item in items {
+            if item.corrupted {
+                ArcadeArt.glitch(ctx, at: CGPoint(x: item.x, y: item.y), size: GravelDropTuning.itemSize + 2,
+                                 spin: calmMotion ? 0 : item.spin + item.y * 0.02)
+            } else {
+                ArcadeArt.media(ctx, item.kind, at: CGPoint(x: item.x, y: item.y), size: GravelDropTuning.itemSize)
+            }
         }
-        .padding(22)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+        // The bed mouth, drawn at the TRUE catch window so the player can see
+        // what the collision test uses. Static, so Reduce Motion is unaffected.
+        let frameTop = h - 6 - GravelDropTuning.truckHeight
+        let mouth = CGRect(x: truckX + GravelDropTuning.bedWindowLo, y: frameTop + GravelDropTuning.inkTopInset - 2,
+                           width: GravelDropTuning.bedWindowWidth, height: 4)
+        ctx.fill(Path(roundedRect: mouth, cornerRadius: 2), with: .color(ArcadeInk.amber.opacity(0.45)))
+
+        // Catch: squash into the suspension and recover. Hit: a small wince
+        // tilt riding the damageFlash decay, inert under Reduce Motion.
+        var truck = ctx
+        let base = CGPoint(x: truckX, y: h - 6)
+        truck.translateBy(x: base.x, y: base.y)
+        truck.rotate(by: .degrees(reduceMotion ? 0 : -damageFlash * 5))
+        truck.scaleBy(x: 1 + CGFloat(bedBounce) * 0.05, y: 1 - CGFloat(bedBounce) * 0.10)
+        truck.translateBy(x: -base.x, y: -base.y)
+        ArcadeArt.logoTruck(truck, in: CGRect(x: truckX - GravelDropTuning.truckWidth / 2, y: frameTop,
+                                              width: GravelDropTuning.truckWidth, height: GravelDropTuning.truckHeight))
+
+        for p in pops {
+            let a = Double(max(0, p.life))
+            if p.points == 0 {
+                // A clip that hit the floor: a small grey cross where it fell.
+                var miss = Path()
+                let c = CGPoint(x: p.x, y: p.y), d: CGFloat = 4
+                miss.move(to: CGPoint(x: c.x - d, y: c.y - d)); miss.addLine(to: CGPoint(x: c.x + d, y: c.y + d))
+                miss.move(to: CGPoint(x: c.x - d, y: c.y + d)); miss.addLine(to: CGPoint(x: c.x + d, y: c.y - d))
+                ctx.stroke(miss, with: .color(ArcadeInk.mark.opacity(a * 0.8)), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                continue
+            }
+            if !reduceMotion {
+                let r = 8 + (1 - p.life) * 12
+                ctx.stroke(Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)),
+                           with: .color(Semantics.success.opacity(a * 0.5)), lineWidth: 2)
+            }
+            ctx.draw(Text("+\(p.points)").font(.system(size: 12, weight: .heavy, design: .rounded)).monospacedDigit()
+                        .foregroundColor(Semantics.successText.opacity(a)),
+                     at: CGPoint(x: p.x, y: p.y))
+        }
     }
 
     // MARK: Loop
@@ -557,6 +492,7 @@ struct GravelDropView: View {
         var caughtAt: [CGPoint] = []
         var hit = false
         var missedGood = false
+        var missedAt: [CGFloat] = []
 
         items = items.compactMap { item in
             var it = item
@@ -573,7 +509,10 @@ struct GravelDropView: View {
             if it.y > fieldSize.height + GravelDropTuning.itemSize {
                 // A corrupt clip falling past is a DODGE, not a miss — it must
                 // never break the combo.
-                if !it.corrupted { missedGood = true }
+                if !it.corrupted {
+                    missedGood = true
+                    missedAt.append(it.x)
+                }
                 return nil
             }
             return it
@@ -600,6 +539,9 @@ struct GravelDropView: View {
             // than `.bad` so the life-loss sound keeps its single meaning.
             if combo >= GravelDropTuning.comboStep { ArcadeSounds.flip.play(volume: 0.18) }
             combo = 0
+            for x in missedAt {
+                pops.append(GravelPop(x: x, y: fieldSize.height - 10, life: 1, points: 0))
+            }
         }
         if hit {
             damageFlash = 1
@@ -614,6 +556,7 @@ struct GravelDropView: View {
             if lives <= 0 {
                 lives = 0
                 phase = .over
+                diedAt = Date()
                 ArcadeSounds.gameOver.play()
                 // Announced alongside the cue so the end of a run is not
                 // gated on Pref.soundEffects. `bestAtStart` is read, not
@@ -653,9 +596,9 @@ struct GravelDropView: View {
             x: CGFloat.random(in: margin...(max(margin + 1, fieldSize.width - margin))),
             y: -margin,
             speed: speed * CGFloat.random(in: 0.9...1.15),
-            symbol: corrupted ? GravelDropTuning.corruptSymbol
-                              : GravelDropTuning.goodSymbols.randomElement() ?? "film",
-            corrupted: corrupted
+            kind: GravelDropTuning.goodKinds.randomElement() ?? .video,
+            corrupted: corrupted,
+            spin: CGFloat.random(in: 0...(2 * .pi))
         ))
     }
 
@@ -667,9 +610,6 @@ struct GravelDropView: View {
     private func intercepts(_ it: DropItem) -> Bool {
         if it.corrupted {
             return abs(it.x - truckX) <= GravelDropTuning.hitHalf
-        }
-        guard TruckSprite.image != nil else {
-            return abs(it.x - truckX) <= GravelDropTuning.fallbackCatchHalf
         }
         return it.x >= truckX + GravelDropTuning.bedWindowLo
             && it.x <= truckX + GravelDropTuning.bedWindowHi
@@ -712,5 +652,37 @@ struct GravelDropView: View {
         startTicker()
         // The game-over Restart button held focus until it was torn down.
         focused = true
+    }
+}
+
+/// The still parts of the Gravel Drop field. It has no inputs, so SwiftUI
+/// keeps its drawing while the game redraws at 60 Hz on top; it repaints
+/// only on a resize or an appearance change.
+private struct GravelDropBackdrop: View, Equatable {
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width, h = size.height
+            ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(ArcadeInk.ground))
+            // A conveyor chute along the top edge, where the clips come from.
+            let chute = CGRect(x: 0, y: 0, width: w, height: 10)
+            ctx.fill(Path(chute), with: .color(ArcadeInk.ink.opacity(0.85)))
+            var rollers = Path()
+            var x: CGFloat = 6
+            while x < w { rollers.addEllipse(in: CGRect(x: x, y: 3, width: 4, height: 4)); x += 16 }
+            ctx.fill(rollers, with: .color(ArcadeInk.amber.opacity(0.7)))
+            // Faint drop lanes, and the gravel floor the truck drives on.
+            var lanes = Path()
+            x = 40
+            while x < w { lanes.move(to: CGPoint(x: x, y: 12)); lanes.addLine(to: CGPoint(x: x, y: h - 18)); x += 80 }
+            ctx.stroke(lanes, with: .color(ArcadeInk.mark.opacity(0.06)), style: StrokeStyle(lineWidth: 1, dash: [2, 6]))
+            let floor = CGRect(x: 0, y: h - 14, width: w, height: 14)
+            ctx.fill(Path(floor), with: .color(ArcadeInk.groundDeep))
+            ArcadeArt.gravelGround(ctx, in: floor, count: Int(w / 6), salt: 3)
+            var edge = Path()
+            edge.move(to: CGPoint(x: 0, y: floor.minY)); edge.addLine(to: CGPoint(x: w, y: floor.minY))
+            ctx.stroke(edge, with: .color(ArcadeInk.mark.opacity(0.35)), lineWidth: 1)
+        }
+        .accessibilityHidden(true)
+        .allowsHitTesting(false)
     }
 }

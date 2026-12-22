@@ -59,8 +59,9 @@ struct ContentView: View {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button { openWindow(id: "shoot") } label: {
                     Label("Shoot Day", systemImage: "list.clipboard")
+                        .labelStyle(.titleAndIcon)
                 }
-                .help("Shoot Day · rolls, clips, verification and backups (⇧⌘D)")
+                .help("Shoot Day: rolls, clips, verification and backups (⇧⌘D)")
                 // One GROUP, not four items: macOS 26 draws adjacent toolbar
                 // items as a shared capsule and mis-sizes it when the items
                 // are declared separately — the capsule's leading edge cut
@@ -72,16 +73,6 @@ struct ContentView: View {
                 }
                 .help("Job History & CSV Export (\u{2318}Y). Search, filter, and export transfer logs.")
                 .accessibilityLabel("Open Job History and CSV Export")
-                // Always present, by Joshua's explicit call (2026-08-26): an
-                // earlier facelift pass showed this only while a job ran, and
-                // he wants the Dump Yard one click away at all times. Kept as
-                // a stable group member so the macOS 26 capsule never
-                // re-lays under the cursor.
-                Button {
-                    model.arcadeShown = true
-                } label: { Image(systemName: "gamecontroller") }
-                    .help("The Dump Yard: mini games while it hauls")
-                    .accessibilityLabel("Open the Dump Yard arcade")
                 Button {
                     openWindow(id: "verify")
                 } label: {
@@ -96,6 +87,17 @@ struct ContentView: View {
                 }
                 .help("Open the Dumptruck guide (also in the Help menu, \u{2318}?)")
                 .accessibilityLabel("Open the Dumptruck guide")
+                // Always present, by Joshua's explicit call (2026-08-26): an
+                // earlier facelift pass showed this only while a job ran, and
+                // he wants the Dump Yard one click away at all times. Kept as
+                // a stable group member so the macOS 26 capsule never
+                // re-lays under the cursor. Last in the group, so play does
+                // not sit between History and verification.
+                Button {
+                    model.arcadeShown = true
+                } label: { Image(systemName: "gamecontroller") }
+                    .help("The Dump Yard: mini games to play while cards copy")
+                    .accessibilityLabel("Open the Dump Yard arcade")
             }
             ToolbarItem(placement: .primaryAction) {
                 // Always clickable: SwiftUI toolbar items cache .disabled past

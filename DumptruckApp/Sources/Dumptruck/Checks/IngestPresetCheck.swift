@@ -164,7 +164,7 @@ static func requirePreset(_ condition: @autoclosure () -> Bool, _ message: Strin
             destinationAnchors: [destinationA.path, destinationB.path],
             mirroredFolder: "Productions/Show 01/Media",
             sourcePath: source.path,
-            mountedRoots: [])?.contains("regular file") == true,
+            mountedRoots: [])?.contains("is a file, not a folder") == true,
             "regular-file projected obstruction was accepted")
         try FileManager.default.removeItem(at: fileObstruction)
 

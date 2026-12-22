@@ -131,10 +131,10 @@ final class IngestPresetStore: ObservableObject {
             return "Preset names must be 1–\(Self.maxNameLength) characters and cannot contain a slash or control character."
         }
         guard let anchors = Self.normalizedAnchors(rawAnchors) else {
-            return "A preset needs existing destination folders with valid absolute paths."
+            return "A preset needs existing destination folders with full folder paths."
         }
         guard let mirrored = Self.normalizedRelativeFolder(rawMirrored) else {
-            return "The destination folder must be a safe relative folder path."
+            return "The destination folder must be a subfolder path, with no leading slash or '..'."
         }
         guard let extras = Self.normalizedExtraFolders(rawExtras, anchors: anchors) else {
             return "An extra destination folder must sit inside one of the preset's drives."
@@ -470,7 +470,7 @@ final class IngestPresetStore: ObservableObject {
         let detail = moved
             ? "moved to \(target.lastPathComponent)"
             : "could not be moved; it remains in place"
-        storageNotice = "Preset storage was corrupt (\(reason)); \(detail). Presets were reset."
+        storageNotice = "The preset file was corrupt (\(reason)); \(detail). Presets were reset."
         presets = []
         lastDestinations = nil
     }
@@ -478,7 +478,7 @@ final class IngestPresetStore: ObservableObject {
     private func persist() -> String? {
         guard Self.validatePresets(presets) == nil,
               Self.validateRemembered(lastDestinations) == nil else {
-            let message = "Preset storage refused an unsafe value."
+            let message = "Could not save preset: it contains an unsafe value."
             storageNotice = message
             return message
         }
@@ -499,7 +499,7 @@ final class IngestPresetStore: ObservableObject {
             try atomicWrite(data, in: directory)
             return nil
         } catch {
-            let message = "Could not save ingest presets: \(error.localizedDescription)"
+            let message = "Could not save presets: \(error.localizedDescription)"
             storageNotice = message
             return message
         }
@@ -583,13 +583,13 @@ enum IngestPresetEndpointValidator {
             return "This preset has no destination folders."
         }
         guard IngestPresetStore.normalizedRelativeFolder(mirroredFolder) != nil else {
-            return "This preset's destination folder is not a safe relative path."
+            return "This preset's destination folder must be a subfolder path, with no leading slash or '..'."
         }
         var normalized: [String] = []
         for anchor in destinationAnchors {
             let path = URL(fileURLWithPath: anchor).standardizedFileURL.path
             guard path == anchor else {
-                return "Preset destination \(anchor) is not a normalized directory path."
+                return "Preset destination \(anchor) is not a valid folder path."
             }
             if let error = validateExistingDirectory(path,
                                                       description: "Destination",
@@ -638,7 +638,7 @@ enum IngestPresetEndpointValidator {
             return "\(description) \(path) is a symlink; choose the real mounted folder before applying this preset."
         }
         guard type == S_IFDIR else {
-            return "\(description) \(path) is a regular file, not an existing directory."
+            return "\(description) \(path) is a file, not a folder."
         }
         var isDirectory: ObjCBool = false
         guard fileManager.fileExists(atPath: path, isDirectory: &isDirectory),
@@ -669,12 +669,12 @@ enum IngestPresetEndpointValidator {
                 return "Destination folder \(current) is a symlink. Choose a real folder before applying this preset."
             }
             guard type == S_IFDIR else {
-                return "Destination folder \(current) is a regular file, not a directory. Remove the obstruction before applying this preset."
+                return "Destination folder \(current) is a file, not a folder. Move or rename the file before applying this preset."
             }
             var isDirectory: ObjCBool = false
             guard fileManager.fileExists(atPath: current, isDirectory: &isDirectory),
                   isDirectory.boolValue else {
-                return "Destination folder \(current) is not an existing directory. Preset was not applied."
+                return "Destination folder \(current) is not a folder. Preset was not applied."
             }
         }
         return nil
@@ -684,7 +684,7 @@ enum IngestPresetEndpointValidator {
         if path.hasPrefix("/Volumes/") {
             return "Destination \(path) is missing or its drive is not mounted. Reinsert it and apply the preset again."
         }
-        return "Destination \(path) is missing or is not an existing directory."
+        return "Destination \(path) is missing or is not a folder."
     }
 
     private static func isContained(_ path: String, in root: String) -> Bool {

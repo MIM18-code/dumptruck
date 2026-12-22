@@ -1,18 +1,23 @@
 """Decode recorded picture and sound, and flag continuity issues for a human review."""
 
 import argparse
+from array import array
+from bisect import bisect_right
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 import json
 import math
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 
 from . import catalog, hasher, media
 
@@ -37,6 +42,25 @@ def timecode_frames(value, fps):
             return None
         total -= drop * (minutes - minutes // 10)
     return total
+
+
+def frame_timecode(start, index, fps):
+    """The timecode `index` frames after `start`, or elapsed time without one."""
+    first = timecode_frames(start, fps)
+    if first is None:
+        seconds = index / fps if fps else 0
+        return f"{int(seconds // 3600)}:{int(seconds // 60 % 60):02}:{seconds % 60:05.2f}"
+    rate, sep = round(fps), ";" if ";" in start else ":"
+    total = first + index
+    if sep == ";":
+        drop = rate // 15
+        ten = rate * 600 - drop * 9
+        tens, rest = divmod(total, ten)
+        total += drop * 9 * tens
+        if rest >= rate * 60:
+            total += drop * (1 + (rest - rate * 60) // (rate * 60 - drop))
+    seconds, frames = divmod(total, rate)
+    return f"{seconds // 3600 % 24:02}:{seconds // 60 % 60:02}:{seconds % 60:02}{sep}{frames:02}"
 
 
 def _tc_follows(previous, current, frames, fps):
@@ -83,9 +107,15 @@ class StreamCheck:
     gaps: int = 0
     errors: int = 0
     tc_errors: int = 0
+    stamps: array = field(default_factory=lambda: array("q"))
 
     def frame(self, fields, fps):
         self.count += 1
+        if fields.get("media_type") == "video":
+            try:
+                self.stamps.append(int(fields.get("best_effort_timestamp")))
+            except (TypeError, ValueError):
+                pass
         if _number(fields.get("decode_error_flags")):
             self.errors += 1
         duration = _number(fields.get("duration_time"))
@@ -125,16 +155,219 @@ class StreamCheck:
         return issues
 
 
-def decode(path, fps):
-    """Stream frame records to keep memory bounded for long takes."""
+# Editors decode these through VideoToolbox on a Mac. FFmpeg's own decoders
+# accept some damaged ProRes frames that Apple's decoder refuses.
+APPLE_CODECS = {"prores", "h264", "hevc"}
+REJECTED = "that Apple's decoder rejects"
+# Apple's decoder refuses a damaged ProRes frame on some Macs and draws it on
+# others: an M5 Max refused nine frames, and an M1 Ultra drew eight of them.
+# So ProRes frames are also checked bit by bit, the same way on every Mac.
+DAMAGED = "with damaged picture data"
+BAD_ON_CARD = ("This copy matches its offload checksum, so the frames were already bad when "
+               "the card was read. Keep the card and check the original clip.")
+
+
+# FFmpeg can lose the drive partway, report this and still exit 0.
+READ_FAILED = b"Error during demuxing"
+
+
+def _apple_pass(path, index, running=None):
+    """Return the timestamps Apple's decoder produced, or None if it cannot run.
+
+    The process joins `running` so another thread can stop it.
+
+    The format filter accepts only VideoToolbox frames. Without it FFmpeg
+    falls back to its own decoder and a clip nobody checked would pass.
+    """
+    with tempfile.TemporaryDirectory() as folder:
+        stats = os.path.join(folder, "frames")
+        with subprocess.Popen(
+            ["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
+             "-copyts", "-max_error_rate", "1",
+             "-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld",
+             "-i", path, "-map", f"0:{index}", "-vf", "format=videotoolbox_vld",
+             "-fps_mode", "passthrough", "-stats_enc_pre", stats,
+             "-stats_enc_pre_fmt", "{ptsi}", "-f", "null", "-"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as done:
+            if running is not None:
+                running.append(done)
+            try:
+                errors = done.communicate()[1]
+            except BaseException:
+                done.kill()
+                raise
+        try:
+            with open(stats) as lines:
+                stamps = array("q", (int(line) for line in lines if line.strip()))
+        except FileNotFoundError:
+            stamps = array("q")
+    if READ_FAILED in errors:
+        return None
+    refused = b"Decoding error" in errors or b"Error submitting packet" in errors
+    if (done.returncode or not stamps) and not refused:
+        return None
+    if done.returncode and stamps:
+        return None  # It stopped partway, so the frames after that are unknown.
+    return stamps
+
+
+def _prores_checker():
+    """prores-check sits beside ffmpeg in the app, or in a checkout's build folder."""
+    checkout = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return (shutil.which("prores-check")
+            or shutil.which("prores-check", path=os.path.join(checkout, "DumptruckApp", ".build", "release")))
+
+
+def _prores_walk(path, index):
+    """Check the compressed data of every frame in a ProRes stream.
+
+    Returns (frame timestamps in file order, positions of damaged frames), or
+    None if the check did not finish. Every packet holds one whole frame.
+    """
+    checker = _prores_checker()
+    if not checker:
+        return None
+    with tempfile.TemporaryDirectory() as folder:
+        listing, messages = os.path.join(folder, "packets"), os.path.join(folder, "messages")
+        copy = ["-map", f"0:{index}", "-c", "copy", "-f"]
+        with open(messages, "wb") as errors, subprocess.Popen(
+                ["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-copyts",
+                 "-i", path, *copy, "data", "pipe:1", *copy, "framecrc", listing],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors) as reader:
+            walk = subprocess.run([checker], stdin=reader.stdout, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True)
+        with open(messages, "rb") as errors:
+            if reader.returncode or walk.returncode or READ_FAILED in errors.read():
+                return None
+        stamps, starts, total = [], [], 0
+        with open(listing) as lines:
+            for line in lines:
+                if line.startswith("#"):
+                    continue
+                _, _, pts, _, size = line.split(",")[:5]
+                stamps.append(int(pts) if pts.strip().lstrip("-").isdigit() else None)
+                starts.append(total)
+                total += int(size)
+    *frames, last = (line.split() for line in walk.stdout.splitlines())
+    if last != ["done", str(total)]:
+        return None
+    # A packet is sound only if a sound frame starts exactly where it does and
+    # nothing inside it was reported.
+    sound = {int(at) for verdict, at, *_ in frames if verdict == "ok"}
+    known = set(starts)
+    damaged = {bisect_right(starts, int(at)) - 1 for verdict, at, *_ in frames
+               if verdict == "bad" or int(at) not in known}
+    damaged.update(i for i, at in enumerate(starts) if at not in sound)
+    return stamps, sorted(damaged)
+
+
+def _clock(info, first, start_tc, fps):
+    """The timecode and rate for a stream. The clip's own describe only its first picture."""
+    if first:
+        return start_tc, fps
+    top, _, bottom = info.get("avg_frame_rate", "").partition("/")
+    return None, _number(top) / (_number(bottom) or 1)
+
+
+def _at(frames, start_tc, fps):
+    where = ", ".join(frame_timecode(start_tc, i, fps) for i in frames[:8])
+    if len(frames) > 8:
+        where += f" and {len(frames) - 8} more"
+    return f", at {where}" if where else ""
+
+
+NOT_WALKED = "was not checked for damaged picture data"
+
+
+def prores_findings(path, info, start_tc, fps, stream=None):
+    """Run the bit check and Apple's decoder together. Returns (issues, notes, frames).
+
+    The frames come from the file's own packets. The software decode's
+    `stream` stands in only if the bit check could not run.
+    """
+    index, issues, notes, running = info["index"], [], [], []
+    with ThreadPoolExecutor(1) as pool:
+        apple = pool.submit(_apple_pass, path, index, running)
+        try:
+            walked = _prores_walk(path, index)
+            seen = apple.result()
+        except BaseException:  # Stop must not wait for the rest of a long clip.
+            while not apple.done():
+                for process in running:
+                    process.kill()
+                time.sleep(0.05)
+            raise
+    refused = set()
+    if walked is None:
+        notes.append(f"Video stream {index} {NOT_WALKED}. The check did not finish. Check the clip again.")
+    else:
+        stamps, damaged = walked
+        refused = {stamps[i] for i in damaged}
+        if damaged:
+            issues.append(f"Video stream {index} has {_plural(len(damaged), 'frame')} of {len(stamps)} {DAMAGED}"
+                          f"{_at(damaged, start_tc, fps)}. Resolve and Final Cut can fail to render there.")
+        stream = StreamCheck()
+        for stamp in stamps:
+            stream.frame({"media_type": "video", "best_effort_timestamp": stamp}, 0)
+    if stream is None or not stream.count:
+        return issues, notes, 0
+    more, unchecked = apple_findings(path, info, stream, start_tc, fps, seen, refused)
+    return issues + more, notes + unchecked, stream.count
+
+
+def apple_findings(path, info, stream, start_tc, fps, seen, known=frozenset()):
+    """Compare Apple's decoder with the recorded frames, frame by frame.
+
+    `seen` is the first pass. `known` holds the timestamps of frames already
+    reported as damaged. Returns (issues, notes). A note does not change the
+    clip's status.
+    """
+    prefix = f"Video stream {info['index']}"
+    total = stream.count
+    unchecked = f"{prefix} was not checked with Apple's decoder. This Mac could not run it for this format."
+    if seen is None:
+        return [], [unchecked]
+    placed = len(stream.stamps) == total and len(set(stream.stamps)) == total
+    if (set(seen) | known >= set(stream.stamps) if placed
+            else len(seen) + len(known) >= total):
+        return [], []
+    # A busy or reset media engine can drop frames too. Only report frames
+    # that two separate passes refuse.
+    again = _apple_pass(path, info["index"])
+    if again is None:
+        return [f"{prefix} gave different results in two passes of Apple's decoder. Check the clip again."], []
+    if placed:
+        decoded = set(seen) | set(again) | known
+        bad = [i for i, stamp in enumerate(sorted(stream.stamps)) if stamp not in decoded]
+        count = len(bad)
+    else:
+        bad, count = [], total - len(known) - max(len(seen), len(again))
+    if count <= 0:
+        return [f"{prefix} gave different results in two passes of Apple's decoder. Check the clip again."], []
+    return [f"{prefix} has {_plural(count, 'frame')} of {total} {REJECTED}{_at(bad, start_tc, fps)}"
+            ". Resolve and Final Cut can fail to render there."], []
+
+
+def decode(path, fps, start_tc=None, *, video_codec=None):
+    """Stream frame records to keep memory bounded for long takes.
+
+    Returns (issues, notes, video frame count, whether anything decoded).
+    """
+    # ffprobe defaults to one decoder thread. Split each ProRes frame into
+    # slices, keeping frame order and error reporting on the same timeline.
+    # The probe identifies only the first video stream.
+    threads = (["-threads:v:0", "0", "-thread_type:v:0", "slice"]
+               if video_codec == "prores" else [])
     command = [
         "ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe", "-err_detect", "explode",
-        "-show_entries", "frame=media_type,stream_index,best_effort_timestamp_time,duration_time,"
-        "decode_error_flags:frame_tags=timecode:stream=index,codec_type,duration,nb_frames",
+        *threads,
+        "-show_entries", "frame=media_type,stream_index,best_effort_timestamp,best_effort_timestamp_time,"
+        "duration_time,decode_error_flags:frame_tags=timecode:"
+        "stream=index,codec_type,codec_name,duration,nb_frames,avg_frame_rate",
         "-of", "compact", path,
     ]
     frames = defaultdict(StreamCheck)
-    streams, errors = [], []
+    streams, errors, notes = [], [], []
     with tempfile.TemporaryFile() as messages, subprocess.Popen(
             command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=messages, text=True, errors="replace") as process:
@@ -155,13 +388,35 @@ def decode(path, fps):
                       if line.strip())
     if rc or not streams:
         errors.append("No complete picture or audio decode. Check the media in the camera software.")
-    count = 0
+    count, pictures = 0, 0
     for info in streams:
         stream = frames[info["index"]]
         errors.extend(stream.findings(info))
         if info["codec_type"] == "video" and not count:
             count = stream.count
-    return errors, count, bool(streams and any(f.count for f in frames.values()))
+        pictures += info["codec_type"] == "video"
+        if info["codec_type"] == "video" and stream.count and info.get("codec_name") in APPLE_CODECS:
+            clock = _clock(info, pictures == 1, start_tc, fps)
+            if info["codec_name"] == "prores":
+                issues, unchecked, _ = prores_findings(path, info, *clock, stream)
+            else:
+                issues, unchecked = apple_findings(path, info, stream, *clock,
+                                                   _apple_pass(path, info["index"]))
+            # Apple's decoder does not support every format, so its absence is
+            # a note. The ProRes check runs on any Mac: without it, no pass.
+            errors.extend(issues + [note for note in unchecked if NOT_WALKED in note])
+            notes.extend(note for note in unchecked if NOT_WALKED not in note)
+    return errors, notes, count, bool(streams and any(f.count for f in frames.values()))
+
+
+def prores_streams(path):
+    """Each ProRes stream's index, rate and declared frame count, from the header."""
+    done = subprocess.run(
+        ["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe", "-select_streams", "V",
+         "-show_entries", "stream=index,codec_name,nb_frames,avg_frame_rate", "-of", "json", path],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    streams = json.loads(done.stdout or b"{}").get("streams", [])
+    return [dict(s, first=s is streams[0]) for s in streams if s.get("codec_name") == "prores"]
 
 
 @dataclass
@@ -206,11 +461,16 @@ def check(row, path, expected_fps=None):
         if os.path.splitext(path)[1].lower() in (".r3d", ".braw", ".ari", ".arx", ".arri"):
             result.flag("Use the camera decoder for a full RAW check. Only the recorded bytes were checked.")
             return result
-        findings, result.frames, decoded = decode(path, fps)
+        findings, notes, result.frames, decoded = decode(
+            path, fps, result.probe.get("timecode"),
+            video_codec=((probe or {}).get("video") or {}).get("codec"))
         if decoded:
             result.status = "Passed"
         for issue in findings:
             result.flag(issue)
+        if row["digest"] and any(REJECTED in issue or DAMAGED in issue for issue in findings):
+            result.flag(BAD_ON_CARD)
+        result.findings.extend(notes)
         if not row["digest"]:
             result.flag("No original checksum was recorded for this clip.")
         if expected_fps and fps and abs(fps - expected_fps) > 0.005:
@@ -223,6 +483,75 @@ def check(row, path, expected_fps=None):
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         result.flag(f"Could not finish the media check. {exc}")
     return result
+
+
+def quick_check(row, path):
+    """Check only the picture data of a ProRes clip. The status is "" for other clips.
+
+    This skips the software decode and the sound. The checksum is compared only after a frame is
+    rejected, to tell a damaged copy from a frame the camera wrote badly.
+    """
+    result = Result(row["id"], row["relative"], path or "", catalog.metadata(row), [], "Offline")
+    if not path or not os.path.isfile(path):
+        result.flag("The recorded copy is offline or missing.")
+        return result
+    result.status = "Untested"
+    try:
+        before = os.stat(path)
+        if before.st_size != row["bytes"]:
+            result.status, result.mismatch = "Check", True
+            result.flag("This file differs from its original receipt. Recheck the drive before handoff.")
+            return result
+        if probe := media.probe(path):
+            result.probe = catalog._metadata(probe)
+        streams = prores_streams(path)
+        # A movie file nobody can open might be ProRes, so it is not skipped.
+        if not streams and (probe or os.path.splitext(path)[1].lower() not in (".mov", ".mxf")):
+            result.status = ""
+            return result
+        issues, notes, total = [], [], 0
+        for info in streams:
+            found, unchecked, frames = prores_findings(
+                path, info, *_clock(info, info["first"], result.probe.get("timecode"), result.fps))
+            issues += found
+            notes += unchecked
+            total += frames
+            declared = int(_number(info.get("nb_frames")))
+            if not unchecked and declared > frames:
+                issues.append(f"Video stream {info['index']} holds {frames} of {declared} declared frames.")
+        if not total and not notes:
+            result.flag("No readable frames. Check the media in the camera software.")
+            return result
+        if hasher.file_identity(before) != hasher.file_identity(os.stat(path)):
+            issues.append("File changed during the check. Scan it again.")
+        if notes:
+            result.findings.extend(notes)
+        else:
+            result.status = "Quick pass"
+            result.findings.append("Picture only. Sound, timecode and checksums were not checked.")
+        if issues:
+            result.status, result.findings = "Check", issues + notes
+            if row["digest"]:
+                if hasher.hash_file(path, ["xxh64"])["xxh64"] != row["digest"]:
+                    result.mismatch = True
+                    result.flag("This file differs from its original receipt. Recheck the drive before handoff.")
+                elif any(REJECTED in issue or DAMAGED in issue for issue in issues):
+                    result.flag(BAD_ON_CARD)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        result.flag(f"Could not finish the quick check. {exc}")
+    return result
+
+
+def save_quick(db, row, result):
+    """Keep a full QC result unless the quick check found something new."""
+    if not result.status:
+        return
+    if result.status == "Check":
+        if row["status"] == "Check" and row["checkedPath"] == result.path:
+            result.findings += [note for note in json.loads(row["findings"]) if note not in result.findings]
+    elif row["status"] not in ("", "Offline", "Quick pass"):
+        return
+    save(db, result)
 
 
 def continuity(results):
@@ -275,7 +604,8 @@ def save(db, result):
                     result.path, json.dumps(result.probe, allow_nan=False)))
 
 
-def scan(db, run, root, clip=None, expected_fps=None, notify=None, *, selected_path=None):
+def scan(db, run, root, clip=None, expected_fps=None, notify=None, *, selected_path=None,
+         quick=False):
     ids = [r[0] for r in db.execute("SELECT id FROM clips WHERE run=? ORDER BY relative", (run.lower(),))]
     if not ids or (clip and clip not in ids):
         raise ValueError("Refresh the catalog and select a recorded copy.")
@@ -285,13 +615,18 @@ def scan(db, run, root, clip=None, expected_fps=None, notify=None, *, selected_p
     for i, uid in enumerate(ids, 1):
         row = catalog.find(db, uid)
         if notify:
-            notify("progress", f"{i} of {len(ids)} · {row['relative']}")
+            notify("progress", f"{i} of {len(ids)}: {row['relative']}")
         location = next((c for c in catalog.copies(db, row, path=selected_path if clip else None)
                          if c["root"] == root and (clip or c["run"] == row["run"])), None)
-        result = check(row, location["path"] if location and location["online"] else None, expected_fps)
+        path = location["path"] if location and location["online"] else None
+        result = quick_check(row, path) if quick else check(row, path, expected_fps)
         if notify and result.mismatch:
             notify("mismatch", os.path.relpath(result.path, root))
         reviewed.append(result)
+        if quick:
+            save_quick(db, row, result)
+    if quick:
+        return reviewed
     if not clip:
         continuity(reviewed)
     for result in reviewed:
@@ -306,6 +641,8 @@ def main():
     parser.add_argument("--clip")
     parser.add_argument("--path")
     parser.add_argument("--expected-fps", type=float)
+    parser.add_argument("--quick", action="store_true",
+                        help="check only the picture data, on ProRes clips")
     args = parser.parse_args()
 
     def emit(event, text):
@@ -314,12 +651,12 @@ def main():
     try:
         with closing(catalog.connect()) as db:
             results = scan(db, args.run, args.root, args.clip, args.expected_fps, emit,
-                           selected_path=args.path)
+                           selected_path=args.path, quick=args.quick)
         counts = Counter(item.status for item in results)
         parts = [f"{counts[status]} {label}" for status, label in (
-            ("Passed", "passed"), ("Check", "need review"),
-            ("Untested", "untested"), ("Offline", "offline")) if counts[status]]
-        emit("complete", "QC finished · " + (" · ".join(parts) or "0 clips"))
+            ("Passed", "passed"), ("Quick pass", "passed"), ("Check", "need review"),
+            ("Untested", "untested"), ("Offline", "offline"), ("", "not ProRes, skipped")) if counts[status]]
+        emit("complete", ("Quick check finished: " if args.quick else "QC finished: ") + (", ".join(parts) or "0 clips"))
         return 0
     except KeyboardInterrupt:
         return 130

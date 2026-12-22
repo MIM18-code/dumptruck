@@ -35,7 +35,7 @@ struct UpdateView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Dumptruck").font(.title2.weight(.semibold))
                     let edition = AppModel.isPrivateBuild ? "Private build" : "Public build"
-                    Text(AppModel.runningVersion.map { "Version \($0) · \(edition)" } ?? edition)
+                    Text(AppModel.runningVersion.map { "Version \($0), \(edition)" } ?? edition)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()

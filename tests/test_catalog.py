@@ -5,15 +5,72 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
 import wave
 
-from dumptruck import catalog, cli, qc, receipts
+from dumptruck import catalog, cli, media, qc, receipts
+
+
+def make_prores(path, *extra):
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                    "testsrc2=size=1280x720:rate=24000/1001:duration=2,noise=alls=12:allf=t",
+                    "-timecode", "01:00:00:00", "-c:v", "prores_ks", "-profile:v", "1",
+                    *extra, str(path)], check=True)
+
+
+def damage_prores(path, frames):
+    """Zero 32 bytes inside one slice of each frame.
+
+    The frame and slice sizes stay valid. FFmpeg's decoder accepts the result
+    and Apple's refuses it, like the camera clip in public issue 1.
+    """
+    packets = json.loads(subprocess.check_output(
+        ["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "packet=pos",
+         "-of", "json", str(path)]))["packets"]
+    data = bytearray(path.read_bytes())
+
+    def number(at):
+        return int.from_bytes(data[at:at + 2], "big")
+
+    for frame in frames:
+        start = int(packets[frame]["pos"])
+        assert data[start + 4:start + 8] == b"icpf"
+        picture = start + 8 + number(start + 8)
+        table = picture + (data[picture] >> 3)
+        slices = number(picture + 5)
+        middle = table + 2 * slices + sum(number(table + 2 * i) for i in range(slices // 2))
+        coefficients = middle + (data[middle] >> 3)
+        data[coefficients + 8:coefficients + 40] = bytes(32)
+    path.write_bytes(data)
+
+
+def setUpModule():
+    """Test the checker built from this source, not one left in a build folder."""
+    if not shutil.which("cc"):
+        return
+    folder = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(folder.cleanup)
+    source = Path(__file__).resolve().parent.parent / "DumptruckApp/Sources/ProResCheck/main.c"
+    subprocess.run(["cc", "-O2", "-o", str(Path(folder.name) / "prores-check"), str(source)], check=True)
+    path = patch.dict(os.environ, PATH=folder.name + os.pathsep + os.environ["PATH"])
+    path.start()
+    unittest.addModuleCleanup(path.stop)
+
+
+def apple_decodes_prores():
+    if not (shutil.which("ffprobe") and shutil.which("ffmpeg")):
+        return False
+    with tempfile.TemporaryDirectory() as folder:
+        clip = Path(folder) / "probe.mov"
+        make_prores(clip)
+        return qc._apple_pass(str(clip), 0) is not None
 
 
 class CatalogTest(unittest.TestCase):
@@ -168,6 +225,410 @@ class CatalogTest(unittest.TestCase):
         (Path(root) / "A001_C001.mov").write_bytes(b"partial")
         changed, = qc.scan(self.db, run, root, clip=movie.uid)
         self.assertIn("original receipt", str(changed.findings))
+
+    @unittest.skipUnless(shutil.which("ffprobe") and shutil.which("ffmpeg"), "media tools required")
+    def test_prores_report_keeps_the_same_stills(self):
+        clip = self.card / "A001.mov"
+        make_prores(clip)
+        entry = media.analyze_card(self.card, [clip.name], slate_first=True)[clip.name]
+        original = media.thumbnails(str(clip), entry["probe"]["duration_s"], slate_first=True)
+        self.assertEqual([pos for pos, _ in original[:2]], ["0%", "50%"])
+        self.assertEqual(entry["thumbs"], original)
+
+    @unittest.skipUnless(shutil.which("ffprobe") and shutil.which("ffmpeg"), "media tools required")
+    def test_prores_slice_threads_keep_software_decode_errors(self):
+        clip = self.card / "damaged.mov"
+        make_prores(clip)
+        data = bytearray(clip.read_bytes())
+        start = data.index(b"icpf")
+        data[start:start + 4] = b"xxxx"
+        clip.write_bytes(data)
+        with patch.object(qc, "prores_findings", return_value=([], [], 0)):
+            issues, _, frames, decoded = qc.decode(str(clip), 23.976, video_codec="prores")
+        self.assertTrue(decoded)
+        self.assertEqual(frames, 47)
+        self.assertIn("decoded 47 of 48 declared frames", str(issues))
+
+    @unittest.skipUnless(apple_decodes_prores(), "Apple's ProRes decoder required")
+    def test_damaged_frames_are_named_and_never_blamed_on_the_copy(self):
+        clip = self.card / "A001_C001.mov"
+        make_prores(clip)
+        make_prores(self.card / "A001_C002.mov")
+        damage_prores(clip, (10, 33))
+        software = json.loads(subprocess.check_output(
+            ["ffprobe", "-v", "error", "-err_detect", "explode", "-count_frames",
+             "-show_entries", "stream=nb_read_frames", "-of", "json", str(clip)]))
+        self.assertEqual(software["streams"][0]["nb_read_frames"], "48", "FFmpeg must accept the fixture")
+        run = self.transfer(self.card, self.a)
+        catalog.refresh(self.db)
+        events = []
+        results = {r.name: r for r in qc.scan(self.db, run, str(self.a / "S001"),
+                                              notify=lambda *event: events.append(event))}
+        good, bad = results["A001_C002.mov"], results["A001_C001.mov"]
+        self.assertEqual((good.status, good.findings), ("Passed", []))
+        self.assertEqual(bad.status, "Check")
+        self.assertIn("2 frames of 48 with damaged picture data, at 01:00:00:10, 01:00:01:09.",
+                      bad.findings[0])
+        self.assertIn("already bad when the card was read", bad.findings[1])
+        self.assertFalse(bad.mismatch)
+        self.assertNotIn("mismatch", [event for event, _ in events])
+        self.assertEqual(catalog.search(self.db, issues=True)["total"], 1)
+
+    @unittest.skipUnless(apple_decodes_prores(), "Apple's ProRes decoder required")
+    def test_quick_check_reads_prores_only_and_keeps_full_results(self):
+        for name in ("A001_C001.mov", "A001_C002.mov", "A001_C003.mov"):
+            make_prores(self.card / name)
+        damage_prores(self.card / "A001_C001.mov", (10, 33))
+        run = self.transfer(self.card, self.a)
+        catalog.refresh(self.db)
+        root = self.a / "S001"
+
+        def quick(**kw):
+            return {r.name: r for r in qc.scan(self.db, run, str(root), quick=True, **kw)}
+
+        def row_id(name):
+            return next(r["id"] for r in catalog.search(self.db, run=run)["rows"] if r["relative"] == name)
+
+        def saved(name):
+            return catalog.detail(self.db, row_id(name))
+
+        with patch.object(qc, "decode", side_effect=AssertionError("software decode ran")), \
+                patch.object(qc.hasher, "hash_file", wraps=qc.hasher.hash_file) as hashed:
+            first = quick()
+        self.assertEqual([call.args[0] for call in hashed.call_args_list], [str(root / "A001_C001.mov")])
+        self.assertEqual(first["Mic 1.wav"].status, "")
+        self.assertEqual(saved("Mic 1.wav")["clip"]["status"], "")
+        self.assertEqual(saved("A001_C002.mov")["clip"]["status"], "Quick pass")
+        bad = saved("A001_C001.mov")
+        self.assertEqual(bad["clip"]["status"], "Check")
+        self.assertIn("at 01:00:00:10, 01:00:01:09.", bad["findings"][0])
+        self.assertEqual(bad["findings"][1], qc.BAD_ON_CARD)
+        self.assertEqual(catalog.search(self.db, issues=True)["total"], 1)
+        # The full check finds the same frames, and a later quick pass keeps its result.
+        full = {r.name: r for r in qc.scan(self.db, run, str(root))}
+        self.assertEqual(full["A001_C001.mov"].findings, bad["findings"])
+        self.assertEqual(full["A001_C002.mov"].status, "Passed")
+        quick()
+        self.assertEqual(saved("A001_C002.mov")["clip"]["status"], "Passed")
+        self.assertEqual(saved("A001_C001.mov")["findings"], bad["findings"])
+        # Damage to the copy after the offload is blamed on the copy.
+        damage_prores(root / "A001_C003.mov", (5,))
+        late = quick()["A001_C003.mov"]
+        self.assertTrue(late.mismatch)
+        self.assertNotIn(qc.BAD_ON_CARD, late.findings)
+        for missing in ("_apple_pass", "_prores_checker"):
+            with patch.object(qc, missing, return_value=None):
+                unchecked = quick()["A001_C002.mov"]
+                full = {r.name: r for r in qc.scan(self.db, run, str(root))}["A001_C002.mov"]
+            self.assertEqual(unchecked.status, "Untested", missing)
+            # Only the ProRes check runs on every Mac, so only it is required.
+            self.assertEqual(full.status, "Passed" if missing == "_apple_pass" else "Check")
+        qc.scan(self.db, run, str(root), clip=row_id("A001_C002.mov"))
+        self.assertEqual(saved("A001_C002.mov")["clip"]["status"], "Passed")
+
+    @unittest.skipUnless(apple_decodes_prores(), "Apple's ProRes decoder required")
+    def test_every_frame_rejected_is_not_mistaken_for_an_unsupported_clip(self):
+        clip = self.base / "all.mov"
+        make_prores(clip)
+        damage_prores(clip, range(48))
+        issues, notes, frames, decoded = qc.decode(str(clip), 23.976)
+        self.assertTrue(decoded)
+        self.assertEqual((frames, notes), (48, []))
+        self.assertIn("48 frames of 48", issues[0])
+        self.assertIn("and 40 more", issues[0])
+        # FFmpeg decodes this one itself, so it must not count as an Apple pass.
+        dnx = self.base / "dnx.mov"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "testsrc2=size=1280x720:rate=24:duration=1", "-c:v", "dnxhd",
+                        "-profile:v", "dnxhr_hq", "-pix_fmt", "yuv422p", str(dnx)], check=True)
+        self.assertIsNone(qc._apple_pass(str(dnx), 0))
+
+    @unittest.skipUnless(shutil.which("cc") and shutil.which("ffmpeg"), "compiler and media tools required")
+    def test_damage_is_found_even_when_apple_accepts_every_frame(self):
+        """An M1 Ultra drew eight of nine bad camera frames that an M5 Max refused."""
+        formats = [("prores_ks", 0, "yuv422p10le"), ("prores_ks", 3, "yuv422p10le"),
+                   ("prores_ks", 4, "yuva444p10le"), ("prores_aw", 2, "yuv422p10le")]
+        for encoder, profile, pixels in formats:
+            for size, extra in (("1280x720", []), ("1918x1078", []), ("1920x1080", ["-flags", "+ildct"])):
+                with self.subTest(encoder=encoder, profile=profile, size=size, extra=extra):
+                    clip = self.base / f"{encoder}{profile}{size}{len(extra)}.mov"
+                    subprocess.run(
+                        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=24",
+                         "-frames:v", "4", "-vf", f"noise=alls=30,format={pixels}", "-c:v", encoder,
+                         "-profile:v", str(profile), *extra, str(clip)], check=True)
+                    self.assertEqual(qc._prores_walk(str(clip), 0)[1], [])
+                    damage_prores(clip, (2,))
+                    stamps, damaged = qc._prores_walk(str(clip), 0)
+                    self.assertEqual((len(stamps), damaged), (4, [2]))
+                    with patch.object(qc, "_apple_pass", return_value=stamps):
+                        issues, notes, frames = qc.prores_findings(str(clip), {"index": 0}, None, 24)
+                    self.assertEqual((notes, frames), ([], 4))
+                    self.assertIn("1 frame of 4 with damaged picture data, at 0:00:00.08.", issues[0])
+
+    @unittest.skipUnless(shutil.which("cc") and shutil.which("ffmpeg"), "compiler and media tools required")
+    def test_prores_check_survives_and_places_broken_frame_sizes(self):
+        clip = self.base / "sizes.mov"
+        make_prores(clip)
+        raw = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(clip), "-map", "0:v", "-c", "copy",
+                                       "-f", "data", "-"])
+        starts = [match.start() - 4 for match in re.finditer(b"icpf", raw)]
+        self.assertEqual(len(starts), 48)
+
+        def bad(data):
+            done = subprocess.run([qc._prores_checker()], input=bytes(data), capture_output=True, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            *lines, last = done.stdout.decode().splitlines()
+            self.assertEqual(last, f"done {len(data)}")
+            return [int(line.split()[1]) for line in lines if line.startswith("bad ")]
+
+        self.assertEqual(bad(raw), [])
+        self.assertEqual(bad(b""), [])
+        for size in (0, 7, 40, 0x7FFFFFFF, 0xFFFFFFFF, starts[1] + 100):
+            data = bytearray(raw)
+            data[starts[5]:starts[5] + 4] = size.to_bytes(4, "big")
+            self.assertEqual(bad(data), [starts[5]], size)
+        data = bytearray(raw)  # A size that lands on a later frame hides the one between.
+        data[starts[5]:starts[5] + 4] = (starts[8] - starts[5]).to_bytes(4, "big")
+        self.assertEqual(bad(data), [starts[5]])
+        data = bytearray(raw)  # A broken tag is this frame's fault, not the one before.
+        data[starts[5] + 4] = 0
+        at, = bad(data)
+        self.assertIn(at, range(starts[5], starts[5] + 4))
+        self.assertEqual(bad(raw + b"junk" * (10 << 20)), [len(raw)])
+        self.assertEqual(bad(raw + bytes(40 << 20)), [])
+        self.assertEqual(bad(raw + bytes(900) + b"junk"), [len(raw) + 900])
+        self.assertEqual(bad(raw[:-1000]), [starts[-1]])
+        self.assertEqual(bad(b"junk" * 9 + raw), [0])
+        # Any single flipped header or table byte must be survived.
+        frame = bytearray(raw[starts[0]:starts[1]])
+        for at in range(8, 700):
+            damaged = bytearray(frame)
+            damaged[at] ^= 0xFF
+            if at % 7 == 0:
+                bad(damaged)
+
+    @unittest.skipUnless(shutil.which("cc") and shutil.which("ffmpeg"), "compiler and media tools required")
+    def test_prores_check_reads_alpha_and_odd_interlaced_frames(self):
+        def packets(name, *options):
+            clip = self.base / name
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x480:rate=24",
+                            "-frames:v", "1", *options, str(clip)], check=True)
+            return bytearray(subprocess.check_output(
+                ["ffmpeg", "-v", "error", "-i", str(clip), "-map", "0:v", "-c", "copy", "-f", "data", "-"]))
+
+        def verdict(data):
+            return subprocess.run([qc._prores_checker()], input=bytes(data), capture_output=True,
+                                  check=True).stdout.decode().split("\n")[0]
+
+        for bits in ("8", "16"):
+            data = packets(f"alpha{bits}.mov", "-vf", "format=yuva444p10le,geq=lum='lum(X,Y)':a='mod(X*7+Y*3,1023)'",
+                           "-c:v", "prores_ks", "-profile:v", "4", "-alpha_bits", bits)
+            self.assertEqual(verdict(data), "ok 0")
+            number = lambda at: int.from_bytes(data[at:at + 2], "big")
+            picture = 8 + number(8)
+            table = picture + (data[picture] >> 3)
+            first = table + 2 * number(picture + 5)
+            color = (data[first] >> 3) + sum(number(first + at) for at in (2, 4, 6))
+            alpha = slice(first + color, first + number(table))
+            size = alpha.stop - alpha.start
+            whole = bytes(data[alpha])
+            data[alpha] = b"\xff" * size
+            self.assertEqual(verdict(data), "bad 0 damaged slice")
+            data[alpha] = (b"\x00\x7f\xff" * size)[:size]  # Runs past the last sample.
+            self.assertEqual(verdict(data), "bad 0 damaged slice")
+            # No alpha at all, with the slice and frame sizes to match.
+            cut = data[:alpha.start] + data[alpha.stop:]
+            cut[table:table + 2] = (number(table) - size).to_bytes(2, "big")
+            cut[picture + 1:picture + 5] = (int.from_bytes(cut[picture + 1:picture + 5], "big") - size).to_bytes(4, "big")
+            cut[:4] = len(cut).to_bytes(4, "big")
+            self.assertEqual(verdict(cut), "bad 0 damaged slice")
+            data[alpha] = whole
+            self.assertEqual(verdict(data), "ok 0")
+        # 1089 lines hold 35 rows of blocks in the top field and 34 in the
+        # bottom. No encoder here writes one, so join two pictures by hand.
+        top, bottom = (packets(f"field{lines}.mov", "-vf", f"scale=640:{lines},format=yuv422p10le",
+                               "-c:v", "prores_ks", "-profile:v", "2") for lines in (545, 544))
+        header = 8 + int.from_bytes(top[8:10], "big")
+        for scan, fields in ((1, (top, bottom)), (2, (bottom, top))):
+            frame = top[:header] + fields[0][header:] + fields[1][header:]
+            frame[0:4] = len(frame).to_bytes(4, "big")
+            frame[18:20] = (1089).to_bytes(2, "big")
+            frame[20] = frame[20] & 0xF3 | scan << 2
+            self.assertEqual(verdict(frame), "ok 0")
+
+    @unittest.skipUnless(shutil.which("cc") and shutil.which("ffmpeg"), "compiler and media tools required")
+    def test_prores_check_accepts_what_other_encoders_leave_out(self):
+        def verdict(data):
+            return subprocess.run([qc._prores_checker()], input=bytes(data), capture_output=True,
+                                  check=True).stdout.decode().split("\n")[0]
+
+        def packet(name, *options):
+            clip = self.base / name
+            done = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=24",
+                                   "-frames:v", "1", *options, str(clip)], capture_output=True)
+            return done.returncode == 0 and subprocess.check_output(
+                ["ffmpeg", "-v", "error", "-i", str(clip), "-map", "0:v", "-c", "copy", "-f", "data", "-"])
+
+        # Apple's encoder stores alpha only for the visible half of the
+        # bottom row of blocks in a 1080-line picture.
+        for pixels in ("ayuv64le", "bgra"):
+            data = packet(f"{pixels}.mov", "-vf", f"format={pixels}", "-c:v", "prores_videotoolbox", "-profile:v", "4")
+            if data:
+                self.assertEqual(verdict(data), "ok 0", pixels)
+        # A black and white picture can have empty color planes.
+        data = packet("color.mov", "-vf", "format=yuv422p10le", "-c:v", "prores_ks", "-profile:v", "2")
+        number = lambda at: int.from_bytes(data[at:at + 2], "big")
+        picture = 8 + number(8)
+        table = picture + (data[picture] >> 3)
+        count = number(picture + 5)
+        at, sizes, slices = table + 2 * count, b"", b""
+        for i in range(count):
+            header, luma = data[at] >> 3, number(at + 2)
+            kept = data[at:at + 4] + bytes(header - 4) + data[at + header:at + header + luma]
+            sizes += len(kept).to_bytes(2, "big")
+            slices += kept
+            at += number(table + 2 * i)
+        body = data[picture:table] + sizes + slices
+        body = body[:1] + len(body).to_bytes(4, "big") + body[5:]
+        gray = data[4:picture] + body
+        self.assertEqual(verdict((len(gray) + 4).to_bytes(4, "big") + gray), "ok 0")
+
+    @unittest.skipUnless(shutil.which("cc") and shutil.which("ffmpeg"), "compiler and media tools required")
+    def test_zeros_after_a_frame_are_padding_but_a_zeroed_frame_is_damage(self):
+        """A DJI Mavic 3 Pro Cine adds up to 4,095 zero bytes to every packet."""
+        clip = self.base / "plain.mov"
+        make_prores(clip)
+        raw = clip.read_bytes()
+        table = raw.index(b"stsz") + 16
+        count = int.from_bytes(raw[table - 4:table], "big")
+        sizes = [int.from_bytes(raw[table + 4 * i:table + 4 * i + 4], "big") for i in range(count)]
+        packets, at = [], raw.index(b"icpf") - 4
+        for size in sizes:
+            packets.append(raw[at:at + size])
+            at += size
+
+        def damaged(change=None):
+            """Rewrite the clip with padded packets in one new run at its end."""
+            padded = [packet + bytes(i * 977 % 4096) for i, packet in enumerate(packets)]
+            if change:
+                padded[7] = change(padded[7])
+            data = bytearray(raw)
+            for i, packet in enumerate(padded):
+                data[table + 4 * i:table + 4 * i + 4] = len(packet).to_bytes(4, "big")
+            chunks = raw.index(b"stco") + 8
+            groups = raw.index(b"stsc") + 8
+            total = int.from_bytes(raw[chunks:chunks + 4], "big")
+            runs = [[int.from_bytes(raw[groups + 4 + 12 * i + 4 * k:groups + 8 + 12 * i + 4 * k], "big")
+                     for k in range(2)] for i in range(int.from_bytes(raw[groups:groups + 4], "big"))]
+            place, done = len(raw) + 8, 0
+            for i in range(total):
+                data[chunks + 4 + 4 * i:chunks + 8 + 4 * i] = place.to_bytes(4, "big")
+                held = [n for first, n in runs if first <= i + 1][-1]
+                place += sum(map(len, padded[done:done + held]))
+                done += held
+            self.assertEqual(done, count)
+            body = b"".join(padded)
+            other = self.base / "padded.mov"
+            other.write_bytes(data + (len(body) + 8).to_bytes(4, "big") + b"mdat" + body)
+            stamps, found = qc._prores_walk(str(other), 0)
+            self.assertEqual(len(stamps), count)
+            return found
+
+        self.assertEqual(damaged(), [])
+        self.assertEqual(damaged(lambda packet: bytes(len(packet))), [7])
+        self.assertEqual(damaged(lambda packet: packet[:-1] + b"x"), [7])
+        self.assertEqual(damaged(lambda packet: bytes(4096) + packet[4096:]), [7])
+        self.assertEqual(damaged(lambda packet: packet[:len(packet) // 2] + bytes(len(packet) - len(packet) // 2)), [7])
+        self.assertEqual(damaged(lambda packet: packet[:4] + b"icpx" + packet[8:]), [7])
+
+    @unittest.skipUnless(shutil.which("cc") and shutil.which("ffmpeg"), "compiler and media tools required")
+    def test_a_read_that_stops_early_is_never_a_pass(self):
+        clip = self.base / "clip.mov"
+        make_prores(clip)
+        stamps, damaged = qc._prores_walk(str(clip), 0)
+        self.assertEqual(damaged, [])
+        # Two frames filed as one packet leave a frame no player will find.
+        checker = self.base / "checker"
+        checker.write_text("#!/bin/sh\n\"%s\" | sed 's/^done/ok 9\\\ndone/'\n" % qc._prores_checker())
+        checker.chmod(0o755)
+        with patch.object(qc, "_prores_checker", return_value=str(checker)):
+            self.assertEqual(qc._prores_walk(str(clip), 0), (stamps, [0]))
+        real, tools = shutil.which("ffmpeg"), self.base / "tools"
+        tools.mkdir()
+        fake = tools / "ffmpeg"
+        fake.write_text(f'#!/bin/sh\n"{real}" "$@"\necho "Error during demuxing: Input/output error" >&2\n')
+        fake.chmod(0o755)
+        with patch.dict(os.environ, PATH=f"{tools}{os.pathsep}{os.environ['PATH']}"):
+            self.assertIsNone(qc._prores_walk(str(clip), 0))
+            self.assertIsNone(qc._apple_pass(str(clip), 0))
+
+    def test_stopping_the_check_stops_apples_decoder(self):
+        with tempfile.TemporaryDirectory() as folder:
+            fake = Path(folder) / "ffmpeg"
+            fake.write_text("#!/bin/sh\nexec sleep 30\n")
+            fake.chmod(0o755)
+
+            def interrupted(*_):
+                time.sleep(0.5)
+                raise KeyboardInterrupt
+
+            began = time.monotonic()
+            with patch.dict(os.environ, PATH=f"{folder}{os.pathsep}{os.environ['PATH']}"), \
+                    patch.object(qc, "_prores_walk", side_effect=interrupted), \
+                    self.assertRaises(KeyboardInterrupt):
+                qc.prores_findings("clip.mov", {"index": 0}, None, 24)
+            self.assertLess(time.monotonic() - began, 10)
+
+    @unittest.skipUnless(apple_decodes_prores(), "Apple's ProRes decoder required")
+    def test_quick_check_covers_every_prores_track(self):
+        make_prores(self.base / "second.mov")
+        make_prores(self.base / "first.mov")
+        damage_prores(self.base / "second.mov", (7,))
+        for name, codec in (("two.mov", ["-c", "copy"]), ("behind.mov", ["-c:v:0", "mpeg4", "-c:v:1", "copy"])):
+            subprocess.run(["ffmpeg", "-v", "error", "-i", str(self.base / "first.mov"), "-i",
+                            str(self.base / "second.mov"), "-map", "0:v", "-map", "1:v", *codec,
+                            str(self.card / name)], check=True)
+        (self.card / "broken.mov").write_bytes(b"not a movie" * 99)
+        run = self.transfer(self.card, self.a)
+        catalog.refresh(self.db)
+        results = {r.name: r for r in qc.scan(self.db, run, str(self.a / "S001"), quick=True)}
+        for name in ("two.mov", "behind.mov"):
+            self.assertEqual(results[name].status, "Check")
+            self.assertIn("Video stream 1 has 1 frame of 48 with damaged picture data, at 0:00:00.29.",
+                          results[name].findings[0])
+        if "broken.mov" in results:
+            self.assertNotEqual(results["broken.mov"].status, "")
+
+    def test_apple_findings_need_two_agreeing_passes(self):
+        stream = qc.StreamCheck()
+        for stamp in range(4):
+            stream.frame({"media_type": "video", "best_effort_timestamp": str(stamp)}, 24)
+
+        def findings(*passes, known=frozenset()):
+            with patch.object(qc, "_apple_pass", side_effect=passes) as decoder:
+                result = qc.apple_findings("clip.mov", {"index": "0"}, stream, None, 24,
+                                           qc._apple_pass("clip.mov", "0"), known)
+            self.assertEqual(decoder.call_count, len(passes))
+            return result
+
+        self.assertEqual(findings([0, 1, 2, 3]), ([], []))
+        self.assertIn("1 frame of 4", findings([0, 1, 3], [0, 3])[0][0])
+        # A frame already reported as damaged needs no second pass or report.
+        self.assertEqual(findings([0, 1, 3], known={2}), ([], []))
+        self.assertIn("1 frame of 4", findings([0, 3], [0, 3], known={2})[0][0])
+        self.assertIn("different results", findings([0, 1, 3], [0, 1, 2])[0][0])
+        self.assertIn("different results", findings([0, 1, 3], None)[0][0])
+        issues, notes = findings(None)
+        self.assertEqual(issues, [])
+        self.assertIn("not checked with Apple's decoder", notes[0])
+        stream.stamps.pop()  # A frame without a timestamp can be counted but not placed.
+        self.assertIn("1 frame of 4 that Apple's decoder rejects. ", findings([0, 1, 2], [0, 1, 2])[0][0])
+
+    def test_frame_timecode_counts_drop_frame_and_midnight(self):
+        self.assertEqual(qc.frame_timecode("00:00:59;29", 1, 29.97), "00:01:00;02")
+        self.assertEqual(qc.frame_timecode("00:09:59;29", 1, 29.97), "00:10:00;00")
+        self.assertEqual(qc.frame_timecode("23:59:59:23", 1, 23.976), "00:00:00:00")
+        self.assertEqual(qc.frame_timecode(None, 6265, 24), "0:04:21.04")
 
     def test_continuity_ignores_unrelated_takes_and_handles_midnight(self):
         self.assertTrue(qc._tc_follows("23:59:59:23", "00:00:00:00", 1, 24))

@@ -25,12 +25,11 @@ struct HelpGuideView: View {
                     """)
 
                     section("Your first offload", """
-                    1.  Plug in your card. On the Connected shelf, choose \
-                    Source under the card to copy the whole card. To copy \
-                    less, use Choose Source Folder… or Choose Source Files… \
-                    on the left. Only a whole card can earn SAFE TO CLEAR.
+                    1.  Plug in your card. In the list of available drives, choose \
+                    Source beside the card to copy the whole card. To copy \
+                    less, use Folder… or Files… at the bottom left. Only a whole card can earn SAFE TO CLEAR.
 
-                    2.  Choose Destination under each backup drive. One drive \
+                    2.  Choose Destination beside each backup drive. One drive \
                     works. Clearing the card requires two or three independent \
                     backups, depending on the project. Two partitions count as \
                     at most one. A copy on the source disk counts as zero.
@@ -96,7 +95,7 @@ struct HelpGuideView: View {
                     file is saved beside it with _2 added (C0001_2).
 
                     Earlier files need a fresh check before the card can earn \
-                    SAFE TO CLEAR. In Full mode, click Recheck earlier copies… \
+                    SAFE TO CLEAR. In Full mode, click Recheck Earlier Copies… \
                     when offered. Check the staged source and destinations, \
                     then click Start Offload. You can also enable Re-verify \
                     previously offloaded files in Settings > Transfers before \
@@ -104,13 +103,13 @@ struct HelpGuideView: View {
                     """)
 
                     section("Batch sources", """
-                    Choose Source under each card or drag the cards to the \
+                    Choose Source beside each card or drag the cards to the \
                     left rail. Review Batch… lets you check the list, change \
                     card names or remove a source. Start Offload copies the \
                     cards marked Ready. Any card that cannot start stays on \
                     the list with its reason.
 
-                    Batch Sources… lets you pick multiple folders in one pass. \
+                    Batch… at the bottom left lets you pick multiple folders in one pass. \
                     Choose whether to run the jobs together or one at a time \
                     at the bottom of the batch window or in Settings > Transfers.
                     """)
@@ -136,7 +135,7 @@ struct HelpGuideView: View {
 
                     section("Shoot Day", """
                     Set your project in Settings > Organize. Open Shoot Day \
-                    with Shift-Command-D. Use Project settings to choose two \
+                    with ⇧⌘D. Use Project settings to choose two \
                     or three independent drives and any required approvals. \
                     For a night shoot, set the date before the first offload.
 
@@ -164,6 +163,15 @@ struct HelpGuideView: View {
                     Review any issues and check unsupported formats with the \
                     camera software. Confirm picture and sound yourself \
                     before recording QC approval.
+
+                    A verified copy matches the card, but a camera can record \
+                    damaged frames. QC looks for broken picture data in \
+                    every ProRes frame, decodes ProRes, H.264 and HEVC clips \
+                    with Apple's decoder, and lists the timecode of each bad \
+                    frame. Quick Check Roll does only this, on ProRes clips. \
+                    It is much faster than Check Roll but skips sound, \
+                    timecode and checksums. Neither runs during an offload. \
+                    Use one before you erase a card that matters.
                     """)
 
                     section("Verifying old copies", """
@@ -172,12 +180,12 @@ struct HelpGuideView: View {
                     while the check runs. Dumptruck flags missing or changed \
                     files and files outside the saved list.
 
-                    View checksums opens Checksums and reports. It shows the \
+                    View Checksums opens Checksums and reports. It shows the \
                     results from the offload without reading the files again.
 
                     Verify and repair finds ASC MHL rolls in a project folder \
                     or mounted drive. To restore missing or damaged files, \
-                    select a roll and choose Repair from another copy. \
+                    select a roll and choose Repair from Another Copy. \
                     Dumptruck checks the donor and each replacement against \
                     the recorded originals. Displaced files stay in a recovery \
                     folder outside the outermost roll. Leave room for the new \
@@ -206,18 +214,21 @@ struct HelpGuideView: View {
                     plus a local library copy, with clip thumbnails and the \
                     full verification record. The PDF rides along when Chrome \
                     or Chromium is installed to render it. Report writing is \
-                    best effort and never touches the verdict: if a report \
+                    best effort and never touches the verdict. If a report \
                     cannot be written somewhere, the job says so and the \
                     verified copies stand. The clock \
                     button in the toolbar (or ⌘Y) opens the job history, which \
-                    can export CSV and build a wrap report across a whole day \
+                    can export CSV and build a Wrap Report across a whole day \
                     of cards.
                     """)
 
                     section("The Dump Yard", """
                     Choose Window > The Dump Yard (⌥⌘Y) or click the controller \
-                    to play while files copy. The transfer status stays above \
-                    the game. Turn sounds off in Settings > General.
+                    to play while files copy. Pick one of seven games from the \
+                    list. Each keeps its own best score. All Games (⌘[) goes \
+                    back to the list and keeps your run paused. The transfer \
+                    status stays above the game, and a failed card stops play. \
+                    Turn sounds off in Settings > General.
                     """)
 
                     section("Software updates", """
@@ -242,8 +253,8 @@ struct HelpGuideView: View {
                     """)
 
                     section("Menu bar and Dock", """
-                    The truck in the menu bar shows active jobs and aggregate \
-                    speed, and warns when a settled job needs attention. The \
+                    The truck in the menu bar shows active jobs and total \
+                    speed, and warns when a finished job needs attention. The \
                     Dock icon carries live progress and a count of running \
                     jobs; a warning badge from any job in this session \
                     outranks both, and a checkmark appears only while the \
@@ -279,15 +290,15 @@ struct HelpGuideView: View {
 
                     Re-verify previously offloaded files. On a top-up, re-read \
                     the old files at the destinations instead of trusting the \
-                    sealed history. Slower on big continuation cards, and \
+                    saved history. Slower on big continuation cards, and \
                     required before a continued card can earn SAFE TO CLEAR. \
                     Also the right tool when a destination drive has been out \
                     of your hands.
 
-                    Extra hashes. xxHash64 always runs and is what the \
-                    manifests seal. MD5, SHA-1, SHA-256 and C4 can ride along \
+                    Extra checksums. xxHash64 always runs and is what the \
+                    manifests record. MD5, SHA-1, SHA-256 and C4 can ride along \
                     at no extra disk reads, for post houses that ask for a \
-                    specific format. They persist in the per-file table of \
+                    specific format. They are saved in the per-file table of \
                     each offload's receipt JSON in Reports/, which is saved \
                     after every offload whether or not reports are on.
 
@@ -299,10 +310,10 @@ struct HelpGuideView: View {
                     The project name and folder template control where cards \
                     land on each drive, for example Project/Raws. The card \
                     name folder is always appended last. That folder is how \
-                    Dumptruck recognizes top-ups: when the card comes back with more \
-                    footage, Dumptruck finds its earlier copies by resolving \
-                    the same path. Which is why date tokens do not belong in \
-                    the standing template; a folder that moves every day \
+                    Dumptruck recognizes top-ups. When the card comes back with more \
+                    footage, Dumptruck finds its earlier copies at \
+                    the same path. So leave date tokens out of \
+                    the template. A folder that moves every day \
                     breaks top-ups.
                     """)
 
@@ -310,7 +321,7 @@ struct HelpGuideView: View {
                     A preset saves a set of destination drives, the project \
                     name, and the transfer settings that travel with them. \
                     Applying one \
-                    validates that the drives are actually mounted first. It \
+                    checks that the drives are mounted first. It \
                     never creates folders, starts a transfer, or grants a \
                     verdict. Delete them here; apply them from the Presets \
                     menu under the destinations rail. Use Last Destinations, \
@@ -338,7 +349,7 @@ struct HelpGuideView: View {
                     """)
 
                     section("General", """
-                    Auto-select a newly mounted volume: any volume that mounts \
+                    Auto-select a newly mounted volume. Any volume that mounts \
                     while nothing is staged gets staged and inspected \
                     automatically. Transfers still wait for you to press \
                     Start.

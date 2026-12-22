@@ -22,12 +22,12 @@ struct DestinationsRail: View {
                 railHeader
                 Divider()
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 0) {
                         SetupRefusalLine(place: .destinationsRail)
                         stagedSection
                         runningSection
                     }
-                    .padding(10)
+                    .padding(.horizontal, 14)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 Spacer(minLength: 0)
@@ -85,33 +85,31 @@ struct DestinationsRail: View {
     /// do not prove separate hardware. The completed job shows the verified
     /// backup count using the engine's physical disk checks.
     private var railHeader: some View {
-        VStack(alignment: .trailing, spacing: 1) {
-            HStack(spacing: 8) {
-                Spacer()
+        VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 6) {
+                Text(model.destinationPaths.count == 1 ? "Destination" : "Destinations")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
                 if !model.destinationPaths.isEmpty {
-                    Label("\(model.destinationPaths.count)", systemImage: "externaldrive")
+                    Text("\(model.destinationPaths.count)")
                         .monospacedDigit()
-                        .font(Typo.safety)
+                        .font(.headline.weight(.regular))
                         .foregroundStyle(.secondary)
                         .accessibilityLabel(StartSummary.destinationCount(model.destinationPaths.count))
                         .accessibilityHint("Check the finished job for the number of independent backups.")
                         .help("Clearing a whole card requires at least two independent backups. The finished job shows how many qualified.")
                 }
-                Text(model.destinationPaths.count == 1 ? "Destination" : "Destinations")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Semantics.destinationText)
-                    .accessibilityAddTraits(.isHeader)
             }
             if !model.destinationFolderRelativePath.isEmpty {
                 Text("into …/\(model.destinationFolderRelativePath)")
-                    .font(Typo.evidenceQuiet.monospaced())
-                    .foregroundStyle(.tertiary)
+                    .font(Typo.evidenceQuiet)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.head)
                     .help("This folder is used on every destination when the job starts")
             }
         }
-        .frame(maxWidth: .infinity, alignment: .trailing)
-        .padding(.horizontal, 12).padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 14).padding(.vertical, 9)
     }
 
     @ViewBuilder
@@ -125,8 +123,7 @@ struct DestinationsRail: View {
             // Empty means invitation — and the safety sentence stays: it is
             // the one line a first-time operator must read.
             RailDropSlot(title: "Drop drives here",
-                         subtitle: "One drive works. Clearing a card requires at least two independent backups.",
-                         tint: Semantics.destination)
+                         subtitle: "One drive works. Clearing a card requires at least two independent backups.")
         } else {
             let sameDrive = model.sameDriveDestinationPaths
             ForEach(model.destinationPaths, id: \.self) { path in
@@ -140,6 +137,7 @@ struct DestinationsRail: View {
                       systemImage: "exclamationmark.triangle.fill")
                     .font(Typo.safety)
                     .foregroundStyle(Semantics.warningText)
+                    .padding(.top, 8)
             }
             let readOnly = model.readOnlyDestinationPaths
             if !readOnly.isEmpty {
@@ -149,6 +147,7 @@ struct DestinationsRail: View {
                       systemImage: "exclamationmark.triangle.fill")
                     .font(Typo.safety)
                     .foregroundStyle(Semantics.warningText)
+                    .padding(.top, 8)
             }
         }
     }
@@ -169,6 +168,7 @@ struct DestinationsRail: View {
         }
         if !unique.isEmpty {
             RailSectionHeader(title: "Running")
+                .padding(.top, 12)
             ForEach(unique, id: \.self) { drive in
                 RunningRailRow(path: drive, role: .destination, forceEjectTarget: $forceEjectTarget)
             }
@@ -176,34 +176,23 @@ struct DestinationsRail: View {
     }
 
     private var railFooter: some View {
-        HStack {
+        HStack(spacing: 6) {
+            Button {
+                model.anchoringSetupRefusal(at: .destinationsRail) { model.chooseFolder(as: "dest") }
+            } label: { Text("Folder…") }
+                .accessibilityLabel("Choose Destination Folder")
+                .help("Copy into an existing folder instead of a drive root. The card folder is created inside it.")
+            presetMenu
+            Spacer(minLength: 0)
             if !model.destinationFolderRelativePath.isEmpty {
                 Button("Stop Using Folder") {
                     model.clearMirroredDestinationFolder()
                 }
-                .font(.caption)
-                .buttonStyle(HoverHighlightButtonStyle())
                 .help("Copy into each drive's root instead of …/\(model.destinationFolderRelativePath)")
             }
-            Spacer()
-            presetMenu
-            Button {
-                model.anchoringSetupRefusal(at: .destinationsRail) { model.chooseFolder(as: "dest") }
-            } label: {
-                ViewThatFits(in: .horizontal) {
-                    Label("Choose Destination Folder…", systemImage: "folder.badge.plus")
-                        .fixedSize()
-                    Label("Choose Folder…", systemImage: "folder.badge.plus")
-                        .fixedSize()
-                    Image(systemName: "folder.badge.plus")
-                }
-                .font(.caption)
-            }
-            .accessibilityLabel("Choose Destination Folder")
-            .buttonStyle(HoverHighlightButtonStyle())
-            .help("Copy into an existing folder instead of a drive root. The card folder is created inside it.")
         }
-        .padding(.horizontal, 12).padding(.vertical, 8)
+        .controlSize(.small)
+        .padding(.horizontal, 14).padding(.vertical, 9)
     }
 
     private var presetMenu: some View {
@@ -259,16 +248,13 @@ struct DestinationsRail: View {
                     .foregroundStyle(Semantics.warningText)
             }
         } label: {
-            Label("Presets", systemImage: presetStore.storageNotice == nil
-                  ? "bookmark"
-                  : "bookmark.slash")
-                .font(.caption)
+            if presetStore.storageNotice == nil {
+                Text("Presets")
+            } else {
+                Label("Presets", systemImage: "exclamationmark.triangle.fill")
+            }
         }
-        // The label's own .font does not reach a borderless menu's title;
-        // it drew at body size beside the caption-size button next to it.
-        .menuStyle(.borderlessButton).hoverHighlight()
-        .font(.caption)
-        .controlSize(.small)
+        .menuStyle(.button)
         .fixedSize()
         .help("Save, apply, delete, or restore destination presets")
         .accessibilityLabel("Destination presets")
@@ -361,7 +347,7 @@ struct DestinationCard: View {
                     Image(systemName: "questionmark.circle")
                 }
                 .foregroundStyle(.secondary)
-                .help("Placeholder values will resolve when live inputs are confirmed at start")
+                .help("Placeholder values fill in when you start")
                 .accessibilityLabel("Destination template fallback inputs: \(report.accessibilitySummary)")
             } else if !report.tokens.isEmpty {
                 // "Tokens resolved (1)" was template-engine vocabulary on
@@ -408,8 +394,8 @@ struct DestinationCard: View {
                     .foregroundStyle(Semantics.destinationText)
                 // Names in the system face; mono stays reserved for paths.
                 Text(StartSummary.destinationName(path, in: model))
-                    .font(.callout.weight(.medium))
-                    .lineLimit(2).truncationMode(.middle)
+                    .font(.body.weight(.medium))
+                    .lineLimit(1).truncationMode(.middle)
                     .help(path)
                 Spacer()
                 if let vol = volume, case let state = model.ejectState(vol), !state.oneClick {
@@ -429,7 +415,7 @@ struct DestinationCard: View {
                         }
                         .menuStyle(.button)
                         .buttonStyle(HoverHighlightButtonStyle())
-                        .menuIndicator(.hidden)
+                        .menuIndicator(.visible)
                         .fixedSize()
                         .foregroundStyle(Semantics.destinationText)
                         .help("Select a destination folder on \(vol.name), or also copy to "
@@ -458,7 +444,7 @@ struct DestinationCard: View {
                     }
                 } label: { Image(systemName: "minus.circle") }
                     .buttonStyle(HoverHighlightButtonStyle())
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .help("Remove from this job")
                     .accessibilityLabel("Remove destination from this job")
             }
@@ -476,8 +462,8 @@ struct DestinationCard: View {
                rendered != path {
                 Text("…/" + volumeRelativePath(rendered).split(separator: "/")
                         .dropFirst().joined(separator: "/"))
-                    .font(Typo.evidence.monospaced())
-                    .foregroundStyle(.tertiary)
+                    .font(Typo.evidence)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.head)
                     .help("Destination folder + Organize template. The card-name folder goes inside it.")
             }
@@ -489,7 +475,7 @@ struct DestinationCard: View {
             if isExtraFolder, let vol = volume {
                 // Picked on purpose from the drive's menu: a quiet note, not
                 // a warning, and never a claim of a second copy.
-                Text("Extra folder on \(vol.name) · same drive")
+                Text("Extra folder on \(vol.name), same drive")
                     .font(Typo.safety)
                     .foregroundStyle(.secondary)
             } else if sharesDriveWithAnother {
@@ -498,10 +484,7 @@ struct DestinationCard: View {
                     .foregroundStyle(Semantics.warningText)
             }
         }
-        .padding(8)
-        .background(.background.secondary, in: .rect(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8)
-            .strokeBorder(Semantics.destination.opacity(0.35)))
+        .modifier(RailRowStyle())
         .ejectGlide(isEjecting: volume.map {
             model.ejectingVolumePaths.contains($0.path)
         } ?? false)

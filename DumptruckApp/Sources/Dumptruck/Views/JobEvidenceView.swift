@@ -181,7 +181,7 @@ struct JobEvidenceView: View {
                 let manifests = current.manifests
                 if !manifests.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("ASC MHL Manifests")
+                        Text("ASC MHL manifests")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         ForEach(manifests, id: \.self) { path in
@@ -200,7 +200,7 @@ struct JobEvidenceView: View {
                 let dests = current.request.folders
                 if !dests.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Destination Folders")
+                        Text("Destination folders")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         ForEach(dests, id: \.self) { path in
@@ -492,7 +492,7 @@ struct JobEvidenceView: View {
         if job.isRunning {
             message = "Checksums appear here when this copy finishes."
         } else if dests.contains(where: { !current.availablePaths.contains($0) }) {
-            message = "A backup folder is unavailable. Connect the drive and choose View checksums again."
+            message = "A backup folder is unavailable. Connect the drive and choose View Checksums again."
         } else {
             message = "No receipt file was found for this job. A copy that failed or was refused before finishing may not have one."
         }
@@ -514,7 +514,7 @@ struct JobEvidenceView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help("Copy all recorded checksums in the table’s sort order, including filtered files")
+                .help("Copy all recorded checksums in the table’s order, including files the search is hiding")
                 .disabled(copying || rows?.query != query(for: current))
                 .task(id: copying) {
                     guard copying else { return }

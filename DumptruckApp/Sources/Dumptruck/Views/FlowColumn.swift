@@ -133,7 +133,7 @@ struct FlowColumn: View {
     private func clearFinishedRow(_ clearable: [Job], allLive: [Job]) -> some View {
         HStack {
             Spacer()
-            Button("Clear Finished (\(clearable.count))") {
+            Button("Hide Finished (\(clearable.count))") {
                 // Pruned to jobs that still exist so the set stays bounded.
                 let current = Set(allLive.map(\.id))
                 clearedLiveJobIDs = clearedLiveJobIDs.intersection(current)
@@ -142,8 +142,8 @@ struct FlowColumn: View {
             }
             .buttonStyle(.link).hoverHighlight()
             .font(.caption)
-            .help("Hide finished cards. Failed cards stay. Everything stays in History.")
-            .accessibilityLabel("Clear finished cards from the column; records remain in History")
+            .help("Hide finished jobs. Failed ones stay. Everything stays in History.")
+            .accessibilityLabel("Hide finished jobs from the column; records remain in History")
         }
     }
 
@@ -258,8 +258,6 @@ struct BatchBenchCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                Image(systemName: "square.stack.3d.up").font(.title2)
-                    .foregroundStyle(Semantics.sourceText)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Batch: ^[\(staging.candidates.count) card](inflect: true)")
                         .font(.headline)
@@ -288,15 +286,14 @@ struct BatchBenchCard: View {
                 if staging.candidates.count > Self.shownRows {
                     Text("and \(staging.candidates.count - Self.shownRows) more in Review Batch")
                         .font(Typo.evidence)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                         .padding(.leading, 22)
                 }
             }
             footer
         }
         .padding(14)
-        .background(.background.secondary, in: .rect(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.quaternary))
+        .stagePanel()
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Staged batch")
     }
@@ -304,10 +301,10 @@ struct BatchBenchCard: View {
     private var summary: String {
         var parts: [String] = []
         if staging.totalCandidateBytes > 0 {
-            parts.append("\(bytesString(staging.totalCandidateBytes)) · \(fileCount(staging.totalCandidateFiles))")
+            parts.append("\(fileCount(staging.totalCandidateFiles)), \(bytesString(staging.totalCandidateBytes))")
         }
         if !model.destinationPaths.isEmpty {
-            parts.append("→ " + StartSummary.destinationNames(model))
+            parts.append("to " + StartSummary.destinationNames(model))
         }
         return parts.isEmpty ? "Reading the cards…" : parts.joined(separator: " ")
     }
@@ -381,9 +378,9 @@ private struct BatchBenchRow: View {
                 .font(.callout.weight(.medium))
                 .lineLimit(1).truncationMode(.middle)
             if let ins = candidate.inspection {
-                Text("\(ins.formatName) · \(fileCount(ins.files)) · \(bytesString(ins.bytes))")
+                Text((ins.cameraName.map { "\($0): " } ?? "") + "\(fileCount(ins.files)), \(bytesString(ins.bytes))")
                     .font(Typo.evidenceQuiet.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Typo.factInk)
                     .lineLimit(1)
                     .layoutPriority(-1)
             }
@@ -473,59 +470,45 @@ struct EmptyFlowState: View {
     }()
 
     var body: some View {
-        ContentUnavailableView {
-            VStack(spacing: 14) {
-                if let logo = Self.logo {
-                    Image(nsImage: logo)
-                        .resizable().interpolation(.high)
-                        .scaledToFit().frame(height: 80)
-                        .accessibilityHidden(true)
-                }
-                Text("Ready to offload")
-                    .font(.title2.weight(.semibold))
+        // What to do next, in one line. The rails say where things go and the
+        // list below says what is plugged in, so numbered steps here repeated
+        // both to someone who offloads ten cards a day.
+        let staged = model.destinationPaths.count
+        VStack(alignment: .leading, spacing: 0) {
+            Spacer(minLength: 16)
+            if let logo = Self.logo {
+                Image(nsImage: logo)
+                    .resizable().interpolation(.high)
+                    .scaledToFit().frame(height: 112)
+                    .scaleEffect(x: -1)
+                    // The artwork's own margins, so the wheels meet the road
+                    // and the bumper meets the text edge.
+                    .padding(.leading, -8)
+                    .padding(.bottom, -27)
+                    .accessibilityHidden(true)
             }
-        } description: {
-            // The steps answer to what is already done: with drives on the
-            // rail, step 2 used to keep asking for them (2026-11-11).
-            let staged = model.destinationPaths.count
-            VStack(alignment: .leading, spacing: 8) {
-                step(1, "Insert a card. Choose Source under it.")
-                step(2, staged == 0 ? "Choose Destination under each backup drive."
-                        : staged == 1 ? "1 destination selected." : "\(staged) destinations selected.",
-                     done: staged > 0)
-                step(3, "Check the card name and click Start Offload.")
-                Text("One drive works. Clearing a card requires at least two independent backups of the whole card.")
-                    .font(Typo.evidenceQuiet)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .font(.callout)
-            .frame(maxWidth: 320, alignment: .leading)
-            .padding(.top, 4)
-        } actions: {
+            Capsule().fill(.quaternary).frame(height: 6)
+                .accessibilityHidden(true)
+            Text("Ready to offload")
+                .font(.system(.largeTitle, weight: .bold).width(.condensed))
+                .padding(.top, 18)
+                .accessibilityAddTraits(.isHeader)
+            Text(staged == 0
+                 ? "Set a card as Source below, then each backup drive as Destination."
+                 : "\(StartSummary.destinationCount(staged)) selected. Set a card as Source below.")
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 4)
             Button("Choose Source Folder…") { model.chooseFolder(as: "source") }
-                .buttonStyle(BrandProminentButtonStyle())
+                .controlSize(.large)
                 .help("Copy a folder. Select the entire card to check it for clearing.")
+                .padding(.top, 16)
+            Spacer(minLength: 16)
         }
+        .frame(maxWidth: 460, alignment: .leading)
+        .padding(.horizontal, 28)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private func step(_ n: Int, _ text: String, done: Bool = false) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            if done {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.body)
-                    .foregroundStyle(Semantics.successText)
-                    .frame(width: 20, height: 20)
-            } else {
-                Text("\(n)").font(.caption.weight(.bold)).monospacedDigit()
-                    .frame(width: 20, height: 20)
-                    .background(.quaternary, in: .circle)
-            }
-            Text(text).foregroundStyle(.secondary)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(done ? "Step \(n), done: \(text)" : "Step \(n): \(text)")
     }
 }
 
@@ -582,11 +565,13 @@ enum ReceiptVisibility {
                 && !job.destinationAuthorityWithdrawnByEjection)
     }
 
-    /// Preserve date order and exempt alarms from the quiet-row limit.
-    static func visible(_ ordered: [Job], focusJobs: Bool) -> [Job] {
+    /// Preserve date order and exempt alarms from the quiet-row limit. While
+    /// a card copies, only the receipts that already cleared a card fold away.
+    static func visible(_ ordered: [Job], focusJobs: Bool, working: Bool = false) -> [Job] {
         var remaining = focusJobs ? 0 : 3
         return ordered.filter { job in
             if isAlarm(job) { return true }
+            if working, job.verdict == .safeToWipe, !job.destinationCheckPending { return false }
             guard remaining > 0 else { return false }
             remaining -= 1
             return true
@@ -594,7 +579,7 @@ enum ReceiptVisibility {
     }
 }
 
-/// Which live (this-session) job cards the column's Clear Finished may
+/// Which live (this-session) job cards the column's Hide Finished may
 /// hide. Stricter than the receipt rule on purpose: a failure happening now
 /// keeps its full card (the facelift rule, and the arcade alarm row shows
 /// live failures unconditionally). A settled verified job, a Fast-mode copy
@@ -618,7 +603,7 @@ enum LiveJobClearing {
     }
 }
 
-/// The per-card Dismiss rule. Unlike Clear Finished it covers failures too:
+/// The per-card Dismiss rule. Unlike Hide Finished it covers failures too:
 /// the operator chose to put this one card away. A running job never hides,
 /// and a dismissed card returns when its alarm state changes afterwards.
 enum JobDismissal {
@@ -664,30 +649,34 @@ struct ReceiptStrip: View {
     }
 
     var body: some View {
-        let shown = ReceiptVisibility.visible(receipts, focusJobs: focusJobs)
-        if !shown.isEmpty {
+        // While a card is copying the old good news folds away and leaves the
+        // room to the job. Anything still unresolved stays on screen.
+        let working = model.jobs.contains(where: \.isRunning)
+        let shown = ReceiptVisibility.visible(receipts, focusJobs: focusJobs, working: working)
+        if !shown.isEmpty || (working && !focusJobs && !receipts.isEmpty) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("Earlier")
-                        .font(Typo.hint)
-                        .foregroundStyle(.secondary)
-                        .accessibilityAddTraits(.isHeader)
+                    RailSectionHeader(title: "Previous offloads")
                     Spacer()
-                    Button("Clear") {
-                        // Record the receipts ON SCREEN NOW (all of them,
-                        // not just the visible cap), pruned to jobs that
-                        // still exist so the set stays bounded.
-                        let current = Set(model.jobs.map(ReceiptVisibility.dismissalID))
-                        var ids = ReceiptVisibility.decode(clearedIDsRaw)
-                            .intersection(current)
-                        ids.formUnion(receipts.map(ReceiptVisibility.dismissalID))
-                        clearedIDsRaw = ReceiptVisibility.encode(ids)
-                        expandedIDs.removeAll()
+                    // "Hide", never "Clear": here clearing means erasing a card.
+                    if !shown.isEmpty {
+                        Button("Hide") {
+                            // All of them, not just the visible cap, pruned to
+                            // jobs that still exist so the set stays bounded.
+                            // While a card copies some are folded away, so hide
+                            // only what the operator can see.
+                            let current = Set(model.jobs.map(ReceiptVisibility.dismissalID))
+                            var ids = ReceiptVisibility.decode(clearedIDsRaw)
+                                .intersection(current)
+                            ids.formUnion((working ? shown : receipts).map(ReceiptVisibility.dismissalID))
+                            clearedIDsRaw = ReceiptVisibility.encode(ids)
+                            expandedIDs.removeAll()
+                        }
+                        .buttonStyle(.link).hoverHighlight()
+                        .font(.caption)
+                        .help("Hide these receipts from the strip. Nothing is deleted; every record stays in History.")
+                        .accessibilityLabel("Hide previous offloads; records remain in History")
                     }
-                    .buttonStyle(.link).hoverHighlight()
-                    .font(.caption)
-                    .help("Hide these receipts from the strip. Nothing is deleted; every record stays in History.")
-                    .accessibilityLabel("Clear receipts from the strip; records remain in History")
                     // Counts what the History sheet actually lists — every
                     // job, not just the receipts (facelift review).
                     Button("History (\(model.jobs.count))") {
@@ -695,17 +684,18 @@ struct ReceiptStrip: View {
                     }
                     .buttonStyle(.link).hoverHighlight()
                     .font(.caption)
-                    .help("Search, filter, and export the full persistent transfer log")
+                    .help("Search, filter, and export the transfer log")
                 }
                 if expandedIDs.isEmpty && shown.count <= 6 {
-                    rows(shown)
+                    VStack(alignment: .leading, spacing: 6) { rows(shown) }
                 } else {
                     // History scrolls rather than shoving the live stage off
                     // screen: an expanded receipt is a full card, and two
                     // dozen collapsed rows consumed the whole column
                     // (desktop QA round 5, R5-02).
                     ScrollView {
-                        rows(shown)
+                        // Every alarm stays in the list. Lay out only the rows near the viewport.
+                        LazyVStack(alignment: .leading, spacing: 6) { rows(shown) }
                     }
                     .frame(maxHeight: expandedIDs.isEmpty ? 200 : 320)
                 }
@@ -725,16 +715,14 @@ struct ReceiptStrip: View {
     }
 
     private func rows(_ shown: [Job]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(shown) { job in
-                ReceiptRow(job: job, expanded: expandedIDs.contains(job.id), toggle: {
-                    if expandedIDs.contains(job.id) {
-                        expandedIDs.remove(job.id)
-                    } else {
-                        expandedIDs.insert(job.id)
-                    }
-                }, close: { hide(job) })
-            }
+        ForEach(shown) { job in
+            ReceiptRow(job: job, expanded: expandedIDs.contains(job.id), toggle: {
+                if expandedIDs.contains(job.id) {
+                    expandedIDs.remove(job.id)
+                } else {
+                    expandedIDs.insert(job.id)
+                }
+            }, close: { hide(job) })
         }
     }
 }
@@ -760,8 +748,9 @@ struct CloseCardButton: View {
     }
 }
 
-/// One-line progress stats that fall back to two lines when the card is
-/// narrow, so no phrase breaks in the middle.
+/// Percent and time left on the left, large, because those two are read from
+/// across the cart. The counts stack on the right, or drop underneath when the
+/// card is narrow, so no phrase breaks in the middle.
 struct ProgressStatsRow<Lead: View, ETA: View, Pct: View>: View {
     @ViewBuilder let lead: () -> Lead
     @ViewBuilder let eta: () -> ETA
@@ -769,22 +758,30 @@ struct ProgressStatsRow<Lead: View, ETA: View, Pct: View>: View {
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) {
-                lead()
-                Spacer(minLength: 0)
-                eta()
-                pct()
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                headline
+                Spacer(minLength: 12)
+                VStack(alignment: .trailing, spacing: 1) { lead() }
+                    .modifier(Counts())
             }
             .lineLimit(1)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 10) { lead() }
-                HStack(spacing: 10) {
-                    eta()
-                    Spacer(minLength: 0)
-                    pct()
-                }
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) { headline }
+                VStack(alignment: .leading, spacing: 1) { lead() }
+                    .modifier(Counts())
             }
             .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder private var headline: some View {
+        pct().font(Typo.readout)
+        eta().font(Typo.safetyBody.monospacedDigit()).foregroundStyle(.secondary)
+    }
+
+    private struct Counts: ViewModifier {
+        func body(content: Content) -> some View {
+            content.font(Typo.evidenceQuiet.monospacedDigit()).foregroundStyle(Typo.factInk)
         }
     }
 }
@@ -832,14 +829,12 @@ struct ReceiptRow: View {
                 .font(Typo.evidenceQuiet.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .lineLimit(1).fixedSize()
-            Text(job.label)
-                .font(Typo.safety)
-                .lineLimit(1).truncationMode(.middle)
+            RollTape(name: job.label, size: .small)
                 .layoutPriority(1)
             if showCounts {
-                Text("\(fileCount(job.filesCopied + job.filesSkipped)) · \(bytesString(job.bytesTotal))")
+                Text("\(fileCount(job.filesCopied + job.filesSkipped)), \(bytesString(job.bytesTotal))")
                     .font(Typo.evidenceQuiet.monospacedDigit())
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(Typo.factInk)
                     .lineLimit(1).fixedSize()
             }
             Spacer(minLength: 0)
@@ -848,7 +843,7 @@ struct ReceiptRow: View {
                     .foregroundStyle(Semantics.dangerText)
                     .help(later.line)
             }
-            VerdictBadge(job: job, liveClearanceNote: nil, compact: true)
+            VerdictBadge(job: job, liveClearanceNote: nil, receipt: true)
                 .lineLimit(1).fixedSize()
                 .layoutPriority(2)
         }
@@ -885,15 +880,13 @@ struct BenchCard: View {
             if model.benchCollapsed,
                model.startBlockedReason != nil,
                !model.startBlockedByRunningTransferOnly {
-                expanded
+                expanded.stagePanel()
             } else if model.benchCollapsed {
                 collapsed
             } else {
-                expanded
+                expanded.stagePanel()
             }
         }
-        .background(.background.secondary, in: .rect(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.quaternary))
         .onChange(of: model.sourcePath) { _, _ in proposalDismissed = false }
     }
 
@@ -907,22 +900,16 @@ struct BenchCard: View {
         Button {
             model.benchCollapsed = false
         } label: {
-            HStack(spacing: 8) {
-                Image(systemName: sourceGlyph + ".fill").foregroundStyle(Semantics.sourceText)
-                // Volume and card name are usually identical (a card named
-                // for its label); saying it twice read as a stutter.
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right").imageScale(.small)
                 let sourceName = model.sourcePath.map(model.endpointDisplayName) ?? ""
-                let identity = sourceName == model.label || model.label.isEmpty
-                    || sourceName.hasSuffix(" " + model.label)
-                    ? sourceName : "\(sourceName) · \(model.label)"
-                Text("\(identity) · ^[\(model.destinationPaths.count) destination](inflect: true)")
-                    .font(.callout.monospaced())
+                Text("Setup for \(model.label.isEmpty ? sourceName : model.label), ^[\(model.destinationPaths.count) destination](inflect: true)")
                     .lineLimit(1).truncationMode(.middle)
                 Spacer()
-                Image(systemName: "chevron.down").foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 12)
-            .frame(height: 44)
+            .font(Typo.safetyBody)
+            .foregroundStyle(.secondary)
+            .padding(.vertical, 2)
             .contentShape(Rectangle())
         }
         .buttonStyle(HoverHighlightButtonStyle())
@@ -947,11 +934,12 @@ struct BenchCard: View {
     private func proposalBanner(_ proposal: AppModel.ContinuationProposal) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                Image(systemName: "sdcard").font(.title2)
-                    .foregroundStyle(Semantics.sourceText)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("\(model.inspection?.formatName ?? "Card") \(model.label), seen \(model.inspection?.mounts ?? 0)× before")
-                        .font(.headline)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        RollTape(name: model.label)
+                        Text("Seen \(model.inspection?.mounts ?? 0)× before")
+                            .font(.headline)
+                    }
                     Text(proposalSummary(proposal))
                         .font(Typo.safetyBody)
                         .foregroundStyle(.secondary)
@@ -996,36 +984,53 @@ struct BenchCard: View {
     private func proposalSummary(_ proposal: AppModel.ContinuationProposal) -> String {
         var parts: [String] = []
         if let ins = model.inspection {
-            parts.append("\(fileCount(ins.files)) · \(bytesString(ins.bytes))")
+            parts.append("\(fileCount(ins.files)), \(bytesString(ins.bytes))")
         }
         let names = proposal.anchors.map { path in
             path.hasPrefix("/Volumes/") ? model.endpointDisplayName(path)
                 : StartSummary.folderName(path, among: proposal.anchors)
         }.joined(separator: " + ")
-        parts.append("→ \(names), into its existing card folder")
+        parts.append("to \(names), into its existing card folder")
         return parts.joined(separator: " ")
     }
 
     private var benchForm: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                Image(systemName: sourceGlyph).font(.title2)
-                    .foregroundStyle(Semantics.sourceText)
-                VStack(alignment: .leading, spacing: 3) {
-                    if model.inspecting {
-                        Text("Reading card…").font(.headline)
-                    } else if let ins = model.inspection {
-                        Text("\(ins.formatName) · \(fileCount(ins.files)), \(bytesString(ins.bytes))")
-                            .font(.headline)
-                    } else if let src = model.sourcePath {
-                        Text(model.endpointDisplayName(src)).font(.headline)
-                    }
-                    if let src = model.sourcePath.map(LooseSourceStaging.sourceLocationForDisplay), !src.isEmpty {
-                        Text(src)
-                            .font(.caption.monospaced())
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        // The continuation key, so its label stays laid out at
+                        // the 940pt window and only the tape flexes.
+                        Text("Card name")
+                            .font(.callout)
                             .foregroundStyle(.secondary)
+                            .fixedSize()
+                            .accessibilityHidden(true)
+                        // Writes go through operatorEditedLabel so a card read that
+                        // lands after typing keeps the typed name (Joshua, 2026-09-28).
+                        // The title is what VoiceOver reads; CARD_A is only the hint.
+                        RollTapeField(title: "Card name", prompt: "CARD_A", text: Binding(
+                            get: { model.label },
+                            set: { model.operatorEditedLabel($0) }))
+                            .frame(minWidth: 130, idealWidth: 240, maxWidth: 240)
+                            .help("Click to rename. This is the folder name on every destination.")
+                            .accessibilityHint("Folder name on every destination. Used to find this card's earlier copies.")
+                        if !simpleView {
+                            Text("folder name for top-ups")
+                                .font(Typo.hint)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        Image(systemName: sourceGlyph).foregroundStyle(Semantics.sourceText)
+                        Text(sourceFacts)
                             .lineLimit(1).truncationMode(.middle)
                     }
+                    .font(Typo.safetyBody)
+                    .foregroundStyle(.secondary)
+                    .help(model.sourcePath.map(LooseSourceStaging.sourceLocationForDisplay) ?? "")
                 }
                 Spacer()
                 if model.jobs.contains(where: { $0.isRunning }) {
@@ -1072,10 +1077,6 @@ struct BenchCard: View {
                                 .font(.callout.weight(.medium))
                             Spacer()
                         }
-                        .padding(.horizontal, 10).padding(.vertical, 6)
-                        .background(Semantics.source.opacity(Semantics.chip), in: .rect(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8)
-                            .strokeBorder(Semantics.source.opacity(0.35)))
                         .foregroundStyle(Semantics.sourceText)
                     }
                 } else if !simpleView {
@@ -1093,7 +1094,7 @@ struct BenchCard: View {
                     .background(Semantics.warning.opacity(Semantics.wash), in: .rect(cornerRadius: 8))
                 Toggle("Use current verification and report settings", isOn: $model.retryUsesCurrentSettings)
                     .font(Typo.safetyBody)
-                Text(model.retryUsesCurrentSettings ? "Current settings apply. Original destination folders are retained." : "Saved job settings override Settings for this retry.")
+                Text(model.retryUsesCurrentSettings ? "Current settings apply. Original destination folders stay the same." : "Saved job settings override Settings for this retry.")
                     .font(Typo.evidenceQuiet).foregroundStyle(.secondary)
                 Text(model.retrySettingsSummary).font(Typo.safetyBody)
                 }
@@ -1101,35 +1102,6 @@ struct BenchCard: View {
                 Label(note, systemImage: "arrow.uturn.backward.circle")
                     .font(Typo.safety)
                     .foregroundStyle(Semantics.warningText)
-            }
-            HStack(spacing: 8) {
-                // LabeledContent sacrifices its label first under pressure;
-                // at the supported 940pt window it made the visible "Card
-                // name" disappear. Keep the safety-bearing continuation key
-                // explicitly laid out and let only the field flex.
-                Text("Card name")
-                    .font(.callout)
-                    .fixedSize()
-                    .accessibilityHidden(true)
-                // Writes go through operatorEditedLabel so a card read that
-                // lands after typing keeps the typed name (Joshua, 2026-09-28).
-                // The title is what VoiceOver reads; CARD_A is only the grey hint.
-                TextField("Card name", text: Binding(
-                    get: { model.label },
-                    set: { model.operatorEditedLabel($0) }),
-                    prompt: Text("CARD_A"))
-                    .textFieldStyle(.roundedBorder)
-                    .monospaced()
-                    .frame(minWidth: 130, idealWidth: 220, maxWidth: 220)
-                    .accessibilityHint("Folder name on every destination. Used to find this card's earlier copies.")
-                if !simpleView {
-                    Text("← folder name for top-ups")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                        .fixedSize()
-                }
-                Spacer()
             }
             PlannedLaneGroup()
             if let reason = model.startBlockedReason {
@@ -1141,15 +1113,37 @@ struct BenchCard: View {
                 // The footer named every reason Start would refuse and went
                 // silent once nothing was wrong; now it says so. With a
                 // batch staged, the batch card speaks for Start.
-                Label(readyLine, systemImage: "checkmark.circle")
+                let locked = !model.readOnlyDestinationPaths.isEmpty
+                Label(readyLine, systemImage: locked ? "exclamationmark.triangle.fill" : "checkmark.circle")
                     .font(Typo.safety)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(locked ? Semantics.warningText : Typo.factInk)
             }
         }
         .padding(14)
     }
 
+    /// "3 files, 951.4 MB from QA_A014". The camera format leads when the
+    /// card has one; "Generic data" told the operator nothing.
+    private var sourceFacts: String {
+        if model.inspecting { return "Reading card…" }
+        guard let src = model.sourcePath else { return "" }
+        let origin = LooseSourceStaging.sourceLocationForDisplay(src)
+        let place = origin.hasPrefix("/Volumes/") && volumeRelativePath(origin) == model.endpointDisplayName(src)
+            ? model.endpointDisplayName(src) : origin
+        guard let ins = model.inspection else { return model.endpointDisplayName(src) }
+        let what = "\(fileCount(ins.files)), \(bytesString(ins.bytes))"
+        let lead = ins.cameraName.map { "\($0): \(what)" } ?? what
+        return place.isEmpty ? lead : "\(lead) from \(place)"
+    }
+
     private var readyLine: String {
+        // Start stays open, but "Ready" over a drive that cannot be written
+        // sent people into the same failure twice.
+        let locked = model.readOnlyDestinationPaths
+        if !locked.isEmpty {
+            return locked.map(model.endpointDisplayName).joined(separator: ", ")
+                + (locked.count == 1 ? " is" : " are") + " read-only, so the copy will fail there."
+        }
         let to = StartSummary.destinationCount(model.destinationPaths.count)
         if let bytes = model.inspection?.bytes, bytes > 0 {
             return "Ready. Start Offload copies \(bytesString(bytes)) to \(to)."
@@ -1201,11 +1195,10 @@ private struct RecoveryCheckAgainButton: View {
     }
 }
 
-/// The staged plan as dashed, unfilled lanes — one per destination, each
-/// terminating in the rendered card-folder path and its free space. Dashed =
-/// nothing has moved yet; solid lanes belong to real jobs. Bench lanes track
-/// the LIVE staged destinations; job lanes track the frozen LaunchPlan —
-/// they look different on purpose.
+/// The staged plan, one line per destination: the card folder Start will make
+/// and the free space there. No bar, because nothing has moved yet; bars belong
+/// to real jobs. Bench lines track the LIVE staged destinations; job lanes track
+/// the frozen LaunchPlan.
 struct PlannedLaneGroup: View {
     @EnvironmentObject var model: AppModel
 
@@ -1225,20 +1218,17 @@ struct PlannedLaneGroup: View {
                             guard let f = v.freeBytes, let t = v.totalBytes else { return nil }
                             return (free: f, total: t)
                         }
-                    HStack(spacing: 8) {
-                        Image(systemName: "sdcard.fill")
-                            .imageScale(.small)
-                            .foregroundStyle(Semantics.sourceText)
-                        LaneTrack(fraction: 0, state: .planned)
-                            .frame(height: 5)
-                        VStack(alignment: .trailing, spacing: 0) {
-                            // Middle, not head: head truncation ate the
-                            // volume name ("…LE_2/Raws/A001"), which is the
-                            // one part that tells two shuttles apart.
-                            Text(volumeRelativePath(cardFolder))
-                                .font(Typo.evidenceQuiet.monospaced())
-                                .lineLimit(1).truncationMode(.middle)
-                                .foregroundStyle(.secondary)
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: "externaldrive")
+                            .foregroundStyle(Semantics.destinationText)
+                        // Middle, not head: head truncation ate the
+                        // volume name ("…LE_2/Raws/A001"), which is the
+                        // one part that tells two shuttles apart.
+                        Text(volumeRelativePath(cardFolder))
+                            .font(Typo.safetyBody)
+                            .lineLimit(1).truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Group {
                             if let cap {
                                 // Words and a glyph, not only colour, when the
                                 // drive has less free than the card holds.
@@ -1248,23 +1238,21 @@ struct PlannedLaneGroup: View {
                                             .imageScale(.small)
                                     }
                                     Text(shortfall(cap)
-                                         ? "\(bytesString(cap.free)) free · full card is \(bytesString(model.inspection?.bytes ?? 0))"
+                                         ? "\(bytesString(cap.free)) free, full card is \(bytesString(model.inspection?.bytes ?? 0))"
                                          : "\(bytesString(cap.free)) free")
-                                        .multilineTextAlignment(.trailing)
-                                        .fixedSize(horizontal: false, vertical: true)
                                 }
+                                .lineLimit(1).fixedSize()
                                 .font(shortfall(cap)
                                       ? Typo.safety.monospacedDigit()
                                       : Typo.evidenceQuiet.monospacedDigit())
                                 .foregroundStyle(shortfall(cap)
                                     ? AnyShapeStyle(Semantics.warningText)
-                                    : AnyShapeStyle(.tertiary))
+                                    : AnyShapeStyle(.secondary))
                                 .help(shortfall(cap)
-                                      ? "Free space is below the card's full size. This is not an exact requirement: continuations may need far less, and the engine checks the exact absent bytes at Start."
+                                      ? "Free space is below the card's full size. A top-up may need much less, and Dumptruck checks the exact bytes still to copy when you start."
                                       : "")
                             }
                         }
-                        .frame(width: 190, alignment: .trailing)
                     }
                 }
             }
@@ -1285,42 +1273,6 @@ struct JobCard: View {
     @State private var evidenceSheetShown = false
     @State private var quickLookURL: URL?
 
-    /// ONE voice per verdict (2026-08-26 facelift — the settled-card rule
-    /// extended to failures after the Victor + Kimi K3 design reviews): the
-    /// filled VerdictBadge owns the verdict, the 4pt left rail echoes it,
-    /// and the border stays neutral so the card never states one fact three
-    /// times. A failure remains unmissable — filled danger badge, danger
-    /// rail, danger error line, red failed lanes — it just speaks once.
-    private var cardStroke: AnyShapeStyle {
-        switch job.verdict {
-        case .running:
-            // Verdict-keyed chrome stays indigo for the whole run: the frame
-            // renders from Job.verdict, so it must never wear brand amber
-            // (amber sits a hue-step from the warning palette — facelift
-            // review). The copy/verify distinction lives in the PHASE-scoped
-            // progress bars instead.
-            return AnyShapeStyle(Semantics.running.opacity(0.28))
-        case .failed, .unverified, .safeToWipe, .verifiedKeepCard:
-            return AnyShapeStyle(Color(nsColor: .separatorColor))
-        }
-    }
-    private var cardRail: AnyShapeStyle {
-        switch job.verdict {
-        case .running:                     return AnyShapeStyle(Semantics.running)
-        case .failed where job.stoppedByOperator: return AnyShapeStyle(.quaternary)
-        case .failed:                      return AnyShapeStyle(Semantics.danger)
-        case .unverified:                  return AnyShapeStyle(.quaternary)
-        case .safeToWipe, .verifiedKeepCard: return AnyShapeStyle(.quaternary)
-        }
-    }
-    private var cardRailWidth: CGFloat {
-        switch job.verdict {
-        case .safeToWipe, .verifiedKeepCard, .unverified: return 3
-        case .failed where job.stoppedByOperator: return 3
-        default:                             return 4
-        }
-    }
-
     var body: some View {
         Group {
             if job.isRunning {
@@ -1338,17 +1290,15 @@ struct JobCard: View {
     private var card: some View {
         VStack(alignment: .leading, spacing: 10) {
             JobHeaderBand(job: job)
-            FlowLaneGroup(job: job)
+            // A finished job's drives sit above its counts and buttons.
+            if job.isRunning { FlowLaneGroup(job: job) }
             messagesBlock
         }
         .padding(14)
-        .background(.background.secondary, in: .rect(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(cardStroke, lineWidth: 1))
-        .overlay(alignment: .leading) {
-            UnevenRoundedRectangle(topLeadingRadius: 12, bottomLeadingRadius: 12)
-                .fill(cardRail)
-                .frame(width: cardRailWidth)
-        }
+        // The badge is the one voice for the verdict. The card itself carries
+        // no colour, so a stack of finished cards stays quiet and a failure's
+        // filled red badge is the only red on the page.
+        .stagePanel()
     }
 
     /// Right-click receipt actions. Handing a card back is a paperwork moment:
@@ -1358,7 +1308,7 @@ struct JobCard: View {
         Button {
             evidenceSheetShown = true
         } label: {
-            Label("View checksums", systemImage: "doc.text.magnifyingglass")
+            Label("View Checksums", systemImage: "doc.text.magnifyingglass")
         }
 
         let reports = JobEvidenceParser.validatedReportPaths(for: job) ?? []
@@ -1487,7 +1437,7 @@ private struct JobMessagesView: View {
             } label: {
                 Text(simpleView && job.errorCount == 0
                      ? "\(job.warningCount) \(job.warningCount == 1 ? "note" : "notes")"
-                     : "\(job.errorCount) \(job.errorCount == 1 ? "error" : "errors") · "
+                     : "\(job.errorCount) \(job.errorCount == 1 ? "error" : "errors"), "
                        + "\(job.warningCount) \(job.warningCount == 1 ? "warning" : "warnings")")
                     .font(Typo.safety.monospacedDigit())
                     .foregroundStyle(job.errorCount > 0 ? AnyShapeStyle(Semantics.dangerText)
@@ -1565,9 +1515,7 @@ struct JobHeaderBand: View {
                 // the card face via the always-visible messagesBlock label
                 // (Kimi K3's visibility requirement holds), and the header
                 // stating them twice was half of "busy".
-                Text(job.label)
-                    .font(.headline)
-                    .lineLimit(1).truncationMode(.middle)
+                RollTape(name: job.label)
                 Spacer()
                 VerdictBadge(job: job, liveClearanceNote: liveNote)
                     .layoutPriority(1)
@@ -1614,7 +1562,7 @@ struct JobHeaderBand: View {
                       systemImage: "xmark.octagon.fill")
                     .font(Typo.safety).foregroundStyle(Semantics.dangerText)
                     .accessibilityLabel("Clearing is no longer safe: \(reason)")
-                Text("The verdict above is historical; verify the copies again before clearing the card.")
+                Text("The verdict above is out of date. Verify the copies again before clearing the card.")
                     .font(Typo.safetyBody)
             }
             if let later = job.laterVerification {
@@ -1633,10 +1581,9 @@ struct JobHeaderBand: View {
                 finishedBody(liveNote: liveNote)
             }
         }
-        // Phase swaps (queued -> copying -> re-read -> sealing -> verdict)
-        // cross-fade instead of snapping. Verdict weight is unaffected: the
-        // badge carries its own settle rules (alarms still snap).
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: job.phase)
+        // Phase swaps snap. Each phase has a different layout in the same
+        // spot, so a cross-fade printed one headline over the next ("Checking
+        // copies" under "Making report"). The badge keeps its own settle.
         .sheet(isPresented: $evidenceSheetShown) {
             JobEvidenceView(job: job)
         }
@@ -1649,24 +1596,31 @@ struct JobHeaderBand: View {
             // No milestone ticks here: this bar measures SOURCE bytes read
             // into the pipeline, and lit milestones would imply verified
             // completion the lanes have not shown (agy audit, MEDIUM 7).
-            // Amber = copying; the verify re-read below keeps indigo — the
-            // phase distinction the chrome carries (2026-08-26 facelift).
-            PhaseBar(fraction: job.fraction, tint: Brand.amber,
-                     accessibilityName: "Copy progress, \(job.label)")
-                .opacity(job.isPaused ? 0.45 : 1)
+            // Amber = copying; the verify re-read below keeps indigo, and the
+            // truck sits that one out: it is a safety phase, not a haul.
+            if job.onlyCheckingCopies {
+                // The haul is over. A full amber road with the truck parked at
+                // the far end read as finished while the drives had checked
+                // 9% (Astra GUI review, 2026-12-22).
+                PhaseBar(fraction: job.slowestReadBackFraction, tint: Semantics.running,
+                         accessibilityName: "Checking progress, \(job.label)")
+                    .opacity(job.isPaused ? 0.45 : 1)
+            } else {
+                HaulRoad(fraction: job.fraction,
+                         speed: job.isPaused ? 0 : min(1, job.currentSpeed / 400_000_000),
+                         accessibilityName: "Copy progress, \(job.label)")
+                    .opacity(job.isPaused ? 0.45 : 1)
+            }
             ProgressStatsRow {
                 // No rolling digits on any copy counter: at copy speed a
                 // roll never finishes, and screenshots caught "5_ / 129" and
                 // "4_%" mid-roll beside 57 verified files and 45% of bytes
                 // (Codex GUI review of 0.5.10).
                 if job.onlyCheckingCopies {
-                    // The card is read; "0 of 1 file done · 100%" read as
-                    // stuck while both drives read a long clip back.
-                    Text("card copied · checking the copies")
+                    Text(Job.checkingCopiesLine(failed: job.filesFailed))
                 } else {
                     Text(Job.copyFilesLine(copied: job.filesCopied, alreadyOffloaded: job.filesSkipped,
                                            total: job.filesTotal))
-                    Text("·")
                     // No rolling digits on the copy counter: the engine reports
                     // per 4 MiB chunk, hundreds of updates/sec on fast media —
                     // a 250ms roll would never complete (codex review). The
@@ -1680,11 +1634,17 @@ struct JobHeaderBand: View {
                         .id(job.phase)
                 }
             } pct: {
-                if !job.onlyCheckingCopies {
+                if job.onlyCheckingCopies {
+                    // "0 of 1 file done, 100%" read as stuck while both
+                    // drives read a long clip back.
+                    Text("Checking copies")
+                } else {
+                    // "copied" because the checks trail the copy: a bare
+                    // 100% looked finished with most bytes still unchecked.
                     Text("\(Int(job.fraction * 100))%")
+                        + Text(" copied").font(.title3.weight(.semibold))
                 }
             }
-            .font(Typo.evidenceQuiet.monospacedDigit()).foregroundStyle(.secondary)
             if showsSpeedRow { speedometerRow } else { simpleViewAlerts }
         } else if job.phase == .sourceVerify, job.rereadTotal > 0 {
             let frac = Double(job.rereadDone) / Double(job.rereadTotal)
@@ -1695,8 +1655,7 @@ struct JobHeaderBand: View {
                 }
                 .opacity(job.isPaused ? 0.45 : 1)
             ProgressStatsRow {
-                Text("confirming the card read cleanly")
-                Text("·")
+                Text("Confirming the card read cleanly")
                 Text("\(bytesString(job.rereadDone)) of \(bytesString(job.rereadTotal))")
                     .contentTransition(.numericText())
                     .animation(digitAnimation, value: job.rereadDone)
@@ -1710,15 +1669,14 @@ struct JobHeaderBand: View {
                     .contentTransition(.numericText(value: frac))
                     .animation(digitAnimation, value: Int(frac * 100))
             }
-            .font(Typo.evidenceQuiet.monospacedDigit()).foregroundStyle(.secondary)
             if showsSpeedRow { speedometerRow } else { simpleViewAlerts }
         } else if job.phase == .reports && job.reportTotal > 0 && !job.reportFailed {
             // Manifests are sealed before clip analysis starts, so a counted
             // bar here measures report work only.
             PhaseBar(fraction: Double(job.reportDone) / Double(max(job.reportTotal, 1)),
                      tint: Semantics.running)
-            Text("Making report · file \(job.reportDone) of \(job.reportTotal)")
-                .font(.caption).foregroundStyle(.secondary)
+            Text("Making report, file \(job.reportDone) of \(job.reportTotal)")
+                .font(Typo.evidenceQuiet).foregroundStyle(.secondary)
             if !simpleView { sealingChecklist }
         } else if job.phase == .reports {
             // Manifest/report sealing is genuinely indeterminate — the bar
@@ -1737,27 +1695,6 @@ struct JobHeaderBand: View {
             Text(job.activityText)
                 .font(Typo.evidence).foregroundStyle(.secondary)
         }
-        if !job.currentFile.isEmpty {
-            HStack(spacing: 8) {
-                Text(job.currentFile)
-                    .font(Typo.evidenceQuiet.monospaced())
-                    .lineLimit(1).truncationMode(.middle)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                // The truck hauls only while bytes are being laid down —
-                // bounce, dust and the pour into the bed scale with real
-                // throughput, and the heap grows with the job's progress
-                // (pure decoration; every number stays in the text). The verify
-                // re-read is a safety phase, not a loading animation, so the
-                // mascot sits it out (Kimi K3 design review, 2026-08-26).
-                if job.phase == .copying {
-                    TruckDrivingView(speed: min(1, job.currentSpeed / 400_000_000),
-                                     load: job.fraction)
-                        .frame(width: 132, height: 42)
-                        .accessibilityHidden(true)
-                }
-            }
-        }
         if job.phase == .queued {
             let pos = model.queuePosition(of: job) ?? 1
             let total = model.queuedJobs.count
@@ -1766,15 +1703,15 @@ struct JobHeaderBand: View {
                 HStack(spacing: 8) {
                     Label(
                         isNext
-                            ? "Next in queue · Position \(pos) of \(total)"
-                            : "Queued · Position \(pos) of \(total)",
+                            ? "Next in the queue of \(total)"
+                            : "Number \(pos) of \(total) in the queue",
                         systemImage: isNext ? "arrowshape.forward.fill" : "clock.arrow.2.circlepath"
                     )
                     .font(Typo.evidence.weight(.medium))
                     .foregroundStyle(isNext ? Semantics.runningText : .secondary)
 
                     if model.isDispatchPaused {
-                        Text("· queue on hold")
+                        Text("Queue on hold")
                             .font(Typo.evidenceQuiet)
                             .foregroundStyle(Semantics.warningText)
                     }
@@ -1826,6 +1763,11 @@ struct JobHeaderBand: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 8) {
+                Text(job.currentFile)
+                    .font(Typo.evidenceQuiet)
+                    .lineLimit(1).truncationMode(.middle)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 pauseResumeButton
             Button(job.stopRequested ? "Stopping…" : "Stop Transfer", role: .destructive) {
                 stopConfirmation = true
@@ -1922,10 +1864,10 @@ struct JobHeaderBand: View {
         } label: {
             Label("Got a wait? The Dump Yard is open", systemImage: "gamecontroller")
                 .font(.caption2)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
         }
         .buttonStyle(HoverHighlightButtonStyle())
-        .help("Four mini games while the card hauls. Optional. Opens in a sheet that shows your current job and any card that needs you at the top.")
+        .help("Seven mini games to play while the card copies. Opens in a sheet that shows your current job and any card that needs you at the top.")
     }
 
     /// Stop after the copy is checked only skips the report, so the dialog
@@ -2011,19 +1953,19 @@ struct JobHeaderBand: View {
                     .font(Typo.evidence.monospacedDigit())
                     .frame(minWidth: 74, alignment: .leading)
                     .help(job.verifyingCopies
-                          ? "The card is not being read right now because the engine is reading copies back from the destinations to verify them."
-                          : "No source-read bytes arrived in the latest sample. This can be normal destination back-pressure, or a slow/stalled source or destination device; the job remains authoritative.")
+                          ? "The card is not being read right now because Dumptruck is reading copies back from the destinations to verify them."
+                          : "No data arrived from the card just now. A destination may be catching up, or the card or a drive may be slow or stalled. This reading doesn't affect the result.")
                     Sparkline(samples: job.speedHistory)
                         .frame(height: 16)
                         .frame(maxWidth: .infinity)
-                        .help("Throughput over the last \(job.speedHistory.count)s")
+                        .help("Speed over the last \(job.speedHistory.count)s")
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel(speedAccessibilityLabel)
                 if job.throttleAdvisory {
                     // An observation about this job's own numbers. The cause is
                     // named as a possibility, never as a finding.
-                    Label("throughput well below this job's average (possible thermal or bus limit)",
+                    Label("Speed well below this job's average (possible thermal or bus limit)",
                           systemImage: "thermometer.medium")
                         .font(Typo.safety)
                         .foregroundStyle(Semantics.warningText)
@@ -2081,7 +2023,7 @@ struct JobHeaderBand: View {
         default: break
         }
         parts.append(flush)
-        return parts.joined(separator: " · ")
+        return parts.joined(separator: ", ")
     }
 
     /// These counts come only from the engine. Two destination folders can
@@ -2090,7 +2032,7 @@ struct JobHeaderBand: View {
         let count = job.laneRoots.isEmpty ? job.destinations.count : job.laneRoots.count
         let folders = count == 1 ? "1 folder" : "\(count) folders"
         let backups = job.physicalDevices
-        return folders + (backups == 1 ? " · 1 independent backup" : " · \(backups) independent backups")
+        return folders + (backups == 1 ? ", 1 independent backup" : ", \(backups) independent backups")
     }
 
     /// One line of advice on the card and in the arcade. Do not infer
@@ -2124,14 +2066,17 @@ struct JobHeaderBand: View {
         return "\(fileCount(checked)) checked this run. \(skipped)"
     }
 
-    private var verifiedHeadline: String {
-        if job.awaitingApproval { return "Verified. Keep the card for approval." }
-        if job.wipeBlockers.contains(where: { $0.hasPrefix("selected folder:") }) {
-            return "Folder verified. Keep the source card."
-        }
-        if job.verdict == .safeToWipe { return "Verified. Safe to clear the card." }
-        if job.trustedPrior > 0 { return Self.checkedFilesLine(for: job) }
-        return Self.backupSummary(for: job)
+    /// The facts under a keep-the-card instruction. Neutral ink: "0
+    /// independent backups" beside a green tick read as good news.
+    private var keepFacts: String {
+        job.trustedPrior > 0 ? Self.checkedFilesLine(for: job) : Self.backupSummary(for: job)
+    }
+
+    /// "Keep the card. Both folders are on the source disk." split so the
+    /// instruction can be set larger than its reason.
+    static func splitNote(_ note: String) -> (instruction: String, reason: String?) {
+        guard let end = note.range(of: ". ") else { return (note, nil) }
+        return (String(note[..<end.lowerBound]) + ".", String(note[end.upperBound...]))
     }
 
     /// Why a verified card is not yet clearable, collapsed by default. The
@@ -2172,7 +2117,7 @@ struct JobHeaderBand: View {
         } else if job.verdict == .safeToWipe,
                   job.destinationAuthorityWithdrawn != nil || job.restoredFromJournal {
             // The earlier checks describe the copies at offload time only.
-            Label("At offload · \(proofLine)",
+            Label("At offload: \(proofLine)",
                   systemImage: "clock.arrow.circlepath")
                 .font(Typo.safetyBody)
                 .foregroundStyle(.secondary)
@@ -2193,15 +2138,30 @@ struct JobHeaderBand: View {
                 }
             }
         } else if job.verdict == .safeToWipe || job.verdict == .verifiedKeepCard {
-            // Every clean verified finish gets the same done moment: green
-            // line, dump animation. Clearing the card is the bonus on top.
+            // The instruction comes first and largest. Green already says the
+            // copies are good; what to do with the card is the part that can
+            // lose footage. Primary ink, not amber: nothing is wrong (tester
+            // feedback, 2026-11-03).
             HStack(alignment: .center, spacing: 8) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Label(verifiedHeadline, systemImage: "checkmark.circle")
-                        .font(Typo.safetyBody)
-                        .foregroundStyle(Semantics.successText)
+                VStack(alignment: .leading, spacing: 4) {
+                    if let note = Self.keepCardNote(for: job) {
+                        let (instruction, reason) = Self.splitNote(note)
+                        Text(instruction).font(.title3.weight(.semibold))
+                            .accessibilityAddTraits(.isHeader)
+                        if job.wipeBlockers.isEmpty {
+                            if let reason { Text(reason).font(Typo.safetyBody) }
+                        } else {
+                            reasonsDisclosure(reason ?? "Why", tint: .primary)
+                        }
+                        Text(keepFacts)
+                            .font(Typo.safetyBody).foregroundStyle(Typo.factInk)
+                    } else {
+                        Label("Safe to clear the card.", systemImage: "checkmark.circle")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(Semantics.successText)
+                    }
                     if job.awaitingApproval {
-                        Button("Review approvals…") {
+                        Button("Review Approvals…") {
                             model.shootBook.showRoll(job)
                             openWindow(id: "shoot")
                         }
@@ -2211,18 +2171,11 @@ struct JobHeaderBand: View {
                             .font(Typo.evidenceQuiet)
                             .foregroundStyle(.secondary)
                     }
-                    if let note = Self.keepCardNote(for: job) {
-                        if job.wipeBlockers.isEmpty {
-                            Text(note).font(Typo.safetyBody)
-                        } else {
-                            reasonsDisclosure(note, tint: .primary)
-                        }
-                    }
                 }
-                Spacer()
+                Spacer(minLength: 0)
                 TruckDumpView(checkCount: 12)
                     .id(job.id)
-                    .frame(width: 120, height: 44)
+                    .frame(width: 120, height: 50)
                     .accessibilityHidden(true)
             }
         } else if job.verdict == .failed,
@@ -2246,23 +2199,24 @@ struct JobHeaderBand: View {
                                   tint: Semantics.warningText)
             }
         }
+        FlowLaneGroup(job: job)
+            .padding(.vertical, 2)
         // Counts on their own line, actions on theirs: sharing one row
         // wrapped the counts into three lines beside "Eject Sour…" and
         // "Open Re…" at the 685pt center width (2026-09-04 UI audit).
         HStack(spacing: 8) {
-            Text("\(job.filesCopied.formatted()) copied"
-                 + (job.filesSkipped > 0 ? " · \(job.filesSkipped.formatted()) already offloaded" : "")
+            Text("\(job.filesCopied.formatted()) copied" + cameFrom
+                 + (job.filesSkipped > 0 ? ", \(job.filesSkipped.formatted()) already offloaded" : "")
                  + (job.trustedPrior > 0 ? " (\(job.trustedPrior.formatted()) trusted, not re-read)" : "")
-                 + (job.filesFailed > 0 ? " · \(job.filesFailed.formatted()) FAILED" : ""))
+                 + (job.filesFailed > 0 ? ", \(job.filesFailed.formatted()) FAILED" : ""))
                 .font(job.filesFailed > 0
                       ? Typo.safety.monospacedDigit()
                       : Typo.safetyBody.monospacedDigit())
-                .foregroundStyle(job.filesFailed > 0 ? Semantics.dangerText : .secondary)
+                .foregroundStyle(job.filesFailed > 0 ? Semantics.dangerText : Typo.factInk)
             if let elapsed = elapsedText {
-                Text("·").foregroundStyle(.tertiary)
-                Text(elapsed)
-                    .font(Typo.evidenceQuiet.monospacedDigit())
-                    .foregroundStyle(.tertiary)
+                Text(elapsed.prefix(1).uppercased() + elapsed.dropFirst())
+                    .font(Typo.safetyBody.monospacedDigit())
+                    .foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
         }
@@ -2305,6 +2259,13 @@ struct JobHeaderBand: View {
             .equatable()
     }
 
+    /// The mounted name, when it isn't the name on the tape. Two cards can
+    /// both mount as UNTITLED.
+    private var cameFrom: String {
+        let name = model.endpointDisplayName(job.sourcePath)
+        return name == job.label || name.isEmpty ? "" : " from \(name)"
+    }
+
     /// The card label when its source can be ejected from here: the
     /// earned-friction gradient, a green card ejects its source in one click
     /// right where the verdict lives.
@@ -2331,7 +2292,7 @@ struct JobHeaderBand: View {
         // already states the interruption.
         guard !job.restoredInterrupted else { return nil }
         guard let start = job.startedDate, let end = job.finishedDate else { return nil }
-        return "done \(finishClockString(finishDate: end)) · took \(elapsedString(end.timeIntervalSince(start)))"
+        return "done \(finishClockString(finishDate: end)), took \(elapsedString(end.timeIntervalSince(start)))"
     }
 }
 
@@ -2346,7 +2307,7 @@ private struct ETAReadout: View {
     var body: some View {
         Group {
             if let projection {
-                Text("~\(projection.relativeText) left · done \(finishClockString(finishDate: projection.finishDate))")
+                Text("~\(projection.relativeText) left, done \(finishClockString(finishDate: projection.finishDate))")
             }
         }
         .onAppear { updateProjection() }
@@ -2375,9 +2336,9 @@ struct FlowLaneGroup: View {
 
     var body: some View {
         if job.phase == .queued {
-            Text("waiting · ^[\(job.destinations.count) destination](inflect: true) · \(bytesString(job.bytesTotal))")
+            Text("\(bytesString(job.bytesTotal)) to ^[\(job.destinations.count) destination](inflect: true)")
                 .font(Typo.evidenceQuiet)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
         } else if !job.laneRoots.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(job.laneRoots, id: \.self) { root in
@@ -2390,7 +2351,7 @@ struct FlowLaneGroup: View {
             // Older stream or pre-job_started: fall back to the frozen plan.
             ForEach(job.destinations, id: \.self) { d in
                 Label(volumeRelativePath(d), systemImage: "externaldrive")
-                    .font(Typo.evidence.monospaced())
+                    .font(Typo.evidence)
                     .foregroundStyle(.secondary)
                     .contextMenu {
                         Button("Reveal in Finder") {
@@ -2475,7 +2436,7 @@ struct DestinationLane: View {
         if authorityWithdrawnHere { return "changed or missing after verification, keep the card" }
         var parts: [String]
         if job.phase == .reports && job.isRunning {
-            parts = ["sealing manifests"]
+            parts = ["writing checksums"]
         } else {
             // Do not prepend a fabricated-looking "verified Zero KB · 0
             // files" stratum to trusted-only continuations or Fast-mode
@@ -2483,7 +2444,13 @@ struct DestinationLane: View {
             // actually emitted for this lane.
             parts = []
             if progress.filesVerified > 0 || progress.bytesVerified > 0 {
-                parts.append("verified \(bytesString(progress.bytesVerified)) · \(fileCount(progress.filesVerified))")
+                // Against the whole card while it runs, so the drive's own
+                // share is plain. Skipped files make that total wrong.
+                let against = job.isRunning && progress.filesTrusted == 0 && progress.sizeOnly == 0
+                    && job.filesSkipped == 0
+                parts.append(against
+                    ? "verified \(bytesString(progress.bytesVerified)) of \(bytesString(job.bytesTotal))"
+                    : "verified \(bytesString(progress.bytesVerified)), \(fileCount(progress.filesVerified))")
             }
             if progress.filesTrusted > 0 {
                 parts.append("\(progress.filesTrusted.formatted()) trusted, not re-read")
@@ -2501,11 +2468,12 @@ struct DestinationLane: View {
             if let warning = lowSpaceWarning { parts.append(warning) }
             if isSlowest { parts.append("slowest destination") }
         } 
-        return parts.joined(separator: " · ")
+        return parts.joined(separator: ", ")
     }
 
     /// "checking 12.3 GB of 54.6 GB" for the file this lane is reading
-    /// back, or "checked, finishing" once its read-back reached the end.
+    /// back, or "finishing one file" once that read-back reached its end.
+    /// It said "checked, finishing", which read as the whole drive.
     private var readBackLine: String? {
         guard let files = job.readBackInFlight[root], !files.isEmpty else { return nil }
         let sizes = job.fileSizesForReadBack(Array(files.keys))
@@ -2513,32 +2481,36 @@ struct DestinationLane: View {
         if let (path, done) = open.max(by: { $0.value < $1.value }), let size = sizes[path] {
             return "checking \(bytesString(done)) of \(bytesString(size))"
         }
-        return "checked, finishing"
+        return "finishing one file"
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 8) {
-                Image(systemName: "sdcard.fill")
-                    .imageScale(.small)
-                    .foregroundStyle(Semantics.sourceText)
-                LaneTrack(fraction: fraction, state: state)
-                    .frame(height: 6)
-                Text(laneDisplayName)
-                    .font(Typo.evidence.monospaced())
-                    .lineLimit(2).truncationMode(.middle)
-                    .frame(width: 136, alignment: .leading)
-                    .help(root)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: terminusSymbol)
-                    .imageScale(.small)
                     .foregroundStyle(terminusColor)
+                    .frame(width: 18)
+                Text(laneDisplayName)
+                    .font(Typo.safety)
+                    .lineLimit(1).truncationMode(.middle)
+                    .help(root)
+                    .layoutPriority(1)
+                Text(caption)
+                    .font(laneCaptionIsDefect
+                          ? Typo.safety.monospacedDigit()
+                          : Typo.safetyBody.monospacedDigit())
+                    .foregroundStyle(captionColor)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
             }
-            Text(caption)
-                .font(laneCaptionIsDefect
-                      ? Typo.safety.monospacedDigit()
-                      : Typo.safetyBody.monospacedDigit())
-                .foregroundStyle(captionColor)
-                .padding(.leading, 26)
+            // A finished lane has its tick and its byte count. Two full green
+            // bars under a green badge said the same thing a fourth time. Any
+            // other ending keeps the bar: how far it got is the news.
+            if state != .complete {
+                LaneTrack(fraction: fraction, state: state)
+                    .frame(height: 4)
+                    .padding(.leading, 26)
+            }
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(laneDisplayName): \(caption)")
@@ -2592,7 +2564,7 @@ struct DestinationLane: View {
             Button {
                 evidenceSheetShown = true
             } label: {
-                Label("View checksums", systemImage: "doc.text.magnifyingglass")
+                Label("View Checksums", systemImage: "doc.text.magnifyingglass")
             }
             Button("Copy Destination Path") {
                 FinderEvidenceActions.copyToPasteboard(root)
@@ -2679,7 +2651,7 @@ struct DestinationLane: View {
         if lowSpaceWarning != nil { return Semantics.warningText }
         // "slowest destination" is relative trivia, not a defect — it never
         // takes the warning color; LOW SPACE owns amber alone (Kimi F16).
-        return .secondary
+        return Typo.factInk
     }
 
     /// A lane caption naming a FAILED file or size-only evidence is a defect
@@ -2753,6 +2725,7 @@ struct LaneTrack: View {
                 }
             }
         }
+        .geometryGroup() // see PhaseBar
     }
 }
 
@@ -2798,6 +2771,9 @@ struct PhaseBar: View {
             .clipShape(Capsule())
         }
         .frame(height: 6)
+        // The fill animates its width only. Without this it also animates
+        // its position, and drifts outside the track when the layout moves.
+        .geometryGroup()
         .accessibilityElement()
         .accessibilityLabel(accessibilityName.isEmpty ? "Progress" : accessibilityName)
         .accessibilityValue(fraction.map { "\(Int(min(1, max(0, $0)) * 100)) percent" } ?? "In progress")
@@ -2821,9 +2797,9 @@ struct QueueControlBar: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(model.isDispatchPaused ? Semantics.warningText : Semantics.runningText)
                     Text(model.isDispatchPaused
-                         ? "^[\(count) transfer](inflect: true) waiting · nothing new starts until you release the queue"
+                         ? "^[\(count) transfer](inflect: true) waiting. Nothing new starts until you release the queue."
                          : (count > 0
-                            ? "^[\(count) transfer](inflect: true) waiting · the next starts when one finishes"
+                            ? "^[\(count) transfer](inflect: true) waiting. The next starts when one finishes."
                             : "Nothing waiting"))
                         .font(Typo.evidenceQuiet)
                         .foregroundStyle(.secondary)
@@ -2854,10 +2830,6 @@ struct QueueControlBar: View {
                     ? Semantics.warning.opacity(Semantics.wash)
                     : Semantics.running.opacity(Semantics.wash),
                     in: .rect(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8)
-            .strokeBorder(model.isDispatchPaused
-                          ? Semantics.warning.opacity(0.3)
-                          : Semantics.running.opacity(0.2)))
     }
 }
 
@@ -2895,14 +2867,14 @@ private struct ReceiptActionRow: View, Equatable {
     }
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
             buttons
             if let ejectRefusal {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Label("Not ejected: \(ejectRefusal)", systemImage: "exclamationmark.triangle.fill")
                         .font(Typo.safety)
                         .foregroundStyle(Semantics.warningText)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
                     Button(action: dismissEjectRefusal) {
                         Image(systemName: "xmark")
@@ -2919,7 +2891,7 @@ private struct ReceiptActionRow: View, Equatable {
                     Label(retryRefusal, systemImage: "exclamationmark.triangle.fill")
                         .font(Typo.safety)
                         .foregroundStyle(Semantics.warningText)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
                     Button(action: dismissRetryRefusal) {
                         Image(systemName: "xmark")
@@ -2937,7 +2909,7 @@ private struct ReceiptActionRow: View, Equatable {
                     Label(evidenceNote, systemImage: "exclamationmark.triangle.fill")
                         .font(Typo.safety)
                         .foregroundStyle(Semantics.warningText)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
                     Button(action: dismissEvidenceNote) {
                         Image(systemName: "xmark")
@@ -2962,21 +2934,18 @@ private struct ReceiptActionRow: View, Equatable {
         // row's first seat ahead of Eject and the report (2026-11-11).
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) {
-                Spacer()
                 ejectSourceButton
-                evidenceButton
                 openReportMenu
+                evidenceButton
                 stageRetryButton
             }
-            VStack(alignment: .trailing, spacing: 6) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
-                    Spacer()
                     ejectSourceButton
-                    evidenceButton
+                    openReportMenu
                 }
                 HStack(spacing: 8) {
-                    Spacer()
-                    openReportMenu
+                    evidenceButton
                     stageRetryButton
                 }
             }
@@ -2998,7 +2967,7 @@ private struct ReceiptActionRow: View, Equatable {
 
     private var evidenceButton: some View {
         Button(action: showEvidence) {
-            Label("View checksums", systemImage: "doc.text.magnifyingglass")
+            Label("View Checksums", systemImage: "doc.text.magnifyingglass")
         }
         .controlSize(.small)
         .fixedSize()
@@ -3036,7 +3005,7 @@ private struct ReceiptActionRow: View, Equatable {
     private var stageRetryButton: some View {
         if canRetry {
             Button(action: retry) {
-                Label(recheckEarlier ? "Recheck earlier copies…" : "Stage Retry", systemImage: "arrow.clockwise")
+                Label(recheckEarlier ? "Recheck Earlier Copies…" : "Stage Retry", systemImage: "arrow.clockwise")
             }
             .controlSize(.small)
             .fixedSize()

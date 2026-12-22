@@ -109,7 +109,7 @@ enum EngineRootResolver {
             ? message : message + "."
         if let explicitOverride {
             setEmbeddedRejectionNotice(
-                "Packaged engine not used: \(sentence) Running the operator-selected "
+                "Packaged engine not used: \(sentence) Running the custom "
                 + "engine at \(explicitOverride) instead. Check Settings > Engine.")
         } else {
             setEmbeddedRejectionNotice(
@@ -1256,7 +1256,7 @@ final class AppModel: ObservableObject {
                     return plan.rootVolumeUUIDs[i].map { Self.volumeUUID(path) == $0 } ?? true
                 }
             guard pinsHold else {
-                withdrawDestinationAuthority(job, reason: "a destination changed identity before its currency check")
+                withdrawDestinationAuthority(job, reason: "a destination drive changed before copies were rechecked")
                 return false
             }
         }
@@ -2225,7 +2225,7 @@ final class AppModel: ObservableObject {
     @discardableResult
     func stageRetry(_ historical: Job) -> Bool {
         if historical.launchPlanSnapshot?.shoot?.parentRun != nil {
-            retryRefusals[historical.id] = "Retry this backup in Shoot Day → Backup queue."
+            retryRefusals[historical.id] = "Retry this backup in Shoot Day > Backup queue."
             return false
         }
         let staged = stageRetryChecked(historical)
@@ -2434,7 +2434,7 @@ final class AppModel: ObservableObject {
         // A current-settings retry always re-reads the copies already there
         // (see currentEnginePlanForRetry).
         let existing = retryUsesCurrentSettings || plan.args.contains("--reverify-existing")
-        return "\(fast ? "Size check only" : "Full verification") · source reread \(reread ? "on" : "off") · existing copies \(existing ? "re-read" : "trusted")"
+        return "\(fast ? "Size check only" : "Full verification"), source reread \(reread ? "on" : "off"), existing copies \(existing ? "re-read" : "trusted")"
     }
 
     /// Validate the saved invocation before applying the visible settings
@@ -2742,7 +2742,7 @@ final class AppModel: ObservableObject {
                 // Version-skewed engines default-decay fields; suggested_label
                 // is the CONTINUATION KEY, so refuse rather than guess.
                 if !self.labelEditedByUser { self.label = "" }
-                let message = "engine mismatch: update the engine folder "
+                let message = "Engine mismatch: update the engine folder "
                     + "(Settings > Engine), then re-select the source"
                 self.inspectionError = message
                 self.lastSetupError = message
@@ -3444,7 +3444,7 @@ final class AppModel: ObservableObject {
                 job.error("Never started: Dumptruck quit while this card was queued. "
                           + "Nothing was copied. " + Job.Verdict.failed.displayLine)
             } else {
-                job.error("Dumptruck was relaunched before this transfer settled. "
+                job.error("Dumptruck was relaunched before this transfer finished. "
                           + Job.Verdict.failed.displayLine)
             }
             // finishedDate stays NIL: the relaunch instant is a recovery,
@@ -3772,7 +3772,7 @@ final class AppModel: ObservableObject {
         // until relaunch (Codex desktop QA 2026-09-15, DT-QA-02).
         guard JobJournal.recordShapeIsValid(
             JobJournalRecord(job: job, plan: job.launchPlanSnapshot)) else {
-            refuseStartAfterGate("This transfer cannot be recorded as written: check the card name "
+            refuseStartAfterGate("This transfer can't be saved to history. Check the card name "
                 + "and destination folders, then try again.")
             clearStagedRetry()
             return
@@ -4854,7 +4854,7 @@ final class AppModel: ObservableObject {
         if job.phase != .copying && job.phase != .sourceVerify {
             return "Pause works only while files are copying or the card is read a second time."
         }
-        return "The copy has no running engine to pause."
+        return "This transfer isn't running, so it can't be paused."
     }
 
     func resume(job: Job) {
@@ -5311,20 +5311,20 @@ final class AppModel: ObservableObject {
         guard let obj = parsed else {
             job.engineProtocolOK = false
             if job.errorCount == 0 {
-                job.error("Engine emitted a malformed protocol line. Result not trusted.")
+                job.error("Copy engine sent unreadable output. Result not trusted.")
             }
             return .stop(terminate: true)
         }
         let event = obj["event"] as? String
         if job.sawOffloadComplete {
             job.engineProtocolOK = false
-            job.error("Engine sent events after its terminal event. Result not trusted.")
+            job.error("Copy engine kept sending updates after finishing. Result not trusted.")
             return .stop(terminate: true)
         }
         if event == "engine_hello" {
             if job.sawEngineHello {
                 job.engineProtocolOK = false
-                job.error("Engine repeated its handshake. Result not trusted.")
+                job.error("Copy engine repeated its startup message. Result not trusted.")
                 return .stop(terminate: true)
             }
             job.sawEngineHello = true
@@ -5343,7 +5343,7 @@ final class AppModel: ObservableObject {
         // must be the first event in the stream.
         guard job.sawEngineHello, job.engineProtocolOK else {
             if job.errorCount == 0 {
-                job.error("Engine sent data before the required protocol handshake. "
+                job.error("Copy engine sent data before connecting properly. "
                           + "Result not trusted.")
             }
             return .stop(terminate: true)
@@ -5351,7 +5351,7 @@ final class AppModel: ObservableObject {
         if event == "offload_complete",
            (obj["protocol"] as? Int) != EngineContract.protocolVersion {
             job.engineProtocolOK = false
-            job.error("Terminal event protocol mismatch. Result not trusted.")
+            job.error("Copy engine finished with a version mismatch. Result not trusted.")
             return .stop(terminate: true)
         }
         return .proceed(obj)
@@ -5382,7 +5382,7 @@ final class AppModel: ObservableObject {
             job.safeToWipe = false
             if job.errorCount == 0 {
                 if streamFailed {
-                    job.error("Engine emitted an oversized/non-delimited protocol line. "
+                    job.error("Copy engine sent an unreadable message. "
                               + "Result not trusted.")
                 } else if !job.sawEngineHello && !uncaughtSignal {
                     // No hello means the engine never started its
@@ -5395,13 +5395,13 @@ final class AppModel: ObservableObject {
                         job.warn(String(stderrSnapshot.suffix(600)))
                     }
                 } else if uncaughtSignal {
-                    job.error("Engine was terminated by signal \(exitStatus) "
-                              + "before a trusted terminal result. Copy is incomplete.")
+                    job.error("Copy engine stopped unexpectedly (signal \(exitStatus)) "
+                              + "before reporting a final result. Copy is incomplete.")
                 } else if !stderrSnapshot.isEmpty {
                     job.error(String(stderrSnapshot.suffix(600)))
                 } else {
-                    job.error("Engine exited with status \(exitStatus) "
-                              + "before a trusted terminal result. Copy is incomplete.")
+                    job.error("Copy engine exited with error \(exitStatus) "
+                              + "before reporting a final result. Copy is incomplete.")
                 }
             }
         } else if !job.sawEngineHello || !job.sawOffloadComplete
@@ -5413,8 +5413,8 @@ final class AppModel: ObservableObject {
             job.fullyVerified = false
             job.safeToWipe = false
             if job.engineProtocolOK {
-                job.error("Engine exited without its terminal event. "
-                          + "Result not trusted (engine/app version skew?).")
+                job.error("Copy engine exited before finishing. "
+                          + "Result not trusted. Check Settings > Engine.")
             }
         } else if job.isRunning {
             // ONLY NOW (clean exit, protocol complete) apply the
@@ -5441,7 +5441,7 @@ final class AppModel: ObservableObject {
             job.currentFile = ""
             job.stopThroughput()
         case "identity_ambiguous":
-            job.warn("Card matches multiple known cards ambiguously. Treated as new; check the label.")
+            job.warn("Card matches more than one earlier card. Treated as new; check the card name.")
         case "refused_label_collision", "job_failed":
             job.phase = obj["event"] as? String == "job_failed" ? .failed : .refused
             let raw = (obj["message"] ?? obj["error"]) as? String

@@ -117,7 +117,7 @@ struct DayRoll: Identifiable, Codable, Hashable {
     var status: String {
         if hasCopy && !wholeCardVerified {
             let label = scope?.title ?? "Unknown scope"
-            return isDelivered ? "\(stage.rawValue) · \(label)" : label
+            return isDelivered ? "\(stage.rawValue), \(label)" : label
         }
         return stage.rawValue
     }

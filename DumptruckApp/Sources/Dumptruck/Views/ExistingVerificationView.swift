@@ -68,7 +68,7 @@ struct ExistingVerificationView: View {
             Text("Re-reads every file in a folder Dumptruck copied and compares it with the saved checksums.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-            Text("This verifies the selected card folder only. It never authorizes clearing a source card.")
+            Text("This verifies the selected card folder only. It never marks a source card safe to clear.")
                 .font(Typo.safety)
                 .foregroundStyle(Semantics.warningText)
         }
@@ -152,7 +152,7 @@ struct ExistingVerificationView: View {
                     if let summary = model.summary {
                         Text("\(summary.passed) file\(summary.passed == 1 ? "" : "s") matched on a checksum re-read in \(formatSeconds(summary.seconds)).")
                             .font(Typo.evidence)
-                        Text(summary.fNocache ? "Drive read directly (not from memory)" : "Some reads may have come from memory")
+                        Text(summary.fNocache ? "Drive read directly (not from macOS cache)" : "Some reads may have come from macOS disk cache")
                             .font(Typo.evidenceQuiet)
                             .foregroundStyle(summary.fNocache ? Semantics.successText : Semantics.warningText)
                     }
@@ -277,15 +277,15 @@ struct ExistingVerificationView: View {
                         Spacer(minLength: 0)
                         Button("Open") { model.openEmittedPath(path) }
                             .buttonStyle(HoverHighlightButtonStyle())
-                            .accessibilityLabel("Open emitted path \(path)")
+                            .accessibilityLabel("Open \(path)")
                             .disabled(!FinderEvidenceActions.isSafeExistingPath(path))
                         Button("Quick Look") { quickLookURL = URL(fileURLWithPath: path) }
                             .buttonStyle(HoverHighlightButtonStyle())
-                            .accessibilityLabel("Quick Look emitted path \(path)")
+                            .accessibilityLabel("Quick Look \(path)")
                             .disabled(!FinderEvidenceActions.isSafeExistingPath(path))
                         Button("Reveal") { model.revealEmittedPath(path) }
                             .buttonStyle(HoverHighlightButtonStyle())
-                            .accessibilityLabel("Reveal emitted path \(path) in Finder")
+                            .accessibilityLabel("Reveal \(path) in Finder")
                             .disabled(!FinderEvidenceActions.isSafeExistingPath(path))
                     }
                 }

@@ -109,10 +109,10 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
         }
         let flush = "flushed to media"
         require(JobHeaderBand.proofLine(devices: 2, readCount: 1, flush: flush)
-                    == "2 physical devices · card read once · flushed to media",
+                    == "2 physical devices, card read once, flushed to media",
                 "one read was not shown as once")
         require(JobHeaderBand.proofLine(devices: 2, readCount: 2, flush: flush)
-                    == "2 physical devices · card read twice · flushed to media",
+                    == "2 physical devices, card read twice, flushed to media",
                 "two reads were not shown as twice")
         for unknown in [nil, 0] as [Int?] {
             let line = JobHeaderBand.proofLine(devices: 2, readCount: unknown, flush: flush)

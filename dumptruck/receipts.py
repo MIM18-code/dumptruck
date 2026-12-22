@@ -52,7 +52,7 @@ def original_files(source, label, run):
             continue
         if (receipt.get("secondary_of") or receipt.get("errors")
                 or receipt["attestation"].get("damaged_destinations", 0)):
-            raise ValueError("Choose a verified original transfer with no unresolved errors.")
+            raise ValueError("Choose a verified original transfer with no errors.")
         files = {}
         for item in receipt["files"]:
             copies = {root: (name, state) for root, name, state in locations(receipt, item)}

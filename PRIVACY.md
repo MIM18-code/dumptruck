@@ -8,7 +8,7 @@ history and settings also retain information about jobs and selected paths.
 
 Shoot Day keeps project rules, expected cards, reviewer and recipient names,
 handoff notes and archive requests in a local file named `shoot-days.json`
-beside the job journal. The local clip index, `clips.sqlite3`, stores receipt
+beside the job history file. The local clip index, `clips.sqlite3`, stores receipt
 metadata, recorded locations, take flags, notes and technical QC results.
 It retains this information while drives are disconnected and after older
 jobs leave the recent history list. Clip playback and QC use local tools.
@@ -39,7 +39,7 @@ click on Install and Relaunch.
 
 Remote webhook notifications are optional. When enabled, the app sends the
 configured HTTPS endpoint a job ID, job label, verdict, phase, verification
-flags, timestamps, and aggregate counts. The job label may contain client or
+flags, timestamps, and total counts. The job label may contain client or
 production information. The receiving service also sees the connection's IP
 address. Media files, file lists, and source or destination paths are not
 fields in the webhook payload.

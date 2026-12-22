@@ -212,6 +212,8 @@ struct DestProgress {
 struct CardInspection {
     var format = ""
     var formatName = ""
+    /// The detected camera, or nil when the files match no known card layout.
+    var cameraName: String? { ["", "?", "Generic data"].contains(formatName) ? nil : formatName }
     var reelName = ""
     var suggestedLabel = ""
     var known = false
@@ -485,9 +487,13 @@ final class Job: ObservableObject, Identifiable {
     var hasCustodyFailure: Bool { !custodyFailures.isEmpty }
     var currentCustodyEcho: String? {
         if hasCustodyFailure { return "damaged copy found, keep the card" }
-        if stoppedByOperator { return "stopped · keep the card" }
-        if verdict == .verifiedKeepCard, isFolderOffload { return "folder verified · keep the card" }
-        return verifiedNeedsAttention ? "verified · keep the card" : verdict.railEcho
+        if stoppedByOperator { return "stopped, keep the card" }
+        if verdict == .verifiedKeepCard, isFolderOffload { return "folder verified, keep the card" }
+        if verdict == .verifiedKeepCard, !verifiedNeedsAttention,
+           wipeBlockers.contains(where: { $0.hasPrefix("picked files:") }) {
+            return "verified, keep the originals"
+        }
+        return verifiedNeedsAttention ? "verified, keep the card" : verdict.railEcho
     }
 
     /// Reasons a verified card can't be cleared that only describe how the
@@ -643,7 +649,8 @@ final class Job: ObservableObject, Identifiable {
     /// verdict or a verified count. A 54 GB clip showed "0 of 1 file done",
     /// empty lanes and "waiting…" for 20 minutes while both drives read it
     /// back (Joshua, 2026-11-17).
-    @Published private(set) var readBackInFlight: [String: [String: Int64]] = [:]
+    // AppModel.apply publishes these edits through the same 10 Hz timer as copy progress.
+    private(set) var readBackInFlight: [String: [String: Int64]] = [:]
     private var readBackStart: [String: (time: Date, bytes: Int64)] = [:]
     private var readBackSizes: [String: Int64] = [:]
     private var lastPipelineActivity: Date?
@@ -894,6 +901,20 @@ final class Job: ObservableObject, Identifiable {
     var onlyCheckingCopies: Bool {
         phase == .copying && bytesTotal > 0 && copySourceBytesAccounted >= bytesTotal
             && !readBackInFlight.isEmpty
+    }
+
+    /// The left-hand line of that stage. It says "read" because a slow drive
+    /// can still be writing the last file.
+    static func checkingCopiesLine(failed: Int) -> String {
+        failed == 0 ? "Card fully read" : "\(failed) \(failed == 1 ? "file" : "files") failed"
+    }
+
+    /// How much of the card the slowest drive has read back. The bar for the
+    /// stage `onlyCheckingCopies` describes.
+    var slowestReadBackFraction: Double {
+        guard bytesTotal > 0, !laneRoots.isEmpty else { return 0 }
+        let least = laneRoots.map { readBackBytes($0) }.min() ?? 0
+        return min(1, Double(least) / Double(bytesTotal))
     }
 
     /// The engine emits a verify heartbeat at most once a second per
@@ -1229,7 +1250,7 @@ final class Job: ObservableObject, Identifiable {
     nonisolated static func copyFilesLine(copied: Int, alreadyOffloaded: Int, total: Int) -> String {
         let done = copied + alreadyOffloaded
         let line = "\(done.formatted()) of \(total.formatted()) \(total == 1 ? "file" : "files") done"
-        return alreadyOffloaded > 0 ? line + " · \(alreadyOffloaded.formatted()) already offloaded" : line
+        return alreadyOffloaded > 0 ? line + ", \(alreadyOffloaded.formatted()) already offloaded" : line
     }
 
     var isRunning: Bool {
@@ -1296,10 +1317,10 @@ final class Job: ObservableObject, Identifiable {
     /// counter. The 120-second tier names a possibility, never a diagnosis.
     var stallObservation: String? {
         if stallSeconds >= 120 {
-            return "engine may have hung: no bytes for 2 minutes"
+            return "Copy may have stalled: no data for 2 minutes"
         }
         if stallSeconds >= 20 {
-            return "I/O stalled \(stallSeconds)s: check cables and drives"
+            return "Transfer stalled \(stallSeconds)s: check cables and drives"
         }
         return nil
     }

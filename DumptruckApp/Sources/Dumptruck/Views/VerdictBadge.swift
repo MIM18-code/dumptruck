@@ -7,6 +7,7 @@ struct VerdictBadge: View {
     private let verdict: Job.Verdict
     private let paused: Bool
     private let compact: Bool
+    private let receipt: Bool
     private let needsAttention: Bool
     private let stopped: Bool
     private let checking: Bool
@@ -14,11 +15,12 @@ struct VerdictBadge: View {
     let line: String
 
     init(job: Job, liveClearanceNote: String?, compact: Bool = false,
-         datedHistory: Bool = false) {
+         receipt: Bool = false, datedHistory: Bool = false) {
         let verdict = job.verdict
         self.verdict = verdict
         paused = job.isPaused
-        self.compact = compact
+        self.compact = compact || receipt
+        self.receipt = receipt
         stopped = job.stoppedByOperator
         let checking = verdict == .safeToWipe && job.destinationCheckPending
             && job.destinationAuthorityWithdrawn == nil
@@ -50,7 +52,18 @@ struct VerdictBadge: View {
         let border: AnyShapeStyle
     }
 
+    /// A row in Previous offloads. A filled red chip there looked like a
+    /// failure happening now, so an old one gets the outline and the ink.
+    private func outlined(_ ink: Color) -> ChipStyle {
+        ChipStyle(ink: AnyShapeStyle(ink), background: AnyShapeStyle(Color.clear),
+                  border: AnyShapeStyle(ink.opacity(0.6)))
+    }
+
     private var style: ChipStyle {
+        if receipt, !checking, !needsAttention {
+            if verdict == .failed { return outlined(stopped ? Semantics.warningText : Semantics.dangerText) }
+            if verdict == .unverified { return outlined(Semantics.warningText) }
+        }
         if checking || historical && !needsAttention {
             return neutral
         }
@@ -78,7 +91,14 @@ struct VerdictBadge: View {
         case .safeToWipe, .verifiedKeepCard:
             // A verified copy is the good outcome, card clearable or not.
             // Amber on a clean, verified copy read as a problem (tester
-            // feedback, 2026-11-03).
+            // feedback, 2026-11-03). On a one-line receipt it is old news:
+            // green ink, no box, so a row that still needs someone is the
+            // only boxed one in the list.
+            if compact {
+                return ChipStyle(ink: AnyShapeStyle(Semantics.successText),
+                                 background: AnyShapeStyle(Color.clear),
+                                 border: AnyShapeStyle(Color.clear))
+            }
             return ChipStyle(ink: AnyShapeStyle(Semantics.badgeInk),
                              background: AnyShapeStyle(Semantics.successText),
                              border: AnyShapeStyle(Color.clear))
@@ -90,7 +110,7 @@ struct VerdictBadge: View {
     private var neutral: ChipStyle {
         ChipStyle(ink: AnyShapeStyle(Color(nsColor: .labelColor)),
                   background: AnyShapeStyle(Color(nsColor: .quaternaryLabelColor)),
-                  border: AnyShapeStyle(Color(nsColor: .separatorColor)))
+                  border: AnyShapeStyle(Color.clear))
     }
 
     static let attentionLine = "VERIFIED · KEEP CARD"
@@ -137,12 +157,11 @@ struct VerdictBadge: View {
         return Label(text, systemImage: symbol)
             .font(compact ? Typo.evidence.weight(.semibold) : Typo.safety)
             .imageScale(.small)
-            .tracking(0.4)
             .symbolEffect(.pulse, isActive: !reduceMotion && verdict == .running && !paused)
-            .padding(.horizontal, 10).padding(.vertical, 4)
+            .padding(.horizontal, 9).padding(.vertical, 4)
             .foregroundStyle(s.ink)
-            .background(s.background, in: .capsule)
-            .overlay(Capsule().strokeBorder(s.border))
+            .background(s.background, in: .rect(cornerRadius: 5))
+            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(s.border))
             .transition(reduceMotion ? .opacity
                                      : .scale(scale: 0.92).combined(with: .opacity))
     }
@@ -155,9 +174,11 @@ extension Job.Verdict {
     var railEcho: String? {
         switch self {
         case .safeToWipe: return "verified · safe to clear"
-        case .verifiedKeepCard: return "verified"
+        // The operator reads this one while reaching for the card, so it
+        // carries the instruction too. Green stays: the copies are good.
+        case .verifiedKeepCard: return "verified, keep the card"
         case .unverified: return "copied, not verified"
-        case .failed: return "failed · keep the card"
+        case .failed: return "failed, keep the card"
         case .running: return nil
         }
     }

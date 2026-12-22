@@ -680,7 +680,7 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
                 "DCIM/c.mp4 -> CARD_C: commit failed: busy",
                 "DCIM/d.mp4 -> CARD_A: commit failed: exists",
                 "DCIM/d.mp4 -> CARD_B: write failed: disk full",
-                "DCIM/e.mp4 -> CARD_A: TRUSTED COPY DIVERGES from current source",
+                "DCIM/e.mp4 -> CARD_A: earlier copy no longer matches current source",
                 "verify worker stopped: /x"
             ]
         ], to: dupJob), "job_done was rejected")
@@ -694,7 +694,7 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
         require(dupTexts.contains("DCIM/c.mp4 -> CARD_C: commit failed: busy"),
                 "a source read failure hid another destination's commit failure")
         require(dupTexts.contains("verify worker stopped: /x"), "job-level error must stay listed")
-        require(!dupTexts.contains { $0.contains("TRUSTED COPY DIVERGES") },
+        require(!dupTexts.contains { $0.contains("earlier copy no longer matches") },
                 "trusted_divergence should show its plain line only")
 
         // 20. A failed report reads in plain words, without Python's wording.

@@ -39,6 +39,26 @@ class Cards(unittest.TestCase):
         self.assertEqual(status == 0, success, buf.getvalue())
         return [json.loads(row) for row in buf.getvalue().splitlines()]
 
+    def test_inspect_uses_one_inventory_for_identity_and_totals(self):
+        self.command("offload", self.card, self.a, "--label", "A001", "--no-report")
+        buf = io.StringIO()
+        with patch.object(cli.identity, "scan_source", side_effect=AssertionError("rescanned")), \
+                contextlib.redirect_stdout(buf):
+            status = cli.main(["inspect", str(self.card)])
+        self.assertEqual(status, 0, buf.getvalue())
+        info = json.loads(buf.getvalue())
+        self.assertTrue(info["known"])
+        self.assertEqual((info["suggested_label"], info["files"]), ("A001", 2))
+
+    def test_verify_schedule_reuses_only_this_jobs_medium_probe(self):
+        with patch.dict(os.environ, DUMPTRUCK_VERIFY_PER_FILE=""), \
+                patch.object(engine, "_device_is_solid_state", side_effect=[True, False]) as probe:
+            first = self.copy(targets=[self.a], source_reread=False)
+            again = self.copy(targets=[self.a], source_reread=False)
+        self.assertTrue(first.fully_verified and again.fully_verified)
+        self.assertEqual((first.verify_schedule, again.verify_schedule), ("per_file", "overlap"))
+        self.assertEqual(probe.call_count, 2)
+
     def test_folder_never_clears_card(self):
         result = self.copy(self.card / "FIRST")
         self.assertTrue(result.fully_verified)
@@ -207,7 +227,7 @@ class Cards(unittest.TestCase):
         self.copy(roll, [self.c])
         self.assertFalse(lock.exists())
         (roll / "ascmhl/ascmhl_chain.xml").unlink()
-        with self.assertRaisesRegex(RuntimeError, "chain.xml missing"):
+        with self.assertRaisesRegex(RuntimeError, "chain.xml is missing"):
             self.copy(roll, [self.d])
         self.assertFalse((self.d / "A001").exists())
 

@@ -246,7 +246,7 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
         // says so instead of implying a copy died mid-way (Joshua, 2026-09-28).
         require(restoredCrashed?.messages.contains(where: { $0.text.contains("Never started: Dumptruck quit while this card was queued") }) == true,
                 "crashed queued job lacked its never-started message")
-        require(restoredCrashed?.messages.contains(where: { $0.text.contains("relaunched before this transfer settled") }) == false,
+        require(restoredCrashed?.messages.contains(where: { $0.text.contains("relaunched before this transfer finished") }) == false,
                 "a never-started queued job was described as an interrupted transfer")
         // It never had an engine, so no process scan can leave it unresolved.
         require(crashModel.orphanRecoveryError == nil,
@@ -264,7 +264,7 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
                 "job crashed during reports kept a verified or safe flag")
         require(restoredReports?.wipeBlockers.contains("transfer interrupted before terminal verification") == true,
                 "job crashed during reports did not get the interruption blocker")
-        require(restoredReports?.messages.contains(where: { $0.text.contains("relaunched before this transfer settled") }) == true,
+        require(restoredReports?.messages.contains(where: { $0.text.contains("relaunched before this transfer finished") }) == true,
                 "job crashed during reports lacked its interrupted-transfer message")
         require(restoredReports?.messages.contains(where: { $0.text.contains("Never started") }) == false,
                 "a job that copied files was described as never started")

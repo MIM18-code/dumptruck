@@ -23,8 +23,8 @@ overnight shoot.
 - **Project settings** lets you require two or three independent verified
   copies, picture and sound QC, and editorial sign-off. Each job keeps the
   rules it started with. Record each reviewer's name while the original
-  card and backups are still connected. Approval records are local operator
-  entries. They cannot override a failed check or release a historical job.
+  card and backups are still connected. Approvals are manual
+  entries saved on this Mac. They cannot override a failed check or release a historical job.
   If you quit before sign-off, offload the card again to start a fresh review.
 - **Roll call** groups expected rolls by camera or sound unit. Enter the
   labels you expect, mark arrivals, and use the same labels for offloads.
@@ -35,7 +35,7 @@ overnight shoot.
 - **Clips** searches local receipts across shoot days, including disconnected
   backups and files saved under numbered names. Select a mounted copy to
   play or scrub supported picture and sound, use Quick Look, flag a take
-  or add notes. A listed path is historical evidence. Run a check to
+  or add notes. A listed path records where the file was at offload. Run a check to
   confirm the bytes currently at that location.
 - **Verify and repair** scans the ASC MHL rolls under a drive or project
   folder. Select a damaged roll, choose a verified donor and confirm the
@@ -52,7 +52,7 @@ overnight shoot.
   receipt and ASC MHL, then verifies the archive. This later transfer cannot
   release a card.
 
-For technical QC, choose **Check clip** or **Check roll** in Clips. Dumptruck
+For technical QC, choose **Check Clip** or **Check Roll** in Clips. Dumptruck
 compares recorded checksums, decodes supported picture and audio, and flags
 read errors, short streams, timestamp gaps, changes in format or frame rate,
 and timecode jumps in recognized continuous segments. Roll checks can spot
@@ -61,13 +61,31 @@ cannot infer missing independent takes or missing material at the end of
 a recording. Check unsupported RAW formats with the camera software.
 Review focus, exposure, sound and content before approving QC.
 
+A camera can record a damaged frame that FFmpeg plays and Final Cut Pro or
+DaVinci Resolve cannot render. Copy verification cannot find it, because the
+copy matches what the card holds. So QC checks the picture data in two more
+ways and lists the timecode of each bad frame:
+
+- **ProRes:** every slice of every frame is checked for broken compressed
+  data. The result is the same on every Mac.
+- **ProRes, H.264 and HEVC:** clips are also decoded with Apple's
+  VideoToolbox, which editing apps use on a Mac. A frame counts as rejected
+  after two passes. Which damaged frames it rejects depends on the Mac.
+
+**Quick Check Roll** runs only these steps, on ProRes clips. It skips sound,
+timecode and checksums and takes far less time than **Check Roll**. Neither
+check runs during an offload. Run one before you erase a card that matters or
+came from a camera that has been acting up. If a step cannot run, the result
+says so. A pass means the picture data is intact. It cannot tell you that the
+shot looks right.
+
 Dumptruck compares incoming ASC MHL records with the source, including
 nested rolls and selected clips. A mismatch on a shuttle or folder prevents
-a new seal. For a whole card, Dumptruck also tries to recover the readable
+writing a new ASC MHL manifest. For a whole card, Dumptruck also tries to recover the readable
 bytes of a conflicting clip into a separate file ending in `.mismatch`.
 The file fails verification and stays out of new checksum records. If the
 whole card's history is unreadable, Dumptruck copies for recovery without
-issuing a new seal. Keep the card in either case.
+writing a new ASC MHL manifest. Keep the card in either case.
 
 When a camera rewrites a file at wrap, Dumptruck keeps both versions.
 The older version must still match its own checksum record. A damaged
@@ -186,12 +204,12 @@ and `DUMPTRUCK_CONTROL_SOCKET=off` turns it off.
 
 - Python engine in `dumptruck/`, with copy verification, generation history,
   ASC MHL v2.0, and legacy MHL v1.1 support.
-- Native SwiftUI app in `DumptruckApp/`, with job evidence, queue controls,
+- Native SwiftUI app in `DumptruckApp/`, with checksum and report views, queue controls,
   history, and optional remote notifications.
 - HTML and PDF reports and JSON receipts for offload results.
 
 The public source package includes the project artwork and sounds. See
-[asset provenance](assets/PROVENANCE.md). Proprietary SDK helpers are excluded.
+[asset credits](assets/PROVENANCE.md). Proprietary SDK helpers are excluded.
 ARRI Reference Tool and REDline integration
 remain available when those vendor applications are installed separately. FFmpeg supplies optional media metadata and
 thumbnails through a separate installation. These extras do not control the

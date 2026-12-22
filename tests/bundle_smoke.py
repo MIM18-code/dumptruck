@@ -32,7 +32,7 @@ try:
   # The app carries its own ticket: Homebrew and a drag to Applications
   # both leave the DMG's ticket behind.
   subprocess.run(['xcrun','stapler','validate',str(app)],check=True,stdout=subprocess.DEVNULL)
-  ours=[app,engine/'python/bin/python3.13',bin/'ffmpeg',bin/'ffprobe']+[p for p in (engine/'tools').glob('*-probe')]
+  ours=[app,engine/'python/bin/python3.13',bin/'ffmpeg',bin/'ffprobe',bin/'prores-check']+[p for p in (engine/'tools').glob('*-probe')]
   for path in ours:
    info=signature(path)
    assert 'Authority=Developer ID Application:' in info,(path,'not Developer ID signed')
@@ -78,6 +78,12 @@ try:
   subprocess.run([str(ff),'-v','error','-f','lavfi','-i','color=c=orange:s=320x240:r=24','-frames:v','1','-c:v',codec,str(sample)],check=True)
   subprocess.run([str(ff),'-v','error','-i',str(sample),'-frames:v','1',str(preview)],check=True)
   assert preview.stat().st_size>0,codec
+ # The ProRes bit check ships beside ffmpeg and must run on this bundle's build.
+ sample=work/'prores_ks.mov'
+ copied=subprocess.run([str(ff),'-v','error','-i',str(sample),'-map','0:v','-c','copy','-f','data','pipe:1','-map','0:v','-c','copy','-f','framecrc',str(work/'packets')],stdout=subprocess.PIPE,check=True).stdout
+ walked=subprocess.run([str(bin/'prores-check')],input=copied,stdout=subprocess.PIPE,check=True).stdout.decode()
+ assert walked==f'ok 0\ndone {len(copied)}\n',walked
+ assert (work/'packets').stat().st_size>0
  assert 'videotoolbox' in subprocess.check_output([str(ff),'-hide_banner','-hwaccels'],text=True)
  env=dict(os.environ,PATH=str(bin)+':/usr/bin:/bin:/usr/sbin:/sbin',PYTHONDONTWRITEBYTECODE='1')
  reported=subprocess.check_output([str(bin/'python'),'-m','dumptruck.cli','--version'],cwd=engine,env=env,text=True).split()[1]

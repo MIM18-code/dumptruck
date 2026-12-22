@@ -454,8 +454,8 @@ def cmd_offload(args):
         return 2
 
     if ambiguous and not args.json:
-        print("WARNING: this card matches multiple known cards ambiguously — "
-              "treating it as NEW. Verify the label before starting.", file=sys.stderr)
+        print("WARNING: this card matches more than one known card. "
+              "Treating it as NEW. Check the card name before starting.", file=sys.stderr)
     if ambiguous and args.json:
         print(json.dumps({"event": "identity_ambiguous"}), flush=True)
 
@@ -510,7 +510,7 @@ def cmd_offload(args):
     if taken:
         card_root, owner = taken[0]
         msg = (f"REFUSED: {describe(owner)} already owns the card name '{label}' and "
-               f"its footage is in {card_root} — offloading would mix the two cards. "
+               f"its footage is in {card_root}. Offloading would mix the two cards. "
                f"Pick another name with --label, or pass --force-label to override.")
         if not args.force_label:
             if args.json:
@@ -526,7 +526,7 @@ def cmd_offload(args):
             else:
                 print(msg, file=sys.stderr)
             return 2
-        note = f"--force-label: {msg[len('REFUSED: '):].split(' — ')[0]}; the two cards now share that folder."
+        note = f"--force-label: {msg[len('REFUSED: '):].split('. Offloading would mix')[0]}; the two cards now share that folder."
         if args.json:
             print(json.dumps({"event": "source_warning", "message": note}), flush=True)
         else:
@@ -544,7 +544,7 @@ def cmd_offload(args):
         if known:
             lo = known.get("last_offload", {})
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(lo.get("when", 0)))
-            print(f"{card.format_name} card '{label}' — seen {known.get('mounts', 0)}x, "
+            print(f"{card.format_name} card '{label}', seen {known.get('mounts', 0)}x, "
                   f"last offload {when} "
                   f"({'fully verified' if lo.get('fully_verified') else 'NOT fully verified'}). "
                   f"Continuing into existing card folder.")
@@ -675,9 +675,9 @@ def cmd_offload(args):
             for m in manifests:
                 print(f"  manifest: {m}")
         if result.verify_mode == "fast":
-            print("  NOTE: fast mode — DESTINATION NOT VERIFIED (size check only) and "
-                  "NOTHING was sealed into MHL manifests. Run a full offload of this "
-                  "card (it will hash-adjudicate the existing copies and seal them).",
+            print("  NOTE: fast mode. DESTINATION NOT VERIFIED (size check only), and "
+                  "NOTHING was written to ASC MHL manifests. Run a full offload of this "
+                  "card to checksum-verify the existing copies and write their manifests.",
                   file=sys.stderr)
         trusted = att.get("files_trusted_from_prior_generations", 0)
         trusted_note = (f", {trusted} trusted from prior verified generations"
@@ -719,7 +719,7 @@ def cmd_verify(args):
               f"{', ' + str(summary['unverifiable_count']) + ' unverifiable' if summary['unverifiable_count'] else ''}; "
               f"F_NOCACHE={'established' if summary['f_nocache'] else 'not established'}")
         if summary["new"] and not args.allow_new:
-            print("  NOTE: unmanifested new files make this card INCOMPLETE as sealed "
+            print("  NOTE: extra files not in the checksum list make this card INCOMPLETE "
                   "(--allow-new to accept)", file=sys.stderr)
         if summary["unverifiable"]:
             print("  Keep the card. Check the listed files and verify again "
@@ -900,8 +900,8 @@ def verify_folder(folder, allow_new=False, *, expected_pin=None, repairs=None):
         # verified card just because nothing contradicted it (Ox L4).
         if (not failed and not missing and not chain_problems
                 and not unverifiable and (not new or allow_new)):
-            chain_problems = ["sealed history contains no verifiable hash "
-                              "entries — nothing was re-read, so nothing "
+            chain_problems = ["checksum history contains no verifiable hash "
+                              "entries. Nothing was re-read, so nothing "
                               "is verified"]
     complete_ok = (not failed and not missing and not chain_problems
                    and not unverifiable and (not new or allow_new))
@@ -924,8 +924,8 @@ def cmd_inspect(args):
             entries, _dirs, warnings = engine.scan_selected(root, picked)
         else:
             card = cards.detect(args.source)
-            known, _vol, _anchors, ambiguous = identity.identify(args.source)
             entries, _dirs, warnings = engine.scan_source(args.source)
+            known, _vol, _anchors, ambiguous = identity.identify(args.source, entries)
             # Kept apart from the scan warnings: the app counts those as
             # items on the card that cannot be copied.
             notice = identity.recovery_notice()
@@ -1092,7 +1092,7 @@ def main(argv=None):
     v = sub.add_parser("verify", help="re-read checksums against a card folder's ASC MHL history")
     v.add_argument("folder")
     v.add_argument("--allow-new", action="store_true",
-                   help="unmanifested new files don't fail the verify")
+                   help="extra files not in the checksum list don't fail verification")
     v.add_argument("--json", action="store_true")
     v.set_defaults(fn=cmd_verify)
 
@@ -1106,7 +1106,7 @@ def main(argv=None):
                    help="source is a GUI selection set (see offload --selection)")
     i.set_defaults(fn=cmd_inspect)
 
-    w = sub.add_parser("wrap-report", help="aggregate multiple offload receipts into a shoot-day wrap report")
+    w = sub.add_parser("wrap-report", help="combine multiple offload receipts into a Wrap Report")
     w.add_argument("receipts", nargs="+", help="path(s) to .receipt.json file(s)")
     w.add_argument("--out", "--output", dest="out_dir", help="output directory for report files")
     w.add_argument("--title", help="report title (default: Shoot Day Wrap Report)")

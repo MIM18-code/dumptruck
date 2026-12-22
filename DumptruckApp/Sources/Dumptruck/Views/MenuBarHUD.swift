@@ -134,7 +134,7 @@ struct MenuBarHUDPanel: View {
             LabeledContent("Active jobs", value: "\(activeJobCount)")
             // An idle panel read "Zero KB/s"; show a speed only while working.
             if activeJobCount > 0 {
-                LabeledContent("Aggregate speed", value: allPaused ? "Paused" : speedString(aggregateSpeed))
+                LabeledContent("Total speed", value: allPaused ? "Paused" : speedString(aggregateSpeed))
             }
             if waitingCount > 0 { LabeledContent("Waiting", value: "\(waitingCount)") }
             if let verdict {

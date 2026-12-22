@@ -38,9 +38,9 @@ enum DesktopQACheck {
                         "arrows must reach every final pair from square \(start)")
             }
         }
-        require(GravelDropView.result(score: 9, catches: 8) == "9 points · 8 clips"
+        require(GravelDropView.result(score: 9, catches: 8) == "9 points, 8 clips"
                 && GravelDropView.result(score: 9, catches: 8, separator: ", ") == "9 points, 8 clips"
-                && GravelDropView.result(score: 1, catches: 1) == "1 point · 1 clip",
+                && GravelDropView.result(score: 1, catches: 1) == "1 point, 1 clip",
                 "bonus points must not inflate Gravel Drop catch counts or speech")
 
         // At both the longest permitted frame and the normal tick, a tap
@@ -109,7 +109,7 @@ enum DesktopQACheck {
         stopped.stopRequested = true
         require(stopped.verdict == .failed, "a stop is still FAILED for every safety decision")
         require(stopped.stoppedByOperator, "a plain stop reads as stopped")
-        require(stopped.currentCustodyEcho == "stopped · keep the card", "the rail says stopped")
+        require(stopped.currentCustodyEcho == "stopped, keep the card", "the rail says stopped")
         require(LiveJobClearing.isClearable(stopped), "Clear Finished takes a stopped card")
         let crashed = Job(label: "FAIL", sourcePath: "/Volumes/CARD", destinations: ["/Volumes/D/X"])
         crashed.phase = .failed
@@ -157,7 +157,7 @@ enum DesktopQACheck {
         job.fullyVerified = true
         job.wipeBlockers = ["selected folder: this run copied a folder, not a whole card"]
         job.copiesOnSourceDisk = 2
-        require(JobHeaderBand.backupSummary(for: job) == "2 folders · 0 independent backups"
+        require(JobHeaderBand.backupSummary(for: job) == "2 folders, 0 independent backups"
                 && JobHeaderBand.keepCardNote(for: job) == "Keep the card. Both folders are on the source disk.",
                 "two folders on the source disk should not promise an independent backup")
         job.copiesOnSourceDisk = 0
@@ -192,6 +192,27 @@ enum DesktopQACheck {
                 && ReceiptVisibility.visible(earlier, focusJobs: false).map(\.id)
                     == quiet.prefix(3).map(\.id) + [job.id],
                 "damage stays visible even behind five more recent receipts")
+        let safe = Job(label: "SAFE", sourcePath: "/tmp/SAFE", destinations: folders)
+        safe.phase = .done
+        safe.fullyVerified = true
+        safe.safeToWipe = true
+        safe.markRestoredFromJournal()
+        require(ReceiptVisibility.visible([safe] + quiet.prefix(2) + [job], focusJobs: false, working: true)
+                    .map(\.id) == quiet.prefix(2).map(\.id) + [job.id],
+                "a running transfer folds cleared cards away, never a card to keep")
+        safe.destinationCheckPending = true
+        require(ReceiptVisibility.visible([safe], focusJobs: false, working: true).count == 1,
+                "a receipt still being checked says KEEP CARD, so it stays")
+        let warnings = (0..<200).map { index -> Job in
+            let receipt = Job(label: "R\(index)", sourcePath: "/tmp/R\(index)", destinations: folders)
+            receipt.phase = .done
+            receipt.markRestoredFromJournal()
+            return receipt
+        }
+        for focus in [true, false] {
+            require(ReceiptVisibility.visible(warnings, focusJobs: focus).map(\.id) == warnings.map(\.id),
+                    "scrolling must keep every unverified receipt in order")
+        }
 
         let card = Job(label: "B", sourcePath: "/Volumes/B", destinations: folders)
         card.phase = .done
@@ -1269,7 +1290,7 @@ enum DesktopQACheck {
                     "the timeout reads in whole seconds with a next step: \(message)")
             let mismatch = BatchSourceStagingModel.batchWideMessage(for: .protocolMismatch(expected: 3, actual: 2, path: "/x"))
             let limit = BatchSourceStagingModel.batchWideMessage(for: .candidateLimitExceeded(count: 65, limit: 64))
-            require(mismatch == "engine mismatch: update the engine folder (Settings > Engine), then re-select the source",
+            require(mismatch == "Engine mismatch: update the engine folder (Settings > Engine), then re-select the source",
                     "protocol mismatch matches the bench sentence: \(mismatch)")
             require(limit == "A batch holds up to 64 cards; remove some or start these first.",
                     "the card limit reads as cards: \(limit)")
@@ -2162,7 +2183,7 @@ enum DesktopQACheck {
             mirroredFolder: "", organizationFolder: "", cardLabel: "R3_SAFE")
         model.jobs = [swappedCase]
         require(!model.armDestinationAuthority(for: swappedCase)
-                && swappedCase.destinationAuthorityWithdrawn?.contains("changed identity") == true,
+                && swappedCase.destinationAuthorityWithdrawn?.contains("a destination drive changed") == true,
                 "a replaced destination must not become current even if its files match")
         let unmountCase = safeJob()
         model.jobs = [unmountCase]

@@ -14,13 +14,13 @@ enum CSVExportError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case let .fileAlreadyExists(path):
-            return "Export destination '\(path)' already exists and overwrite was not confirmed."
+            return "'\(path)' already exists. Confirm overwrite or choose another file name."
         case let .unwriteableDestination(reason):
             return "Cannot write CSV export: \(reason)"
         case let .invalidDirectory(path):
-            return "Destination directory does not exist or is not a directory: '\(path)'."
+            return "Destination folder does not exist: '\(path)'."
         case .exportCancelled:
-            return "CSV export was cancelled by the operator."
+            return "CSV export was cancelled."
         case .emptyDataset:
             return "No job history records to export."
         case let .datasetTooLarge(actual, maximum):
@@ -646,24 +646,20 @@ typealias JobHistoryCSVExporter = HistoryExport
 
 /// Filter, search, and sorting engine for persistent job history.
 enum JobHistoryFilterEngine {
-    private static func shortDateString(_ date: Date) -> String {
-        let df = DateFormatter()
-        df.dateStyle = .short
-        df.timeStyle = .short
-        return df.string(from: date)
-    }
+    // Scope these to one search. Rebuilding them for every job stalls typing,
+    // and a later search must pick up changes to the locale and time zone.
+    struct SearchDates {
+        let short = DateFormatter()
+        let medium = DateFormatter()
+        let iso = ISO8601DateFormatter()
 
-    private static func mediumDateString(_ date: Date) -> String {
-        let df = DateFormatter()
-        df.dateStyle = .medium
-        df.timeStyle = .short
-        return df.string(from: date)
-    }
-
-    private static func isoDateString(_ date: Date) -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.string(from: date)
+        init() {
+            short.dateStyle = .short
+            short.timeStyle = .short
+            medium.dateStyle = .medium
+            medium.timeStyle = .short
+            iso.formatOptions = [.withInternetDateTime]
+        }
     }
 
     private static func normalizedQuery(_ query: String) -> String {
@@ -678,14 +674,14 @@ enum JobHistoryFilterEngine {
 
     /// Full searchable string summary built strictly from safe metadata.
     /// INVARIANT: Does NOT expose or index per-file names or absolute paths.
-    static func safeSearchText(for record: JobJournalRecord) -> String {
+    static func safeSearchText(for record: JobJournalRecord, dates: SearchDates = SearchDates()) -> String {
         let verdict = HistoryExport.verdictLine(for: record)
         let destCount = record.destinations.count
         let destText = destCount == 1 ? "1 destination 1 dest" : "\(destCount) destinations \(destCount) dests"
         let effectiveDate = record.finishedDate ?? record.startedDate ?? record.createdDate
-        let shortDate = shortDateString(effectiveDate)
-        let medDate = mediumDateString(effectiveDate)
-        let isoDate = isoDateString(effectiveDate)
+        let shortDate = dates.short.string(from: effectiveDate)
+        let medDate = dates.medium.string(from: effectiveDate)
+        let isoDate = dates.iso.string(from: effectiveDate)
         let blockerText = "\(HistoryExport.boundedBlockerCount(record.wipeBlockers)) wipe blockers"
         let phase = JobPhase(rawValue: record.phase)?.rawValue ?? JobPhase.failed.rawValue
         return "\(safeLabel(record.label)) \(verdict) \(phase) \(destText) \(record.physicalDevices) physical devices \(shortDate) \(medDate) \(isoDate) \(bytesString(record.bytesTotal)) \(blockerText)".lowercased()
@@ -693,13 +689,13 @@ enum JobHistoryFilterEngine {
 
     /// Full searchable string summary built strictly from safe metadata on live Job.
     /// INVARIANT: Does NOT expose or index per-file names or absolute paths.
-    static func safeSearchText(for job: Job) -> String {
+    static func safeSearchText(for job: Job, dates: SearchDates = SearchDates()) -> String {
         let destCount = job.destinations.isEmpty ? job.laneRoots.count : job.destinations.count
         let destText = destCount == 1 ? "1 destination 1 dest" : "\(destCount) destinations \(destCount) dests"
         let effectiveDate = job.finishedDate ?? job.startedDate ?? job.createdDate
-        let shortDate = shortDateString(effectiveDate)
-        let medDate = mediumDateString(effectiveDate)
-        let isoDate = isoDateString(effectiveDate)
+        let shortDate = dates.short.string(from: effectiveDate)
+        let medDate = dates.medium.string(from: effectiveDate)
+        let isoDate = dates.iso.string(from: effectiveDate)
         let blockerText = "\(HistoryExport.boundedBlockerCount(job.wipeBlockers)) wipe blockers"
         return "\(safeLabel(job.label)) \(job.displayVerdictLine) \(job.phase.rawValue) \(destText) \(job.physicalDevices) physical devices \(shortDate) \(medDate) \(isoDate) \(bytesString(job.bytesTotal)) \(blockerText)".lowercased()
     }
@@ -707,6 +703,7 @@ enum JobHistoryFilterEngine {
     /// Safe display metadata string tokens for search query matching.
     /// INVARIANT: Does NOT expose or index per-file names or absolute paths.
     static func safeDisplaySearchTokens(for record: JobJournalRecord) -> [String] {
+        let dates = SearchDates()
         var tokens: [String] = []
 
         tokens.append(safeLabel(record.label).lowercased())
@@ -723,9 +720,9 @@ enum JobHistoryFilterEngine {
         tokens.append("\(record.physicalDevices) devices")
 
         let effectiveDate = record.finishedDate ?? record.startedDate ?? record.createdDate
-        tokens.append(shortDateString(effectiveDate).lowercased())
-        tokens.append(mediumDateString(effectiveDate).lowercased())
-        tokens.append(isoDateString(effectiveDate).lowercased())
+        tokens.append(dates.short.string(from: effectiveDate).lowercased())
+        tokens.append(dates.medium.string(from: effectiveDate).lowercased())
+        tokens.append(dates.iso.string(from: effectiveDate).lowercased())
 
         tokens.append(bytesString(record.bytesTotal).lowercased())
         tokens.append("\(HistoryExport.boundedBlockerCount(record.wipeBlockers)) wipe blockers")
@@ -736,6 +733,7 @@ enum JobHistoryFilterEngine {
     /// Safe display metadata string tokens for live in-memory Job.
     /// INVARIANT: Does NOT expose or index per-file names or absolute paths.
     static func safeDisplaySearchTokens(for job: Job) -> [String] {
+        let dates = SearchDates()
         var tokens: [String] = []
 
         tokens.append(safeLabel(job.label).lowercased())
@@ -750,9 +748,9 @@ enum JobHistoryFilterEngine {
         tokens.append("\(job.physicalDevices) devices")
 
         let effectiveDate = job.finishedDate ?? job.startedDate ?? job.createdDate
-        tokens.append(shortDateString(effectiveDate).lowercased())
-        tokens.append(mediumDateString(effectiveDate).lowercased())
-        tokens.append(isoDateString(effectiveDate).lowercased())
+        tokens.append(dates.short.string(from: effectiveDate).lowercased())
+        tokens.append(dates.medium.string(from: effectiveDate).lowercased())
+        tokens.append(dates.iso.string(from: effectiveDate).lowercased())
 
         tokens.append(bytesString(job.bytesTotal).lowercased())
         tokens.append("\(HistoryExport.boundedBlockerCount(job.wipeBlockers)) wipe blockers")
@@ -761,10 +759,10 @@ enum JobHistoryFilterEngine {
     }
 
     /// Check if query matches safe display metadata.
-    static func matchesSearch(record: JobJournalRecord, query: String) -> Bool {
+    static func matchesSearch(record: JobJournalRecord, query: String, dates: SearchDates = SearchDates()) -> Bool {
         let trimmed = normalizedQuery(query)
         guard !trimmed.isEmpty else { return true }
-        let searchText = safeSearchText(for: record)
+        let searchText = safeSearchText(for: record, dates: dates)
         if searchText.contains(trimmed) { return true }
         let searchWords = trimmed.split(separator: " ").map(String.init)
         return searchWords.allSatisfy { word in
@@ -773,10 +771,10 @@ enum JobHistoryFilterEngine {
     }
 
     /// Check if query matches safe display metadata on Job.
-    static func matchesSearch(job: Job, query: String) -> Bool {
+    static func matchesSearch(job: Job, query: String, dates: SearchDates = SearchDates()) -> Bool {
         let trimmed = normalizedQuery(query)
         guard !trimmed.isEmpty else { return true }
-        let searchText = safeSearchText(for: job)
+        let searchText = safeSearchText(for: job, dates: dates)
         if searchText.contains(trimmed) { return true }
         let searchWords = trimmed.split(separator: " ").map(String.init)
         return searchWords.allSatisfy { word in
@@ -857,13 +855,14 @@ enum JobHistoryFilterEngine {
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> [JobJournalRecord] {
+        let dates = query.isEmpty ? nil : SearchDates()
         let filtered = records.filter { record in
             guard statusFilter.matches(record: record) else { return false }
             let date = record.finishedDate ?? record.startedDate ?? record.createdDate
             guard dateFilter.matches(date: date, now: now, customRange: customDateRange, calendar: calendar) else {
                 return false
             }
-            guard matchesSearch(record: record, query: query) else { return false }
+            if let dates, !matchesSearch(record: record, query: query, dates: dates) { return false }
             return true
         }
         return Array(sort(records: filtered, by: sortOrder).prefix(HistoryExport.maxHistoryRows))
@@ -880,13 +879,14 @@ enum JobHistoryFilterEngine {
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> [Job] {
+        let dates = query.isEmpty ? nil : SearchDates()
         let filtered = jobs.filter { job in
             guard statusFilter.matches(job: job) else { return false }
             let date = job.finishedDate ?? job.startedDate ?? job.createdDate
             guard dateFilter.matches(date: date, now: now, customRange: customDateRange, calendar: calendar) else {
                 return false
             }
-            guard matchesSearch(job: job, query: query) else { return false }
+            if let dates, !matchesSearch(job: job, query: query, dates: dates) { return false }
             return true
         }
         return Array(sort(jobs: filtered, by: sortOrder).prefix(HistoryExport.maxHistoryRows))
@@ -939,19 +939,19 @@ public enum WrapReportError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .noJobsSelected:
-            return "No jobs selected for wrap report."
+            return "No cards selected for the Wrap Report."
         case let .missingReceipts(labels):
-            return "Cannot generate wrap report: \(labels.count) card(s) have no valid receipt JSON file on record (\(labels.joined(separator: ", ")))."
+            return "Can't create Wrap Report: \(labels.count) \(labels.count == 1 ? "card has" : "cards have") no valid receipt on record (\(labels.joined(separator: ", ")))."
         case .duplicateReceipts:
-            return "Duplicate receipts detected in the selected jobs."
+            return "Two selected cards point to the same receipt. Deselect the duplicate and try again."
         case .pythonExecutableNotFound:
-            return "Python executable not found to run wrap report generator."
+            return "Dumptruck's copy engine wasn't found, so the Wrap Report couldn't be created. Check Settings > Engine."
         case let .processFailed(msg):
-            return "Wrap report generation failed: \(msg)"
+            return "Wrap Report failed: \(msg)"
         case let .invalidOutput(msg):
-            return "Wrap report returned invalid output: \(msg)"
+            return "Wrap Report returned unreadable output: \(msg)"
         case .cancelled:
-            return "Wrap report generation was cancelled."
+            return "Wrap Report was cancelled."
         }
     }
 }
@@ -1062,7 +1062,7 @@ public enum WrapReportRunner {
                             safeCards: 0, allSafe: false, pdfNotice: reason)))
                         return
                     }
-                    let err = (json["error"] as? String) ?? (stderrStr.isEmpty ? "Wrap report generation failed" : stderrStr)
+                    let err = (json["error"] as? String) ?? (stderrStr.isEmpty ? "Wrap Report failed" : stderrStr)
                     completion(.failure(.processFailed(err)))
                     return
                 }

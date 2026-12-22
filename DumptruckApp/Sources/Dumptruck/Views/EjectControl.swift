@@ -70,7 +70,7 @@ struct EjectControl: View {
         let labels = model.safeWatchesEndedByEjecting(volume)
         if let first = labels.first {
             let more = labels.count > 1 ? " and \(labels.count - 1) more" : ""
-            parts.append("Ends the SAFE watch on \(first)\(more).")
+            parts.append("Ends SAFE TO CLEAR status for \(first)\(more).")
         }
         return parts.count == 1 ? "Eject" : parts.joined(separator: " ")
     }
@@ -211,7 +211,7 @@ enum EjectSheetText {
             state = job.verdict.displayLine
         }
         return "\(job.label): \(state)"
-            + (job.filesFailed > 0 ? " · \(job.filesFailed.formatted()) failed file(s)" : "")
+            + (job.filesFailed > 0 ? ", \(job.filesFailed.formatted()) failed \(job.filesFailed == 1 ? "file" : "files")" : "")
     }
 
     /// What the job behind a transferRunning hold is doing. Queued and
@@ -252,7 +252,7 @@ enum EjectSheetText {
         case .notOffloaded:
             return "Eject a card that hasn't been offloaded?"
         case .journalUnavailable:
-            return "Eject without a durable verdict?"
+            return "Eject without a saved verdict?"
         case .none:
             return "Eject \(volumeName)?"
         }
@@ -274,7 +274,7 @@ enum EjectSheetText {
             case .paused:
                 text = "\(label) is paused on \(name). The paused copy still has the card open, so macOS will refuse to eject it. Stop the transfer first."
             case .orphan:
-                text = "An earlier copy of \(name) was interrupted, and its engine may still have the card open. If macOS refuses the eject, wait a minute and try again. Nothing on the card is changed."
+                text = "An earlier copy of \(name) was interrupted and may still have the card open. If macOS refuses the eject, wait a minute and try again. Nothing on the card is changed."
             }
         case .transferRunning(let job, false):
             let label = "**\(Self.escaped(job.label))**"
@@ -286,7 +286,7 @@ enum EjectSheetText {
             case .paused:
                 text = "\(label) is paused while writing to \(name). The paused copy still has the drive open, so macOS will refuse to eject it. Stop the transfer first. The source card itself is untouched."
             case .orphan:
-                text = "An earlier copy to \(name) was interrupted, and its engine may still have the drive open. If macOS refuses the eject, wait a minute and try again. The source card itself is untouched."
+                text = "An earlier copy to \(name) was interrupted and may still have the drive open. If macOS refuses the eject, wait a minute and try again. The source card itself is untouched."
             }
         case .copiesUnverified(_, true):
             text = "Verification has not completed for \(name). Ejecting now means the copy is **not proven**. If you clear this card, footage may be unrecoverable."
@@ -306,7 +306,7 @@ enum EjectSheetText {
         case .notOffloaded:
             text = "\(name) is staged as a source, but nothing has been copied from it yet. Ejecting takes it off the job; nothing on the card changes."
         case .journalUnavailable:
-            text = "The job history couldn't be saved, so no verdict about \(name) is durable. Treat its copies as unverified and keep the card."
+            text = "The job history couldn't be saved, so no verdict for \(name) is saved. Treat its copies as unverified and keep the card."
         case .none:
             text = "\(name) is not in use by any transfer."
         }

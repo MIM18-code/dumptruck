@@ -63,7 +63,7 @@ private struct RollCallView: View {
     private struct RollGroup: Hashable {
         let day: String
         let project: String
-        var title: String { "\(day) · \(project.isEmpty ? "No project name" : project)" }
+        var title: String { project.isEmpty ? day : "\(day), \(project)" }
     }
     private var currentGroup: RollGroup { RollGroup(day: current.day, project: activeProject) }
     private var group: RollGroup { filter ?? currentGroup }
@@ -95,9 +95,9 @@ private struct RollCallView: View {
                 })) {
                     ForEach(groups, id: \.self) { Text($0.title).tag($0) }
                 }
-                .labelsHidden().frame(maxWidth: 340)
+                .labelsHidden().fixedSize()
                 Spacer()
-                Button { adding = true } label: { Label("Expected rolls", systemImage: "plus") }
+                Button { adding = true } label: { Label("Expected Rolls", systemImage: "plus") }
                     .disabled(filter != nil)
                     .help("Add camera or sound rolls to the active day")
                 Button { export(all) } label: { Label("Export CSV", systemImage: "square.and.arrow.up") }
@@ -122,7 +122,7 @@ private struct RollCallView: View {
                 } description: {
                     Text("Enter the rolls you expect from camera and sound. Offloads appear here automatically.")
                 } actions: {
-                    Button("Add expected rolls…") { adding = true }.buttonStyle(.borderedProminent)
+                    Button("Add Expected Rolls…") { adding = true }.buttonStyle(.borderedProminent)
                 }
             } else {
                 HSplitView {
@@ -135,9 +135,10 @@ private struct RollCallView: View {
                     } else {
                         ContentUnavailableView("Select a roll", systemImage: "rectangle.and.text.magnifyingglass",
                                                description: Text("Review copies, approvals and handoff notes."))
-                            .frame(minWidth: 340, maxWidth: .infinity)
+                            .frame(minWidth: 340, maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
+                .frame(maxHeight: .infinity)
             }
             if let exportError { Text(exportError).foregroundStyle(Semantics.dangerText) }
         }
@@ -158,7 +159,7 @@ private struct RollCallView: View {
                 let items = all.filter { $0.department == dept }
                 let visible = unresolvedOnly ? items.filter(isIssue) : items
                 if !visible.isEmpty {
-                    Section("\(dept) · \(items.filter(\.wholeCardVerified).count) of \(items.count) whole cards verified") {
+                    Section("\(dept): \(items.filter(\.wholeCardVerified).count) of \(items.count) whole cards verified") {
                         ForEach(visible) { roll in rollRow(roll) }
                     }
                 }
@@ -170,21 +171,23 @@ private struct RollCallView: View {
                 Text("No missing, partial or damaged rolls.").foregroundStyle(.secondary)
             }
         }
-        .frame(minWidth: 270, idealWidth: 350, maxWidth: 550)
+        .frame(minWidth: 270, idealWidth: 350, maxWidth: 550, maxHeight: .infinity)
     }
 
     private func rollRow(_ roll: DayRoll) -> some View {
         HStack {
-            Image(systemName: roll.missing ? "circle.dashed"
-                  : roll.wholeCardVerified ? "checkmark.circle" : "circle.dotted")
-            Text(roll.label).font(.body.monospaced().weight(.medium))
-                .lineLimit(1).truncationMode(.middle)
+            RollTape(name: roll.label, size: .small)
             Spacer()
             Text(roll.status).font(.callout)
-            if isIssue(roll) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(Semantics.warningText)
-            }
+                .foregroundStyle(isIssue(roll) ? AnyShapeStyle(Semantics.warningText)
+                                 : roll.wholeCardVerified ? AnyShapeStyle(Semantics.successText)
+                                 : AnyShapeStyle(.secondary))
+            Image(systemName: isIssue(roll) ? "exclamationmark.triangle.fill"
+                  : roll.wholeCardVerified ? "checkmark.circle" : "circle.dotted")
+                .foregroundStyle(isIssue(roll) ? AnyShapeStyle(Semantics.warningText)
+                                 : roll.wholeCardVerified ? AnyShapeStyle(Semantics.successText)
+                                 : AnyShapeStyle(.secondary))
+                .accessibilityHidden(true)
         }
         .padding(.vertical, 5)
         .tag(roll.id)
@@ -201,7 +204,7 @@ private struct RollCallView: View {
 
     private func total(_ label: String, _ count: Int, warning: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(count.formatted()).font(.title.monospacedDigit().weight(.semibold))
+            Text(count.formatted()).font(Typo.readout)
                 .foregroundStyle(warning && count > 0 ? Semantics.warningText : Color.primary)
             Text(label).foregroundStyle(.secondary)
         }.accessibilityElement(children: .combine)
@@ -231,7 +234,7 @@ private struct ExpectedRollSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Expected rolls").font(.title2.bold())
-            Text("\(displayProject(context.project)) · \(context.day)")
+            Text("\(displayProject(context.project)), \(context.day)")
                 .foregroundStyle(.secondary)
             TextField("Camera or sound unit", text: $department)
             HStack {
@@ -247,7 +250,7 @@ private struct ExpectedRollSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Add rolls") {
+                Button("Add Rolls") {
                     let count = book.expect(names, department: department, context: context)
                     if count == 0 { note = book.error ?? "Enter at least one new, valid roll label." }
                     else { dismiss() }
@@ -277,7 +280,7 @@ private struct RollDetail: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    Text(roll.label).font(.title2.monospaced().weight(.semibold)).textSelection(.enabled)
+                    RollTape(name: roll.label)
                     Spacer()
                     Text(roll.status).foregroundStyle(.secondary)
                 }
@@ -289,7 +292,7 @@ private struct RollDetail: View {
                 }
                 if !roll.destinations.isEmpty {
                     let driveUnit = roll.copies == 1 ? "drive" : "drives"
-                    Text("\(roll.copies) independent \(driveUnit) verified · \(ByteCountFormatter.string(fromByteCount: roll.bytes, countStyle: .file))")
+                    Text("\(roll.copies) independent \(driveUnit) verified, \(ByteCountFormatter.string(fromByteCount: roll.bytes, countStyle: .file))")
                         .font(.headline)
                     ForEach(roll.copyFolders, id: \.self) { root in
                         Button {
@@ -300,13 +303,13 @@ private struct RollDetail: View {
                                 .lineLimit(1).truncationMode(.middle)
                         }.buttonStyle(.link).help("Verify \(root)")
                     }
-                    Button("Browse clips and run QC…") { book.showClips(roll) }
+                    Button("Browse Clips and Run QC…") { book.showClips(roll) }
                 }
                 Divider()
                 if roll.stage == .expected {
-                    Button("Mark received") { advance(.received, "Received on set") }
+                    Button("Mark Received") { advance(.received, "Received on set") }
                         .buttonStyle(.borderedProminent)
-                    Button("Remove from expected list") {
+                    Button("Remove from Expected List") {
                         book.save { $0.rolls.removeAll { $0.id == roll.id && $0.stage == .expected } }
                         book.selectedRoll = nil
                     }
@@ -316,11 +319,11 @@ private struct RollDetail: View {
                     TextField("Name of recipient", text: $recipient)
                     HStack {
                         if roll.stage == .verified {
-                            Button(roll.wholeCardVerified ? "Log drive handoff" : "Log partial handoff") {
+                            Button(roll.wholeCardVerified ? "Log Drive Handoff" : "Log Partial Handoff") {
                                 advance(.handedOff, "\(roll.scope?.title ?? "Copy") handed off to \(recipientName)")
                             }
                         }
-                        Button("Log card return") {
+                        Button("Log Card Return") {
                             if canReturn { advance(.returned, "Card returned to \(recipientName)") }
                         }
                             .disabled(!canReturn)
@@ -329,7 +332,7 @@ private struct RollDetail: View {
                 }
                 TextField("Unit", text: $department)
                 TextField("Roll notes", text: $notes, axis: .vertical).lineLimit(2...6)
-                Button("Save details") {
+                Button("Save Details") {
                     book.editRoll(roll.id) {
                         $0.department = department
                         $0.notes = notes
@@ -341,7 +344,7 @@ private struct RollDetail: View {
                 ForEach(Array(roll.log.reversed().enumerated()), id: \.offset) { _, event in
                     VStack(alignment: .leading, spacing: 3) {
                         Text(event.text)
-                        Text("\(event.at.formatted(date: .abbreviated, time: .standard)) · \(event.by)")
+                        Text("\(event.at.formatted(date: .abbreviated, time: .standard)), \(event.by)")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -394,7 +397,7 @@ private struct RollDecision: View {
                 Text(rules.summary).foregroundStyle(.secondary)
             }
             ForEach(job.approvals, id: \.kind) { item in
-                Label("\(item.kind.title) · \(item.reviewer)", systemImage: "checkmark.circle")
+                Label("\(item.kind.title): \(item.reviewer)", systemImage: "checkmark.circle")
             }
             if job.launchPlanSnapshot?.shoot?.rulesUnavailable == true {
                 Text("Project rules were unavailable at launch. Offload the card again after restoring Shoot Day.")
@@ -418,7 +421,7 @@ private struct RollDecision: View {
         .alert("Record approval for \(job.label)?", isPresented: Binding(
             get: { pending != nil }, set: { if !$0 { pending = nil } }), presenting: pending
         ) { kind in
-            Button("Record approval") {
+            Button("Record Approval") {
                 reason = model.approve(kind, for: job, reviewer: reviewer)
                 reviewer = ""
             }
@@ -456,8 +459,12 @@ private struct ShootSettingsView: View {
         Form {
             Section("Production") {
                 LabeledContent("Project", value: displayProject(project))
-                Text("Use Settings › Organize to change the active project and its destination template.")
-                    .foregroundStyle(.secondary)
+                HStack {
+                    Text("Change the project and its folder template in Settings > Organize.")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    SettingsLink { Text("Open Settings…") }
+                }
                 Toggle("Use today’s date", isOn: Binding(
                     get: { usesToday },
                     set: { automatic in book.update(project) {
@@ -484,7 +491,7 @@ private struct ShootSettingsView: View {
                         Text("\(rate.formatted()) fps").tag(Optional(rate))
                     }
                 }
-                Text("The clip inspector flags off-speed material for review. Run a full decode to check for unreadable frames.")
+                Text("The Clips page flags off-speed footage for review. Use Check Clip or Check Roll to find unreadable frames.")
                     .foregroundStyle(.secondary)
             }
         }.formStyle(.grouped)

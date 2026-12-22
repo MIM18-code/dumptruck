@@ -110,7 +110,7 @@ struct JobHistoryView: View {
                 emptyState
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 10) {
+                    LazyVStack(spacing: 0) {
                         ForEach(shown) { job in
                             HistoryJobRow(
                                 job: job,
@@ -160,8 +160,8 @@ struct JobHistoryView: View {
             .controlSize(.regular)
             .disabled(shown.isEmpty || isGeneratingWrapReport)
             .help(visibleSelected.isEmpty
-                  ? "Generate shoot-day wrap report (HTML + PDF) for all \(shown.count) filtered card(s)"
-                  : "Generate shoot-day wrap report (HTML + PDF) for \(visibleSelected.count) selected card(s)")
+                  ? "Create a Wrap Report (HTML and PDF) for all \(shown.count) shown \(shown.count == 1 ? "card" : "cards")"
+                  : "Create a Wrap Report (HTML and PDF) for \(visibleSelected.count) selected \(visibleSelected.count == 1 ? "card" : "cards")")
             .accessibilityLabel("Generate shoot day wrap report")
 
             Button {
@@ -250,15 +250,16 @@ struct JobHistoryView: View {
 
     private func summaryStrip(_ shown: [Job]) -> some View {
         HStack(spacing: 8) {
-            Text("Showing \(shown.count) of \(model.jobs.count) cards")
+            Text((shown.count == model.jobs.count ? "\(shown.count) card\(shown.count == 1 ? "" : "s")"
+                  : "\(shown.count) of \(model.jobs.count) cards")
+                 + (shown.isEmpty ? "" : ", \(bytesString(shown.reduce(0) { $0 + $1.bytesTotal }))"))
+                .monospacedDigit()
                 .font(Typo.evidence.weight(.medium))
                 .foregroundStyle(.secondary)
 
             // The journal drops the oldest finished jobs past its cap; say so,
             // or a missing card reads as never copied.
             if model.jobs.count >= JobJournalSchema.defaultHistoryLimit {
-                Text("·")
-                    .foregroundStyle(.tertiary)
                 Text("History keeps the latest \(JobJournalSchema.defaultHistoryLimit) cards. Older reports stay on each drive and on this Mac.")
                     .font(Typo.evidenceQuiet)
                     .foregroundStyle(.secondary)
@@ -266,16 +267,6 @@ struct JobHistoryView: View {
             }
 
             if !shown.isEmpty {
-                Text("·")
-                    .foregroundStyle(.tertiary)
-                Text("\(bytesString(shown.reduce(0) { $0 + $1.bytesTotal })) total data")
-                    .font(Typo.evidenceQuiet.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-
-            if !shown.isEmpty {
-                Text("·")
-                    .foregroundStyle(.tertiary)
                 Button(isSelectionMode ? "Done Selecting" : "Select Cards") {
                     isSelectionMode.toggle()
                     if !isSelectionMode {
@@ -403,7 +394,7 @@ struct JobHistoryView: View {
             if let singleJob { wrapRefusals[singleJob.id] = message } else { exportError = message }
         }
         guard !isGeneratingWrapReport else {
-            refuse("A wrap report is already being generated.")
+            refuse("A Wrap Report is already being created.")
             return
         }
 
@@ -418,7 +409,7 @@ struct JobHistoryView: View {
         }
 
         guard !targetJobs.isEmpty else {
-            refuse("No cards selected for wrap report.")
+            refuse("No cards selected for the Wrap Report.")
             return
         }
 
@@ -442,14 +433,14 @@ struct JobHistoryView: View {
             + (skipped.count > 3 ? " (and \(skipped.count - 3) more)" : "")
 
         guard !receiptPaths.isEmpty else {
-            refuse("Cannot generate wrap report: no receipt on record for \(skippedList).")
+            refuse("Can't create Wrap Report. No receipt on record for \(skippedList).")
             return
         }
         let skippedNote = skipped.isEmpty ? "" : ". Not included (no receipt): \(skippedList)"
 
         let uniqueReceipts = Array(Set(receiptPaths))
         guard uniqueReceipts.count == receiptPaths.count else {
-            refuse("Duplicate receipts detected among selected cards.")
+            refuse("Two selected cards point to the same receipt. Deselect the duplicate and try again.")
             return
         }
 
@@ -466,7 +457,7 @@ struct JobHistoryView: View {
             guard response == .OK, let selectedURL = panel.url else { return }
             isGeneratingWrapReport = true
             exportError = nil
-            exportNotification = "Generating shoot-day wrap report for \(count) card(s)\(skippedNote)…"
+            exportNotification = "Creating Wrap Report for \(count) \(count == 1 ? "card" : "cards")\(skippedNote)…"
 
             let title = (count == 1
                 ? "Shoot Day Wrap Report: \(includedJobs[0].label)"
@@ -540,32 +531,6 @@ private struct HistoryJobRow: View {
         return df.string(from: date)
     }
 
-    private var cardStroke: AnyShapeStyle {
-        switch job.verdict {
-        case .running:
-            return AnyShapeStyle(Semantics.running.opacity(0.35))
-        case .failed:
-            return AnyShapeStyle(Semantics.danger.opacity(0.6))
-        case .unverified:
-            return AnyShapeStyle(Semantics.warning.opacity(0.6))
-        case .safeToWipe, .verifiedKeepCard:
-            return AnyShapeStyle(Color(nsColor: .separatorColor))
-        }
-    }
-
-    private var cardRail: AnyShapeStyle {
-        switch job.verdict {
-        case .running:
-            return AnyShapeStyle(Semantics.running)
-        case .failed:
-            return AnyShapeStyle(Semantics.danger)
-        case .unverified:
-            return AnyShapeStyle(Semantics.warning)
-        case .safeToWipe, .verifiedKeepCard:
-            return AnyShapeStyle(.quaternary)
-        }
-    }
-
     var body: some View {
         let liveNote = model.liveClearanceNote(for: job)
         VStack(alignment: .leading, spacing: 8) {
@@ -582,12 +547,7 @@ private struct HistoryJobRow: View {
                     .accessibilityLabel(isSelected ? "Deselect \(job.label)" : "Select \(job.label)")
                 }
 
-                Text(job.label)
-                    .font(.headline.monospaced())
-                    .lineLimit(1)
-
-                Text("·")
-                    .foregroundStyle(.tertiary)
+                RollTape(name: job.label, size: .small)
 
                 Text(formattedDate)
                     .font(Typo.evidenceQuiet)
@@ -602,7 +562,8 @@ private struct HistoryJobRow: View {
 
                 Spacer()
 
-                VerdictBadge(job: job, liveClearanceNote: liveNote, datedHistory: true)
+                VerdictBadge(job: job, liveClearanceNote: liveNote,
+                             receipt: true, datedHistory: true)
                     .layoutPriority(1)
             }
 
@@ -632,16 +593,10 @@ private struct HistoryJobRow: View {
                     .font(Typo.evidence)
                     .foregroundStyle(.secondary)
 
-                Text("·")
-                    .foregroundStyle(.tertiary)
-
-                Text("\(job.filesCopied.formatted()) copied · \(job.filesSkipped.formatted()) skipped"
-                     + (job.filesFailed > 0 ? " · \(job.filesFailed.formatted()) FAILED" : ""))
+                Text("\(job.filesCopied.formatted()) copied, \(job.filesSkipped.formatted()) skipped"
+                     + (job.filesFailed > 0 ? ", \(job.filesFailed.formatted()) failed" : ""))
                     .font(job.filesFailed > 0 ? Typo.safety.monospacedDigit() : Typo.safetyBody.monospacedDigit())
                     .foregroundStyle(job.filesFailed > 0 ? Semantics.dangerText : .secondary)
-
-                Text("·")
-                    .foregroundStyle(.tertiary)
 
                 Text("\(bytesString(job.bytesFinished)) of \(bytesString(job.bytesTotal))")
                     .font(Typo.evidenceQuiet.monospacedDigit())
@@ -670,11 +625,11 @@ private struct HistoryJobRow: View {
             }
 
             // Action row — strictly inspect / report / retry. NEVER eject authority.
-            HStack(spacing: 10) {
+            HStack(spacing: 18) {
                 Button {
                     onInspectEvidence()
                 } label: {
-                    Label("View checksums", systemImage: "doc.text.magnifyingglass")
+                    Label("View Checksums", systemImage: "doc.text.magnifyingglass")
                 }
                 .controlSize(.small)
                 .help("See the checksums, ASC MHL manifests and reports from this offload")
@@ -725,7 +680,7 @@ private struct HistoryJobRow: View {
                     }
                     .controlSize(.small)
                     .disabled(isGeneratingWrapReport)
-                    .help("Generate a shoot-day wrap report (HTML + PDF) for just this card")
+                    .help("Create a Wrap Report (HTML and PDF) for this card")
                 }
 
                 if job.launchPlanSnapshot != nil, !job.isRunning {
@@ -737,11 +692,15 @@ private struct HistoryJobRow: View {
                         Label("Stage Retry", systemImage: "arrow.clockwise")
                     }
                     .controlSize(.small)
-                    .help("Stage this card back onto the workbench and close History (Start remains manual)")
+                    .help("Stage this card on the workbench and close History. Nothing starts until you press Start Offload.")
                 }
 
                 Spacer()
             }
+            // Text buttons: four bordered ones on every row outweighed the
+            // cards they belong to.
+            .buttonStyle(.borderless)
+            .foregroundStyle(Typo.factInk)
             .padding(.top, 2)
             if let refusal = model.retryRefusals[job.id] {
                 // Same per-card refusal as the workbench: a refused Stage
@@ -799,13 +758,9 @@ private struct HistoryJobRow: View {
                 }
             }
         }
-        .padding(12)
-        .background(.background.secondary, in: .rect(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(cardStroke, lineWidth: 1))
-        .overlay(alignment: .leading) {
-            UnevenRoundedRectangle(topLeadingRadius: 8, bottomLeadingRadius: 8)
-                .fill(cardRail)
-                .frame(width: 4)
-        }
+        // Flat rows and hairlines, as on the workbench. The verdict carries
+        // the colour; boxes and edge stripes said it three times.
+        .padding(.vertical, 14)
+        .overlay(alignment: .bottom) { Divider() }
     }
 }

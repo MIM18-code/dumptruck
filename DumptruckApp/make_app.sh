@@ -22,6 +22,8 @@ fi
 # source). swiftc alone stamps correctly; the last -platform_version wins.
 SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
 SWIFT_BUILD_ARGS+=(-Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$SDK_VERSION")
+# Builds the app and prores-check. The packaging recipes copy prores-check
+# beside ffmpeg; a checkout runs it from .build/release.
 swift build "${SWIFT_BUILD_ARGS[@]}" 2>&1 | tail -3
 
 # The app carries the engine's version. dumptruck/__init__.py is the single

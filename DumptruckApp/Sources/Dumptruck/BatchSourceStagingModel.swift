@@ -497,7 +497,7 @@ final class BatchSourceStagingModel: ObservableObject {
                 let message = "source was removed, replaced, or became a symlink"
                 candidate.status = .refused(message)
                 candidate.renameNote = nil
-                firstError = firstError ?? ("Batch preflight refused: " + candidate.path + " " + message + ".")
+                firstError = firstError ?? ("Couldn't check " + candidate.path + ": " + message + ".")
                 continue
             }
             // An automatic name starts again from the engine's suggestion,
@@ -580,7 +580,7 @@ final class BatchSourceStagingModel: ObservableObject {
                 continue
             }
             allocator.answer(rootInvalid
-                ? .refuse("destination root is invalid; reselect destinations")
+                ? .refuse("destination is invalid; choose destinations again")
                 : .lanes(probes))
         }
 
@@ -796,7 +796,7 @@ final class BatchSourceStagingModel: ObservableObject {
                 guard let stagingError,
                       let refusal = cardRefusal(for: stagingError),
                       remaining.contains(refusal.path) else {
-                    return .failed(stagingError.map(batchWideMessage(for:)) ?? "Batch source preflight failed.")
+                    return .failed(stagingError.map(batchWideMessage(for:)) ?? "Couldn't check the batch. Press Re-check.")
                 }
                 heldOut[refusal.path] = refusal.reason
                 remaining.removeAll { $0 == refusal.path }
@@ -810,7 +810,7 @@ final class BatchSourceStagingModel: ObservableObject {
     nonisolated static func batchWideMessage(for error: BatchSourceStagingError) -> String {
         switch error {
         case .protocolMismatch:
-            return "engine mismatch: update the engine folder (Settings > Engine), then re-select the source"
+            return "Engine mismatch: update the engine folder (Settings > Engine), then re-select the source"
         case let .timeout(seconds):
             return "Reading the cards took longer than \(Int(seconds.rounded())) seconds. Press Re-check."
         case let .candidateLimitExceeded(_, limit):
@@ -914,7 +914,7 @@ final class BatchSourceStagingModel: ObservableObject {
             let error = namesShown.isEmpty && generalError == nil
                 ? BatchQueueError.notReady
                 : BatchQueueError.preflightFailed(
-                    generalError ?? "Batch preflight changed; re-inspect before queueing.")
+                    generalError ?? "Cards or destinations changed. Press Re-check before starting.")
             generalError = error.description
             return .failure(error)
         }
@@ -1004,7 +1004,7 @@ final class BatchSourceStagingModel: ObservableObject {
                                 uniquingKeysWith: { first, _ in first })
         for candidate in candidates {
             guard let item = byPath[candidate.path] else {
-                let reason = heldOut[candidate.path] ?? "source was not returned by preflight"
+                let reason = heldOut[candidate.path] ?? "source could not be checked; press Re-check"
                 candidate.preflightRefusal = reason
                 candidate.status = .refused(reason)
                 candidate.projectedLanes = []

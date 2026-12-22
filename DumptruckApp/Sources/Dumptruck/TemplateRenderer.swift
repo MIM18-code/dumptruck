@@ -203,9 +203,9 @@ enum TemplateRenderer {
                 return fallback.map(\.explanation).joined(separator: "; ")
             }
             if tokens.isEmpty {
-                return "Template has no dynamic tokens"
+                return "Template has no placeholders"
             }
-            return "All \(tokens.count) tokens resolved"
+            return "All \(tokens.count) placeholders filled in"
         }
 
         var accessibilitySummary: String {
@@ -343,7 +343,7 @@ enum TemplateRenderer {
             if val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return TokenReport(token: token, status: .unavailable, value: nil, explanation: "Folder template uses {CameraFormat} but camera format is unknown")
             } else if val == "CAMERA_FORMAT" || val == "Generic" || val == "?" {
-                return TokenReport(token: token, status: .fallback, value: val, explanation: "Camera format is using placeholder / generic input '\(val)'")
+                return TokenReport(token: token, status: .fallback, value: val, explanation: "Camera format is using placeholder '\(val)'")
             } else if val.contains("/") || val.contains("\\") || containsControl(val) || val.count > maxTokenValueLength {
                 return TokenReport(token: token, status: .malformed, value: val, explanation: "Folder template value for {CameraFormat} contains invalid characters or exceeds limit")
             } else {
@@ -476,7 +476,7 @@ enum TemplateRenderer {
         let trimmed = template.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             if !template.isEmpty {
-                return "Folder template cannot be whitespace only"
+                return "Folder template can't be blank"
             }
             return nil
         }
@@ -484,13 +484,13 @@ enum TemplateRenderer {
             return "Folder template cannot contain '\\'. Use '/' for subfolders."
         }
         if template.hasPrefix("/") {
-            return "Folder template cannot start with / (must be a relative path)"
+            return "Folder template can't start with /"
         }
         if template.hasSuffix("/") {
             return "Folder template cannot end with /"
         }
         if template.contains("//") {
-            return "Folder template cannot contain empty path components (//)"
+            return "Folder template can't contain //"
         }
         if containsControl(template) {
             return "Folder template contains invalid control characters"
@@ -498,14 +498,14 @@ enum TemplateRenderer {
 
         let rawComps = template.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         if rawComps.count > maxPathComponents {
-            return "Folder template exceeds maximum component count of \(maxPathComponents)"
+            return "Folder template has too many nested folders (limit is \(maxPathComponents))"
         }
         for comp in rawComps {
             if comp.count > maxPathComponentLength {
-                return "Folder template component exceeds maximum length of \(maxPathComponentLength) characters"
+                return "A folder name in the template is too long (limit is \(maxPathComponentLength) characters)"
             }
             if comp == "." || comp == ".." {
-                return "Folder template cannot contain traversal components (. or ..)"
+                return "Folder template can't contain . or .."
             }
         }
 
@@ -605,30 +605,30 @@ enum TemplateRenderer {
         // the same way, and an empty organization folder means root/card.
         let projectOmitted = omitsProject(template, project: context.project)
         if !projectOmitted, rawSub.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return "Folder template resolves to an empty path"
+            return "Folder template produces an empty path"
         }
         let subComps = rawSub.split(separator: "/", omittingEmptySubsequences: projectOmitted).map(String.init)
         if subComps.count > maxPathComponents {
-            return "Folder template renders too many path components"
+            return "Folder template creates too many nested folders"
         }
         for comp in subComps {
             if comp.isEmpty {
-                return "Folder template renders an empty folder component"
+                return "Folder template creates an empty folder name"
             }
             if comp.count > maxPathComponentLength {
-                return "Folder template component exceeds maximum length of \(maxPathComponentLength) characters"
+                return "A folder name in the template is too long (limit is \(maxPathComponentLength) characters)"
             }
             if comp == "." || comp == ".." {
-                return "Folder template cannot contain traversal components (. or ..)"
+                return "Folder template can't contain . or .."
             }
             if containsControl(comp) {
-                return "Folder template renders a control character into a folder name"
+                return "Folder template puts an invalid control character in a folder name"
             }
             if comp.hasPrefix(".") || comp.hasSuffix(".") || comp.hasPrefix(" ") || comp.hasSuffix(" ") {
-                return "Folder template renders a folder name starting/ending with a space or dot"
+                return "Folder template creates a folder name starting or ending with a space or dot"
             }
             if comp.contains("\\") {
-                return "Folder template renders a backslash into a folder name"
+                return "Folder template puts a backslash in a folder name"
             }
         }
         return nil

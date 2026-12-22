@@ -167,7 +167,7 @@ def _durability_html(result, att):
     if (failures and set(failures) <= set(getattr(result, "network_roots", {}))
             and not getattr(result, "flush_hard_roots", set())):
         return reasons[len("<br>"):]
-    return ('<span class="warn">DEGRADED — full flush-to-media failed on at least '
+    return ('<span class="warn">DEGRADED: full flush-to-media failed on at least '
             f'one file (plain fsync fallback){reasons}</span>')
 
 
@@ -316,7 +316,7 @@ def _plain_blocker(b):
                 "run, didn't finish, or didn't match.")
     if b.endswith("(--reverify-existing re-reads them)"):
         return ("Files from earlier offloads weren't re-read. Maximum verification "
-                "(Settings \u203a Transfers) reads them again.")
+                "(Settings > Transfers) reads them again.")
     if b == "source tree changed after the initial scan":
         return "The card changed while it was being copied. Offload it again before clearing it."
     if b.endswith(" source object(s) were not copied"):
@@ -504,7 +504,7 @@ def build_report(result, att, card_info, media_info, dataset=None, *, html=True)
                 if isinstance(item, dict))
             probe_note = '<span class="warn">R3D probe: REDline fallback'
             if fallback_reasons:
-                probe_note += f" — {_esc(fallback_reasons)}"
+                probe_note += f": {_esc(fallback_reasons)}"
             probe_note += "</span>"
         saved_as = sorted({os.path.basename(rel)
                            for rel in (getattr(f, "dest_names", None) or {}).values()})
@@ -570,9 +570,9 @@ def build_report(result, att, card_info, media_info, dataset=None, *, html=True)
                        if _belongs_to_card(m))
         shown = d[len("/Volumes/"):] if d.startswith("/Volumes/") else d
         manifest_bits.append(f"{shown}: " + (", ".join(names) if names else "NONE"))
-    manifest_footer = ("manifests sealed this job — "
+    manifest_footer = ("manifests written this job: "
                        + " · ".join(manifest_bits)) if manifest_bits else \
-        "manifests: NONE — not written (see errors)"
+        "manifests: NONE, not written (see errors)"
 
     # Match the summary to the scope of this offload.
     loose = getattr(card_info, "format_id", None) == "loose"
@@ -588,7 +588,7 @@ def build_report(result, att, card_info, media_info, dataset=None, *, html=True)
 
     doc = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <title>{_esc(result.label)} offload report</title><style>{_CSS}</style></head><body>
-<h1>{_esc(result.label)} — offload report
+<h1>{_esc(result.label)} offload report
  <span class="badge {vclass}">{verdict}</span></h1>
 <div class="sub">{sub_kind} · {now.strftime('%Y-%m-%d %H:%M %Z')}
  · {TOOL_NAME} {__version__}{seen}</div>
@@ -608,7 +608,7 @@ def build_report(result, att, card_info, media_info, dataset=None, *, html=True)
 <p>Incoming ASC MHL: {len(result.incoming.scopes)} roll(s), {len(result.incoming.expected)} file(s).{' Verification failed.' if result.incoming_failed else ''}</p>
 <table class="kv">
 <tr><td>Verification mode</td><td>{'full destination readback' if result.verify_mode == 'full'
- else '<span class="warn">FAST — size check only, DESTINATION NOT VERIFIED</span>'}</td></tr>
+ else '<span class="warn">FAST: size check only, DESTINATION NOT VERIFIED</span>'}</td></tr>
 <tr><td>Source read passes</td><td>{att['source_read_count']}
  {'(re-read consistent)' if att['source_reread_consistent'] is True else
    ('<span class="bad">(second read did not match the first; the card or reader may be failing)</span>'
@@ -616,11 +616,11 @@ def build_report(result, att, card_info, media_info, dataset=None, *, html=True)
     ('(second read of the card turned off in Settings)' if att.get('source_reread_requested') is False else ''))}</td></tr>
 <tr><td>Cache-bypass policy</td><td>{'F_NOCACHE succeeded on all destination writes and verify reads (data never entered the buffer cache)'
  if att['write_fd_nocache'] and att['verify_fd_nocache']
- else '<span class="warn">DEGRADED — F_NOCACHE failed on at least one descriptor; some verify reads may have been cache-served</span>'}</td></tr>
+ else '<span class="warn">DEGRADED: F_NOCACHE failed on at least one file; some verify reads may have come from macOS disk cache</span>'}</td></tr>
 <tr><td>Durability</td><td>{_durability_html(result, att)}</td></tr>
 <tr><td>Verified copies / physical devices</td><td>{_copies_devices_text(att)}{_share_note(result)}</td></tr>
 {'' if att['safe_to_wipe_source'] else '<tr><td>Why not safe to clear</td><td>' + '<br>'.join(_blocker_html(b.replace('SAFE TO WIPE needs', 'Clearing a card needs')) for b in att.get('safe_to_wipe_blockers', [])) + '</td></tr>'}
-<tr><td>Codec/media validation</td><td class="warn">NOT PERFORMED — copy integrity only</td></tr>
+<tr><td>Codec/media validation</td><td class="warn">NOT PERFORMED, copy integrity only</td></tr>
 </table>
 
 <h2>Destinations</h2>
@@ -642,7 +642,7 @@ def build_report(result, att, card_info, media_info, dataset=None, *, html=True)
  if result.warnings else ''}
 
 <div class="footer">Job {job_id} · {_esc(getpass.getuser())}@{_esc(socket.gethostname())}
- · {_esc(platform.platform())} · report generated AFTER verification settled
+ · {_esc(platform.platform())} · report written after verification finished
  · {_esc(manifest_footer)}</div>
 </body></html>"""
 
@@ -756,14 +756,14 @@ def _report_directory(folder, destination, result, protected):
     real = os.path.join(resolved, *reversed(missing))
     for root in (result.source, *result.destination_identities):
         if os.path.commonpath([real, root]) == root:
-            raise OSError("the report folder is inside the source or a sealed copy")
+            raise OSError("the report folder is inside the source or a destination copy")
 
     fd = _open_dir_nofollow(os.sep)
     try:
         parts = [p for p in resolved.split(os.sep) if p]
         for index, part in enumerate(parts + missing[::-1]):
             if _directory_id(os.fstat(fd)) in protected:
-                raise OSError("the report folder is inside the source or a sealed copy")
+                raise OSError("the report folder is inside the source or a destination copy")
             if index >= len(parts):
                 try:
                     os.mkdir(part, dir_fd=fd)
@@ -773,7 +773,7 @@ def _report_directory(folder, destination, result, protected):
             os.close(fd)
             fd = child
         if _directory_id(os.fstat(fd)) in protected:
-            raise OSError("the report folder is inside the source or a sealed copy")
+            raise OSError("the report folder is inside the source or a destination copy")
         _check_report_directory(folder, real, fd)
         yield fd, real
     finally:
@@ -1084,14 +1084,14 @@ def load_and_validate_receipt(filepath):
     except OSError as e:
         raise ValueError(f"Cannot inspect receipt file '{path_str}': {e}") from e
     if not stat.S_ISREG(named_before.st_mode):
-        raise ValueError(f"Receipt path is not a regular file: '{path_str}'")
+        raise ValueError(f"Receipt path is not a file: '{path_str}'")
 
     fd = -1
     try:
         fd = os.open(norm_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         opened_before = os.fstat(fd)
         if not stat.S_ISREG(opened_before.st_mode):
-            raise ValueError(f"Receipt path is not a regular file: '{path_str}'")
+            raise ValueError(f"Receipt path is not a file: '{path_str}'")
         if (named_before.st_dev, named_before.st_ino) != (opened_before.st_dev, opened_before.st_ino):
             raise ValueError(f"Receipt file changed while opening: '{path_str}'")
         if opened_before.st_size <= 0:
@@ -1151,9 +1151,9 @@ def build_wrap_report(receipts, title=None):
     5. Includes cards, reels, bytes, runtime, destinations, verification attestations, and a clip index.
     """
     if not receipts:
-        raise ValueError("Cannot build wrap report: receipts list is empty")
+        raise ValueError("Cannot build Wrap Report: no receipts were provided")
     if len(receipts) > MAX_RECEIPTS_PER_WRAP:
-        raise ValueError(f"Too many receipts for wrap report ({len(receipts)} > {MAX_RECEIPTS_PER_WRAP})")
+        raise ValueError(f"Too many receipts for Wrap Report ({len(receipts)} > {MAX_RECEIPTS_PER_WRAP})")
 
     total_files_in_wrap = sum(len(r.get("files", [])) for r in receipts)
     if total_files_in_wrap > MAX_TOTAL_FILES_PER_WRAP:

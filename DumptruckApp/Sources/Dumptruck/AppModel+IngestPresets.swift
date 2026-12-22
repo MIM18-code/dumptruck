@@ -37,7 +37,7 @@ extension AppModel {
         refreshVolumes()
         let anchors = destinationAnchorsWithoutExtraFolders
         guard !anchors.isEmpty else {
-            return "Add at least one destination before saving an ingest preset."
+            return "Add at least one destination before saving a preset."
         }
         if let error = validatePresetEndpoints(destinationAnchors: anchors,
                                                mirroredFolder: destinationFolderRelativePath) {
@@ -237,7 +237,7 @@ extension AppModel {
     @discardableResult
     func applyIngestPreset(id: UUID) -> String? {
         guard let preset = ingestPresetStore.preset(id: id) else {
-            let error = "That ingest preset no longer exists."
+            let error = "That preset no longer exists."
             lastSetupError = error
             return error
         }
@@ -250,7 +250,7 @@ extension AppModel {
     func applyLastIngestDestinations() -> String? {
         refreshVolumes()
         guard let remembered = ingestPresetStore.lastDestinations else {
-            let error = "There is no remembered destination set yet."
+            let error = "No previous destinations are saved yet."
             lastSetupError = error
             return error
         }

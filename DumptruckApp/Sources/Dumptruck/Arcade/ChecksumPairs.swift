@@ -23,6 +23,137 @@ private struct CardShake: GeometryEffect {
     }
 }
 
+// MARK: - Card art
+
+/// The card back: ink, an amber inset rule, fine stripes and a blank
+/// checksum plate. Shared with the menu thumbnail.
+enum ChecksumCardBack {
+    static func paint(_ ctx: GraphicsContext, in r: CGRect) {
+        let shape = Path(roundedRect: r, cornerRadius: min(8, r.width * 0.1))
+        ctx.fill(shape, with: .color(ArcadeInk.ink))
+        var c = ctx
+        c.clip(to: shape)
+        var stripes = Path()
+        var x = r.minX - r.height
+        while x < r.maxX {
+            stripes.move(to: CGPoint(x: x, y: r.maxY)); stripes.addLine(to: CGPoint(x: x + r.height, y: r.minY))
+            x += 6
+        }
+        c.stroke(stripes, with: .color(Color.white.opacity(0.05)), lineWidth: 1.5)
+        let inset = r.insetBy(dx: r.width * 0.08, dy: r.height * 0.08)
+        ctx.stroke(Path(roundedRect: inset, cornerRadius: min(5, r.width * 0.06)),
+                   with: .color(ArcadeInk.amber.opacity(0.8)), lineWidth: 1.2)
+        let plate = CGRect(x: r.midX - r.width * 0.28, y: r.midY - r.height * 0.12, width: r.width * 0.56, height: r.height * 0.24)
+        ctx.fill(Path(roundedRect: plate, cornerRadius: 3), with: .color(ArcadeInk.cream))
+        let dot = max(2, plate.height * 0.18)
+        for i in 0..<4 {
+            let cx = plate.minX + plate.width * (0.2 + 0.2 * CGFloat(i))
+            ctx.fill(Path(ellipseIn: CGRect(x: cx - dot / 2, y: plate.midY - dot / 2, width: dot, height: dot)),
+                     with: .color(ArcadeInk.ink.opacity(0.7)))
+        }
+    }
+}
+
+/// A card face: a colored band with the kind's name, the drawn piece, and
+/// the short checksum. Matched cards gain a check badge, not just a tint.
+private struct ChecksumFace: View {
+    let kind: Int
+    let hex: String
+    let matched: Bool
+
+    var body: some View {
+        Canvas { ctx, size in
+            let r = CGRect(origin: .zero, size: size)
+            let shape = Path(roundedRect: r, cornerRadius: 8)
+            ctx.fill(shape, with: .color(ArcadeInk.cream))
+            let tint = Self.color(kind)
+            let band = CGRect(x: 0, y: 0, width: size.width, height: max(14, size.height * 0.2))
+            var c = ctx
+            c.clip(to: shape)
+            c.fill(Path(band), with: .color(tint))
+            ctx.draw(Text(ChecksumPairsView.kinds[kind].label.uppercased())
+                        .font(.system(size: max(8, band.height * 0.55), weight: .heavy, design: .rounded))
+                        .foregroundColor(ArcadeInk.cream),
+                     at: CGPoint(x: band.midX, y: band.midY))
+            let icon = min(size.width * 0.42, size.height * 0.42)
+            Self.icon(ctx, kind, at: CGPoint(x: r.midX, y: band.maxY + (size.height - band.maxY) * 0.42), size: icon)
+            ctx.draw(Text(hex).font(.system(size: max(8, size.height * 0.13), weight: .semibold, design: .monospaced))
+                        .foregroundColor(ArcadeInk.ink.opacity(0.75)),
+                     at: CGPoint(x: r.midX, y: r.maxY - size.height * 0.12))
+            if matched {
+                let d = max(12, size.height * 0.2)
+                let badge = CGRect(x: r.maxX - d - 4, y: band.maxY + 4, width: d, height: d)
+                ctx.fill(Path(ellipseIn: badge), with: .color(ArcadeInk.proxy))
+                var check = Path()
+                check.move(to: CGPoint(x: badge.minX + d * 0.27, y: badge.midY))
+                check.addLine(to: CGPoint(x: badge.minX + d * 0.45, y: badge.maxY - d * 0.28))
+                check.addLine(to: CGPoint(x: badge.maxX - d * 0.25, y: badge.minY + d * 0.3))
+                ctx.stroke(check, with: .color(ArcadeInk.cream), style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
+            }
+            ctx.stroke(shape, with: .color(ArcadeInk.ink.opacity(0.85)), lineWidth: 1.2)
+        }
+    }
+
+    static func color(_ kind: Int) -> Color {
+        switch kind {
+        case 0: return ArcadeInk.video
+        case 1: return ArcadeInk.audio
+        case 2: return ArcadeInk.still
+        case 3: return Color(red: 0.55, green: 0.40, blue: 0.24)
+        case 4: return ArcadeInk.ink
+        case 5: return ArcadeInk.amberLo
+        case 6: return ArcadeInk.proxy
+        default: return Color(red: 0.62, green: 0.26, blue: 0.42)
+        }
+    }
+
+    static func icon(_ ctx: GraphicsContext, _ kind: Int, at c: CGPoint, size s: CGFloat) {
+        switch kind {
+        case 0: ArcadeArt.videoClip(ctx, at: c, size: s)
+        case 1: ArcadeArt.audioClip(ctx, at: c, size: s)
+        case 2: ArcadeArt.stillFrame(ctx, at: c, size: s)
+        case 3:
+            // Sidecar: a page with a folded corner and text lines.
+            let r = CGRect(x: c.x - s * 0.34, y: c.y - s * 0.44, width: s * 0.68, height: s * 0.88)
+            var page = Path()
+            page.move(to: CGPoint(x: r.minX, y: r.minY)); page.addLine(to: CGPoint(x: r.maxX - s * 0.2, y: r.minY))
+            page.addLine(to: CGPoint(x: r.maxX, y: r.minY + s * 0.2)); page.addLine(to: CGPoint(x: r.maxX, y: r.maxY))
+            page.addLine(to: CGPoint(x: r.minX, y: r.maxY)); page.closeSubpath()
+            ctx.inked(page, Color.white, line: max(1, s * 0.05))
+            for i in 0..<4 {
+                ctx.fill(Path(CGRect(x: r.minX + s * 0.1, y: r.minY + s * (0.3 + 0.13 * CGFloat(i)),
+                                     width: r.width * (i == 3 ? 0.45 : 0.7), height: max(1, s * 0.05))),
+                         with: .color(color(3)))
+            }
+        case 4:
+            // Camera: body, viewfinder hump, lens.
+            let body = CGRect(x: c.x - s * 0.46, y: c.y - s * 0.24, width: s * 0.92, height: s * 0.56)
+            ctx.inked(Path(roundedRect: CGRect(x: c.x - s * 0.2, y: body.minY - s * 0.14, width: s * 0.3, height: s * 0.18),
+                           cornerRadius: s * 0.04), ArcadeInk.tyre, line: max(1, s * 0.05))
+            ctx.inked(Path(roundedRect: body, cornerRadius: s * 0.1), ArcadeInk.tyre, line: max(1, s * 0.05))
+            let lens = s * 0.36
+            ctx.inked(Path(ellipseIn: CGRect(x: c.x - lens / 2, y: body.midY - lens / 2, width: lens, height: lens)),
+                      ArcadeInk.cream, line: max(1, s * 0.05))
+            ctx.fill(Path(ellipseIn: CGRect(x: c.x - lens * 0.25, y: body.midY - lens * 0.25, width: lens * 0.5, height: lens * 0.5)),
+                     with: .color(ArcadeInk.audio))
+        case 5: ArcadeArt.sdCard(ctx, at: c, size: s)
+        case 6: ArcadeArt.driveBrick(ctx, at: c, size: s)
+        default:
+            // Lock: shackle and body with a keyhole.
+            var shackle = Path()
+            shackle.addArc(center: CGPoint(x: c.x, y: c.y - s * 0.08), radius: s * 0.2,
+                           startAngle: .degrees(180), endAngle: .degrees(0), clockwise: false)
+            ctx.stroke(shackle, with: .color(ArcadeInk.ink), style: StrokeStyle(lineWidth: max(1.5, s * 0.1), lineCap: .round))
+            let body = CGRect(x: c.x - s * 0.32, y: c.y - s * 0.08, width: s * 0.64, height: s * 0.5)
+            ctx.inked(Path(roundedRect: body, cornerRadius: s * 0.08), color(7), line: max(1, s * 0.05))
+            ctx.fill(Path(ellipseIn: CGRect(x: c.x - s * 0.06, y: body.minY + s * 0.12, width: s * 0.12, height: s * 0.12)),
+                     with: .color(ArcadeInk.cream))
+            ctx.fill(Path(CGRect(x: c.x - s * 0.025, y: body.minY + s * 0.2, width: s * 0.05, height: s * 0.14)),
+                     with: .color(ArcadeInk.cream))
+        }
+    }
+}
+
 // MARK: - View
 
 struct ChecksumPairsView: View {
@@ -33,7 +164,7 @@ struct ChecksumPairsView: View {
     /// while the pause overlay covers the yard.
     let paused: Bool
 
-    fileprivate static let kinds: [(symbol: String, label: String)] = [
+    static let kinds: [(symbol: String, label: String)] = [
         ("film", "film"),
         ("waveform", "audio"),
         ("photo", "still"),
@@ -86,10 +217,6 @@ struct ChecksumPairsView: View {
 
     @FocusState private var focused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// No macOS semantic style lands on 20 pt (.title3 is 15, .title2 17), so
-    /// this is the one metric that needs scaling by hand; every other size in
-    /// the file is a semantic font that follows the operator's Text Size.
-    @ScaledMetric(relativeTo: .body) private var symbolSize: CGFloat = 20
 
     private var won: Bool { matchedPairs == Self.pairCount }
 
@@ -116,7 +243,7 @@ struct ChecksumPairsView: View {
         }
         .padding(14)
         .frame(minWidth: 460, minHeight: 360)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(ArcadeInk.ground)
         .focusable()
         .focused($focused)
         // Arrows repeat while held (matching GravelDrop). Space/return
@@ -177,44 +304,19 @@ struct ChecksumPairsView: View {
     // MARK: Chrome
 
     private var header: some View {
-        HStack(spacing: 8) {
-            if let logo = Self.logoImage {
-                Image(nsImage: logo)
-                    .resizable().scaledToFit()
-                    .frame(width: 22, height: 22)
-                    .opacity(0.85)
-            }
-            Text("Checksum Pairs")
-                .font(Typo.safety)
+        HStack(spacing: 18) {
+            ArcadeStat(label: "Moves", value: "\(moves)", tint: Semantics.runningText)
+            ArcadeStat(label: "Pairs", value: "\(matchedPairs)/\(Self.pairCount)",
+                       spoken: "\(matchedPairs) of \(Self.pairCount)")
             Spacer()
-            // Text tokens, not vibrants: the pill's bold digits sat at ~1.7:1
-            // on their own wash with Color.green (Opus verification) — same
-            // conversion the other two games' HUDs got in the color pass.
-            scorePill("moves", "\(moves)", Semantics.runningText)
-            scorePill("best", bestMoves > 0 ? "\(bestMoves)" : "—", Semantics.successText)
+            ArcadeStat(label: "Best", value: bestMoves > 0 ? "\(bestMoves) moves" : "–", tint: .secondary)
         }
-    }
-
-    private func scorePill(_ title: String, _ value: String, _ tint: Color) -> some View {
-        HStack(spacing: 4) {
-            Text(title.uppercased())
-                .font(Typo.hint.weight(.semibold))
-                .foregroundStyle(.secondary)
-            // Monospaced so a live counter does not jitter as digits change
-            // (same idiom as SettingsView's `.caption.monospaced()`).
-            Text(value)
-                .font(Typo.evidence.weight(.bold).monospaced())
-                .foregroundStyle(tint)
-        }
-        .padding(.horizontal, 8).padding(.vertical, 3)
-        .background(RoundedRectangle(cornerRadius: 6).fill(tint.opacity(0.10)))
     }
 
     private var footer: some View {
         HStack(spacing: 6) {
-            Text("arrows move · space flips · fewer moves is better")
-                .font(Typo.hint)
-                .foregroundStyle(.secondary)
+            ArcadeKeyHint(keys: ["←", "→", "↑", "↓"], text: "move")
+            ArcadeKeyHint(keys: ["Space"], text: "flip. Fewer moves is better.")
             Spacer()
             Button("New Deal") { deal() }
                 .buttonStyle(HoverHighlightButtonStyle())
@@ -262,25 +364,13 @@ struct ChecksumPairsView: View {
     }
 
     private var winOverlay: some View {
-        VStack(spacing: 8) {
-            Text("all pairs matched")
-                .font(.headline)
-                .foregroundStyle(Semantics.successText)
-                .accessibilityAddTraits(.isHeader)
-            Text("\(moves) moves\(isNewBest ? " · new best" : "")")
-                .font(Typo.evidence.monospaced())
-                .foregroundStyle(.secondary)
-            Text("\(grade) · \(Self.timeText(solveSeconds))")
-                .font(Typo.hint)
-                .foregroundStyle(.secondary)
-            Button("Restart") { deal() }
-                .buttonStyle(.borderedProminent)
-                .tint(Semantics.destination)
-                .controlSize(.small)
-        }
-        .padding(18)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Semantics.success.opacity(0.45), lineWidth: 1))
+        ArcadeResultPanel(title: "All pairs matched",
+                          score: "\(moves) moves",
+                          detail: "\(grade), \(Self.timeText(solveSeconds))",
+                          newBest: isNewBest,
+                          previousBest: nil,
+                          playAgainLabel: "New Deal",
+                          restart: deal)
     }
 
     /// Tiers are set off realistic play, not the theoretical floor: a run that
@@ -289,7 +379,7 @@ struct ChecksumPairsView: View {
     private var grade: String {
         if moves <= Self.pairCount * 3 / 2 { return "sharp" }
         if moves <= Self.pairCount * 2 { return "solid" }
-        return "keep practising"
+        return "keep practicing"
     }
 
     // MARK: Card
@@ -309,28 +399,19 @@ struct ChecksumPairsView: View {
         // side has any rendered width.
         let swapAnim: Animation? = reduceMotion ? nil : Animation.linear(duration: 0.01).delay(0.14)
         ZStack {
-            RoundedRectangle(cornerRadius: 8)
-                .fill(showFace ? Color(nsColor: .controlBackgroundColor) : Semantics.source.opacity(0.16))
-            VStack(spacing: 3) {                                  // face
-                Image(systemName: kind.symbol)
-                    .font(.system(size: symbolSize, weight: .regular))
-                    .foregroundStyle(card.matched ? Semantics.success : Semantics.destination)
-                Text(card.hex)
-                    .font(Typo.hint.weight(.medium).monospaced())
-                    .foregroundStyle(.secondary)
+            ChecksumFace(kind: card.kind, hex: card.hex, matched: card.matched)   // face
+                .opacity(showFace ? 1 : 0)
+                .animation(swapAnim, value: showFace)
+            Canvas { ctx, size in                                 // back
+                ChecksumCardBack.paint(ctx, in: CGRect(origin: .zero, size: size))
             }
-            .opacity(showFace ? 1 : 0)
-            .animation(swapAnim, value: showFace)
-            Image(systemName: "questionmark")                     // back
-                .font(.headline.weight(.bold))
-                .foregroundStyle(Semantics.source.opacity(0.55))
                 .rotation3DEffect(.degrees(reduceMotion ? 0 : 180), axis: (x: 0, y: 1, z: 0))
                 .opacity(showFace ? 0 : 1)
                 .animation(swapAnim, value: showFace)
         }
         .overlay(
             RoundedRectangle(cornerRadius: 8)
-                .stroke(borderColor(card, isCursor: isCursor), lineWidth: isCursor ? 2 : 1)
+                .stroke(borderColor(card, isCursor: isCursor), lineWidth: isCursor ? 3 : 1)
         )
         .shadow(color: card.matched ? Semantics.success.opacity(glowing ? 0.75 : 0.35) : .clear,
                 radius: card.matched ? (glowing ? 10 : 4) : 0)
@@ -367,7 +448,7 @@ struct ChecksumPairsView: View {
     }
 
     private func borderColor(_ card: PairCard, isCursor: Bool) -> Color {
-        if isCursor { return Semantics.runningText }
+        if isCursor { return ArcadeInk.amber }
         if card.matched { return Semantics.success.opacity(0.8) }
         return Color.primary.opacity(0.10)
     }
@@ -618,8 +699,4 @@ struct ChecksumPairsView: View {
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 
-    private static let logoImage: NSImage? = {
-        guard let url = Bundle.main.url(forResource: "logo", withExtension: "png") else { return nil }
-        return NSImage(contentsOf: url)
-    }()
 }

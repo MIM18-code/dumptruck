@@ -22,12 +22,12 @@ struct SourcesRail: View {
                 railHeader
                 Divider()
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 0) {
                         SetupRefusalLine(place: .sourcesRail)
                         stagedSection
                         runningSection
                     }
-                    .padding(10)
+                    .padding(.horizontal, 14)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 Spacer(minLength: 0)
@@ -62,11 +62,10 @@ struct SourcesRail: View {
     // labels framing (often) two rows (2026-08-26 facelift, Victor's "busy").
     private var railHeader: some View {
         Text("Sources")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(Semantics.sourceText)
+            .font(.headline)
             .accessibilityAddTraits(.isHeader)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 12).padding(.vertical, 8)
+            .padding(.horizontal, 14).padding(.vertical, 9)
     }
 
     @ViewBuilder
@@ -83,68 +82,54 @@ struct SourcesRail: View {
         let unique = Array(NSOrderedSet(array: runningSources)) as? [String] ?? []
         if !unique.isEmpty {
             RailSectionHeader(title: "Running")
+                .padding(.top, 12)
             ForEach(unique, id: \.self) { path in
                 RunningRailRow(path: path, forceEjectTarget: $forceEjectTarget)
             }
         }
     }
 
+    /// One row, the same height as the destination rail's. "Source" is the
+    /// rail's own title, so the buttons only name what they add.
     private var railFooter: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Button {
-                    model.anchoringSetupRefusal(at: .sourcesRail) { model.chooseFolder(as: "source") }
-                } label: {
-                    Label("Choose Source Folder…", systemImage: "folder.badge.plus")
-                        .labelStyle(RailFooterLabelStyle())
-                }
-                .buttonStyle(HoverHighlightButtonStyle())
+        HStack(spacing: 6) {
+            Button {
+                model.anchoringSetupRefusal(at: .sourcesRail) { model.chooseFolder(as: "source") }
+            } label: { Text("Folder…") }
                 .help("Copy from any folder, not just a whole card. Useful "
                       + "when a drive holds several shoots and only one needs "
                       + "offloading. (\u{2318}O)")
-                Spacer()
-            }
-            HStack {
-                Button {
-                    model.anchoringSetupRefusal(at: .sourcesRail) { model.chooseSourceFiles() }
-                } label: {
-                    Label("Choose Source Files…", systemImage: "doc.badge.plus")
-                        .labelStyle(RailFooterLabelStyle())
-                }
-                .buttonStyle(HoverHighlightButtonStyle())
+                .accessibilityLabel("Choose Source Folder")
+            Button {
+                model.anchoringSetupRefusal(at: .sourcesRail) { model.chooseSourceFiles() }
+            } label: { Text("Files…") }
                 .help("Copy only the clips you pick. Files on a drive copy "
                       + "straight from it; you can also drag them here from Finder. (\u{2325}\u{2318}O)")
-                Spacer()
-            }
-            HStack {
-                Button {
-                    model.anchoringSetupRefusal(at: .sourcesRail) { model.chooseBatchSources() }
-                } label: {
-                    Label("Batch Sources…", systemImage: "square.stack.3d.up")
-                        .labelStyle(RailFooterLabelStyle())
-                }
-                .buttonStyle(HoverHighlightButtonStyle())
+                .accessibilityLabel("Choose Source Files")
+            Button {
+                model.anchoringSetupRefusal(at: .sourcesRail) { model.chooseBatchSources() }
+            } label: { Text("Batch…") }
                 .help("Queue several cards or folders in one pass, one job "
                       + "per card against the same drives. Built for end-of-day card piles. (\u{21E7}\u{2318}B)")
-                Spacer()
-            }
+                .accessibilityLabel("Batch Sources")
+            Spacer(minLength: 0)
         }
+        .controlSize(.small)
         // No fill of its own: the footer sits on the rail's recess. A .bar
         // fill here drew a white slab under a grey rail in light mode.
-        .padding(.horizontal, 12).padding(.vertical, 8)
+        .padding(.horizontal, 14).padding(.vertical, 9)
     }
 }
 
-/// Rail footer actions: caption text behind an icon column of one width.
-/// Symbols differ in width, and the three labels started at three
-/// different x positions (2026-11-11).
-struct RailFooterLabelStyle: LabelStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 6) {
-            configuration.icon.frame(width: 18, alignment: .center)
-            configuration.title
-        }
-        .font(.caption)
+/// A thing on a rail: a row with a rule under it, not a card. The rail is
+/// already the container.
+struct RailRowStyle: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .bottom) { Divider() }
+            .contentShape(Rectangle())
     }
 }
 
@@ -173,9 +158,8 @@ private struct StagedSources: View {
             // otherwise it waits on the Connected shelf.
             RailDropSlot(title: autoSourceOnMount ? "Insert a card" : "Drag a card here",
                          subtitle: autoSourceOnMount
-                             ? "or drop a folder here"
-                             : "from Connected, or drop a folder from Finder",
-                         tint: Semantics.source)
+                             ? "Or drop a folder here."
+                             : "From the list of available drives, or from Finder.")
         }
     }
 }
@@ -190,10 +174,9 @@ private struct BatchRailSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("Batch · \(staging.candidates.count) \(staging.candidates.count == 1 ? "card" : "cards")",
-                  systemImage: "square.stack.3d.up.fill")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Semantics.sourceText)
+            Text("Batch of \(staging.candidates.count) \(staging.candidates.count == 1 ? "card" : "cards")")
+                .font(Typo.safety)
+                .foregroundStyle(.secondary)
             ForEach(staging.candidates) { candidate in
                 BatchRailRow(candidate: candidate) {
                     let removedPath = candidate.path
@@ -210,19 +193,13 @@ private struct BatchRailSection: View {
             Button {
                 model.openBatchWindow()
             } label: {
-                Label("Review Batch…",
-                      systemImage: "square.stack.3d.up")
-                    .font(.caption.weight(.medium))
-                    .frame(maxWidth: .infinity)
+                Text("Review Batch…")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
             .help("Check or change the card names. Start Offload copies every Ready card either way")
         }
-        .padding(8)
-        .background(.background.secondary, in: .rect(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8)
-            .strokeBorder(Semantics.source.opacity(0.35)))
+        .modifier(RailRowStyle())
     }
 }
 
@@ -248,7 +225,7 @@ private struct BatchRailRow: View {
                     Image(systemName: "minus.circle")
                 }
                 .buttonStyle(HoverHighlightButtonStyle())
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
                 .help("Remove from the batch")
                 .accessibilityLabel("Remove \(candidate.displayName) from the batch")
             }
@@ -346,7 +323,7 @@ struct SourceCard: View {
                 // Volume names are names, not identifiers: system face.
                 // Mono stays reserved for paths, hashes, and byte counts.
                 Text(model.endpointDisplayName(path))
-                    .font(.callout.weight(.medium))
+                    .font(.body.weight(.medium))
                     .lineLimit(1).truncationMode(.middle)
                     .help(model.endpointDisplayName(path) + "\n" + path)
                 Spacer()
@@ -364,7 +341,7 @@ struct SourceCard: View {
                     }
                     .menuStyle(.button)
                     .buttonStyle(HoverHighlightButtonStyle())
-                    .menuIndicator(.hidden)
+                    .menuIndicator(.visible)
                     .fixedSize()
                     .foregroundStyle(Semantics.sourceText)
                     .help("Choose specific files or a folder inside \(sourceMenuTargetName)")
@@ -377,7 +354,7 @@ struct SourceCard: View {
                     RailMotion.run(reduceMotion: reduceMotion) { model.clearSource() }
                 } label: { Image(systemName: "minus.circle") }
                     .buttonStyle(HoverHighlightButtonStyle())
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .help("Remove from this job")
                     .accessibilityLabel("Remove source from this job")
             }
@@ -389,22 +366,29 @@ struct SourceCard: View {
             }
             // Whole-card sources only: a folder pick would show the card's
             // used bytes beside its own much smaller size.
-            if let vol = volume, path == vol.path, let total = vol.totalBytes, let free = vol.freeBytes {
-                FullnessGauge(free: free, total: total)
-            }
             if model.inspecting {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
                     Text("Reading card…").font(Typo.evidence).foregroundStyle(.secondary)
                 }
             } else if let ins = model.inspection {
-                // A pick's title already says what it is.
-                Text(LooseSourceStaging.displayName(for: path) == nil
-                     ? "\(ins.formatName) · \(fileCount(ins.files)) · \(bytesString(ins.bytes))"
-                     : "\(fileCount(ins.files)) · \(bytesString(ins.bytes))")
-                    .font(Typo.evidence)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                // The count and size are on the bench. The rail adds the
+                // camera, for a card that has one.
+                if LooseSourceStaging.displayName(for: path) == nil, let camera = ins.cameraName {
+                    Text(camera)
+                        .font(Typo.evidence)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            if let vol = volume, path == vol.path, let total = vol.totalBytes, let free = vol.freeBytes {
+                FullnessGauge(free: free, total: total)
+            }
+            // The roll this card was offloaded as, when the volume is called
+            // something else: two cards can both mount as UNTITLED.
+            if let roll = (runningJob ?? echoJob ?? withdrawnJob)?.label,
+               roll != model.endpointDisplayName(path) {
+                RollTape(name: roll, size: .small)
             }
             if let job = runningJob {
                 // The staged card keeps its slot while its job runs, so the
@@ -418,10 +402,10 @@ struct SourceCard: View {
                     } else {
                         ProgressView().controlSize(.mini)
                     }
-                    Text(runningJobLine(job))
+                    Text(job.phase == .queued ? "Queued" : job.activityText)
                         .font(Typo.evidence)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(Typo.factInk)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(runningJobLine(job))
@@ -430,25 +414,22 @@ struct SourceCard: View {
                 // ΔE00 3.37 apart under deuteranopia (2026-08-28 color
                 // audit). Same symbols as VerdictBadge so the vocabulary
                 // stays one vocabulary.
-                Label(echo, systemImage: echoSymbol)
+                Label(echo.prefix(1).uppercased() + echo.dropFirst(), systemImage: echoSymbol)
                     .font(Typo.safety)
                     .foregroundStyle(echoColor)
             } else if !model.sourceMutationMonitoringActive {
-                Label("live source monitoring unavailable, eject stays locked",
+                Label("Can't watch the card for changes. Eject stays locked.",
                       systemImage: "exclamationmark.triangle.fill")
                     .font(Typo.safety)
                     .foregroundStyle(Semantics.dangerText)
             } else if model.sourceChangedSinceVerification {
-                Label("source changed, verify again before removing",
+                Label("Source changed. Verify again before removing.",
                       systemImage: "exclamationmark.triangle.fill")
                     .font(Typo.safety)
                     .foregroundStyle(Semantics.warningText)
             }
         }
-        .padding(8)
-        .background(.background.secondary, in: .rect(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8)
-            .strokeBorder(Semantics.source.opacity(0.35)))
+        .modifier(RailRowStyle())
         .ejectGlide(isEjecting: volume.map {
             model.ejectingVolumePaths.contains($0.path)
         } ?? false)
@@ -566,7 +547,7 @@ struct RunningRailRow: View {
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 1) {
                 Text(model.endpointDisplayName(path))
-                    .font(.caption)
+                    .font(Typo.safetyBody)
                     .lineLimit(1).truncationMode(.middle)
                     .help(model.endpointDisplayName(path) + "\n" + path)
                 if let job = runningJob {
@@ -587,38 +568,31 @@ struct RunningRailRow: View {
 }
 
 /// One phrase for a card's live job, shared by the staged slot and the
-/// Running rows so both rails speak the same way: "queued · A001" while it
-/// waits, "in job A001 · copying + verifying" once the engine is up.
+/// Running rows so both rails speak the same way: "Queued as A001" while it
+/// waits, "A001: copying and checking" once the engine is up.
 func runningJobLine(_ job: Job) -> String {
     job.phase == .queued
-        ? "queued · \(job.label)"
-        : "in job \(job.label) · \(job.activityText.lowercased())"
+        ? "Queued as \(job.label)"
+        : "\(job.label): \(job.activityText.lowercased())"
 }
 
-/// Empty-rail drop slot: the invitation IS the affordance — a dashed outline
-/// where the endpoint will land, instead of a header shouting over an empty
-/// list (2026-08-26 facelift). The rail itself remains the drop target;
-/// unassigned hardware also waits on the center ConnectedShelf.
+/// What an empty rail says. The whole rail is the drop target and lights up
+/// while something is dragged over it, so the resting state is only words.
 struct RailDropSlot: View {
     let title: String
     let subtitle: String
-    let tint: Color
 
     var body: some View {
-        VStack(spacing: 3) {
+        VStack(alignment: .leading, spacing: 3) {
             Text(title)
-                .font(.callout)
-                .foregroundStyle(.secondary)
+                .font(.body.weight(.medium))
             Text(subtitle)
                 .font(Typo.safetyBody)
                 .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 22).padding(.horizontal, 8)
-        .overlay(RoundedRectangle(cornerRadius: 8)
-            .strokeBorder(tint.opacity(0.35),
-                          style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 12)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(title). \(subtitle)")
     }
@@ -631,13 +605,12 @@ struct RailSectionHeader: View {
     var body: some View {
         HStack {
             Text(title)
-                .font(.caption2.weight(.semibold))
+                .font(Typo.safety)
                 .foregroundStyle(.secondary)
                 .accessibilityAddTraits(.isHeader)
             Spacer()
             if let trailing { trailing }
         }
-        .padding(.top, 4)
     }
 }
 

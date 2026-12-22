@@ -406,6 +406,13 @@ static func requireThrows(_ body: () throws -> Void, _ message: String) {
 
         let jobs = [jobSafe, jobFailed]
 
+        let older = ISO8601DateFormatter().string(from: now.addingTimeInterval(-3600))
+        let byTime = JobHistoryFilterEngine.filterAndSort(jobs: jobs, query: older)
+        let records = jobs.map { JobJournalRecord(job: $0, plan: nil) }
+        let savedByTime = JobHistoryFilterEngine.filterAndSort(records: records, query: older)
+        require(byTime.map(\.id) == [jobFailed.id] && savedByTime.map(\.id) == [jobFailed.id],
+                "search must format each job's own time in live and saved history")
+
         // 1. Search by label
         let searchLabel = JobHistoryFilterEngine.filterAndSort(jobs: jobs, query: "A001")
         require(searchLabel.count == 1 && searchLabel[0].label == "A001_CARD", "Search by label failed")

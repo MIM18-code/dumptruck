@@ -31,6 +31,7 @@ cp -R "$RUNTIME" "$ENGINE"
 mv "$ENGINE/MANIFEST.json" "$ENGINE/legal/BUILD_INPUT_MANIFEST.json"
 mkdir "$ENGINE/dumptruck"
 cp dumptruck/*.py "$ENGINE/dumptruck/"
+cp DumptruckApp/.build/release/prores-check "$ENGINE/.venv/bin/prores-check"
 # The ARRI runtime joins the public candidate only after ARRI approves the
 # Licensed Product (Partner Program agreement, section 3.3). Before that,
 # DUMPTRUCK_ARRI_TEST=1 builds the prototype ARRI tests (section 3.2): the
@@ -68,7 +69,7 @@ if [ -d "$ENGINE/tools/vendor/arri" ]; then
         sign_if_no_vendor_signature "$lib"
     done
 fi
-for executable in "$ENGINE/.venv/bin/ffmpeg" "$ENGINE/.venv/bin/ffprobe"; do
+for executable in "$ENGINE/.venv/bin/ffmpeg" "$ENGINE/.venv/bin/ffprobe" "$ENGINE/.venv/bin/prores-check"; do
     if [ -f "$executable" ]; then sign_code "$executable"; fi
 done
 for helper in r3d-probe braw-probe arri-probe; do

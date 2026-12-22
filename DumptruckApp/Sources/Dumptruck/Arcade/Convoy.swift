@@ -41,7 +41,7 @@ enum ConvoyTuning {
     /// orientation by Joshua's field call (2026-08-26): the truck reads as
     /// travelling RIGHT and hazards enter from the right — an earlier pass
     /// reversed the world to match the left-facing logo art, and it read
-    /// backwards. The sprite is mirrored instead (ConvoyTruckSprite).
+    /// backwards. The sprite is mirrored instead (drawField).
     /// (Original note: the mascot art faces
     /// left (TruckAnimations.swift: "The truck faces left, so everything
     /// trails to the right"), so it drives leftward and the runway is the
@@ -89,6 +89,18 @@ enum ConvoyTuning {
     /// already halfway down the runway.
     static let firstGapSeconds: CGFloat = 1.6
 
+    /// From this distance some spawns are two cones close together. The pair
+    /// spans 0.48 s of travel: a tap stays above cone height for ~0.42 s and
+    /// a held jump for ~0.62 s, so only a held jump clears it. Before this,
+    /// holding the key never mattered.
+    static let pairFromMeters = 200
+    static let pairChance: Double = 0.3
+    static let pairSpanSeconds: CGFloat = 0.48
+    /// Centre-to-centre spacing of a pair at `speed`.
+    static func pairSpacing(speed: CGFloat) -> CGFloat {
+        max(40, pairSpanSeconds * speed - 2 * hitHalfWidth - 22)
+    }
+
     // logo.png is a 1024^2 PNG whose ink occupies x 0.0771-0.9219, y 0.241-0.757
     // (alpha bbox; the ground line agrees with TruckAnimations' TG.ground = 0.757).
     // `.fit` of that square into 72x48 draws 48x48, so the tyres sit 36.3 pt down
@@ -98,36 +110,6 @@ enum ConvoyTuning {
     static let tyreInset: CGFloat = ConvoyTuning.spriteSide * 0.757        // 36.3 from frame top
     static let apex: CGFloat = ConvoyTuning.jumpVelocity * ConvoyTuning.jumpVelocity
         / (2 * ConvoyTuning.gravity)                                       // 132.3
-}
-
-// MARK: - Sprite
-
-private struct ConvoyTruckSprite: View {
-    static let image: NSImage? = {
-        guard let url = Bundle.main.url(forResource: "logo", withExtension: "png") else { return nil }
-        return NSImage(contentsOf: url)
-    }()
-
-    var body: some View {
-        Group {
-            if let img = ConvoyTruckSprite.image {
-                Image(nsImage: img)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-            } else {
-                Image(systemName: "truck.box.fill")
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .foregroundStyle(Semantics.destination)
-            }
-        }
-        // Mirrored: the logo art faces left, but Convoy runs the classic
-        // runner direction (truck travels right). Flip the ART, never the
-        // world — a right-to-left world read backwards (Joshua, 2026-08-26).
-        .scaleEffect(x: -1, y: 1)
-        .frame(width: ConvoyTuning.truckWidth, height: ConvoyTuning.truckHeight)
-    }
 }
 
 // MARK: - Primary view
@@ -202,17 +184,24 @@ struct ConvoyView: View {
                 .overlay {
                     if phase == .ready {
                         ArcadeStartPanel(title: "Convoy",
-                                         goal: "Jump over the cones and potholes.",
-                                         controls: "Tap Space for a short hop. Hold it to jump higher.",
+                                         goal: "Drive the truck to set and jump cones and potholes. After 200 m, hold to clear double cones.",
+                                         controls: [ArcadeKeyHint(keys: ["Space"], text: "tap for a hop, hold to jump higher"),
+                                                    ArcadeKeyHint(keys: ["Click"], text: "same, with the mouse")],
                                          start: restart)
+                            .disabled(paused)
+                    } else if phase == .over && impactFlash < 0.35 {
+                        // Let the hit land before the panel covers it.
+                        ArcadeResultPanel(title: "Run ended",
+                                          score: "\(meters) m",
+                                          newBest: isNewBest,
+                                          previousBest: ArcadeGame.convoy.bestText(runBest),
+                                          restart: restart)
                             .disabled(paused)
                     }
                 }
         }
         .frame(minWidth: 460, minHeight: 360)
-        // controlBackgroundColor, not underPage: the mid-gray put every
-        // glyph between 1.10:1 and 1.38:1 in light mode (2026-08-28 audit).
-        .background(Color(nsColor: .controlBackgroundColor))
+        .background(ArcadeInk.ground)
         .focusable()
         .focused($focused)
         .focusEffectDisabled()
@@ -270,100 +259,34 @@ struct ConvoyView: View {
     // MARK: Header
 
     private var header: some View {
-        HStack(spacing: 14) {
-            Label("\(meters) m", systemImage: "road.lanes")
-                .font(.system(size: 13, weight: .semibold, design: .rounded))
-                .foregroundStyle(Semantics.runningText)
-                .monospacedDigit()
-                .accessibilityLabel("Distance")
-                .accessibilityValue("\(meters) metres")
-            Text("BEST \(runBest) m")
-                .font(.system(size: 11, weight: .medium, design: .rounded))
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-                .accessibilityLabel("Best distance")
-                .accessibilityValue("\(runBest) metres")
+        ArcadeHUDBar {
+            ArcadeStat(label: "Distance", value: "\(meters) m", tint: Semantics.runningText,
+                       spoken: "\(meters) meters")
             if let m = flashMilestone {
                 Text("\(m) m")
                     .font(.system(size: 11, weight: .bold, design: .rounded))
-                    .foregroundStyle(Semantics.runningText)
+                    .foregroundStyle(Brand.ink)
                     .monospacedDigit()
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .background(Capsule().fill(ArcadeInk.amber))
                     .transition(reduceMotion
                                 ? AnyTransition.identity
                                 : AnyTransition.scale.combined(with: .opacity))
             }
-            Spacer()
-            Text("Tap Space to hop · Hold to jump higher")
-                .font(.system(size: 10, weight: .medium, design: .rounded))
-                .foregroundStyle(.secondary)
+        } trailing: {
+            ArcadeKeyHint(keys: ["Space"], text: "hop, hold for higher")
+            ArcadeStat(label: "Best", value: runBest > 0 ? "\(runBest) m" : "–", tint: .secondary,
+                       spoken: "\(runBest) meters")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(.quaternary.opacity(0.35))
     }
 
     // MARK: Playfield
 
     private var field: some View {
         GeometryReader { geo in
-            let ground = geo.size.height - ConvoyTuning.roadHeight
-            let liftT = min(1, truckLift / ConvoyTuning.apex)
-
             ZStack(alignment: .topLeading) {
-                LinearGradient(
-                    colors: [Semantics.source.opacity(0.10), Semantics.destination.opacity(0.14)],
-                    startPoint: .top, endPoint: .bottom
-                )
-
-                // Parallax: distant hills, then nearer crates. Both layers are
-                // lifted OFF the road line — anything resting on it at cone
-                // scale reads as a hazard, and the far layer is raised more
-                // because a camera above the ground plane projects distant
-                // bases higher, not lower.
-                ForEach(farProps) { p in
-                    RoundedRectangle(cornerRadius: p.radius)
-                        .fill(Semantics.source.opacity(0.13))
-                        .frame(width: p.w, height: p.h)
-                        .position(x: p.x + p.w / 2, y: ground - 18 - p.h / 2)
-                }
-                ForEach(nearProps) { p in
-                    RoundedRectangle(cornerRadius: p.radius)
-                        .fill(Semantics.destination.opacity(0.24))
-                        .frame(width: p.w, height: p.h)
-                        .position(x: p.x + p.w / 2, y: ground - 10 - p.h / 2)
-                }
-
-                roadway(width: geo.size.width, ground: ground)
-
-                // Contact shadow: the only fixed reference the player has for
-                // "am I high enough". Static, so it stays under Reduce Motion.
-                Ellipse()
-                    .fill(Color.black.opacity(0.30 * (1 - 0.72 * Double(liftT))))
-                    .frame(width: ConvoyTuning.inkWidth * (1 - 0.30 * liftT), height: 6)
-                    .position(x: truckX, y: ground + 2)
-
-                ForEach(puffs) { puff in
-                    Circle()
-                        .fill(Color.secondary.opacity(Double(max(0, puff.life)) * 0.22))
-                        .frame(width: puff.r * 2, height: puff.r * 2)
-                        .position(x: puff.x, y: puff.y)
-                }
-
-                ForEach(obstacles) { ob in
-                    obstacleView(ob, ground: ground)
-                }
-
-                // Seat the sprite by the ARTWORK's ground line, not the frame
-                // centre: the logo's tyres sit at unit y 0.757 of a square that
-                // `.fit` renders 48x48 inside a 72x48 frame, so centring left
-                // the truck hovering ~10 pt over its own road.
-                ConvoyTruckSprite()
-                    .rotationEffect(.degrees(truckTilt))
-                    .offset(x: reduceMotion ? 0 : deathShake * 5 * sin(shakePhase * 46),
-                            y: reduceMotion ? 0 : deathShake * 3 * sin(shakePhase * 37))
-                    .position(x: truckX,
-                              y: ground - truckLift - ConvoyTuning.tyreInset
-                                 + ConvoyTuning.truckHeight / 2)
+                Canvas { ctx, size in drawField(ctx, size: size) }
+                    .accessibilityHidden(true)
 
                 if reduceMotion {
                     // Reduce Motion: a held border, not a full-field wash
@@ -378,9 +301,6 @@ struct ConvoyView: View {
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
-
-                // Let the hit land before the panel covers it.
-                if phase == .over && impactFlash < 0.35 { gameOverPanel }
             }
             .clipped()
             .contentShape(Rectangle())
@@ -409,70 +329,103 @@ struct ConvoyView: View {
         }
     }
 
-    private func roadway(width: CGFloat, ground: CGFloat) -> some View {
-        let count = dashCount(width: width)
-        // Gate the dashes at RENDER, not in the sim, so `dashPhase` stays
-        // coherent and toggling Reduce Motion back off resumes seamlessly.
+    /// The whole road in one Canvas: a studio lot behind, the road, the
+    /// hazards, dust and the truck.
+    private func drawField(_ ctx: GraphicsContext, size: CGSize) {
+        let w = size.width
+        let ground = size.height - ConvoyTuning.roadHeight
+        ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(ArcadeInk.ground))
+        // A low sun behind the lot.
+        let sun = CGRect(x: w * 0.72, y: ground * 0.22, width: 70, height: 70)
+        ctx.fill(Path(ellipseIn: sun), with: .color(ArcadeInk.amber.opacity(0.22)))
+
+        // Parallax: sound stages far off, a fence line nearer. Both layers
+        // stand OFF the road line: anything resting on it at cone scale
+        // reads as a hazard, and far bases sit higher, as from a camera
+        // above the ground plane.
+        for (i, p) in farProps.enumerated() {
+            let base = ground - 18
+            let body = CGRect(x: p.x, y: base - p.h, width: p.w, height: p.h)
+            var stage = Path()
+            stage.move(to: CGPoint(x: body.minX, y: body.maxY))
+            stage.addLine(to: CGPoint(x: body.minX, y: body.minY + 8))
+            stage.addQuadCurve(to: CGPoint(x: body.maxX, y: body.minY + 8),
+                               control: CGPoint(x: body.midX, y: body.minY - 10))
+            stage.addLine(to: CGPoint(x: body.maxX, y: body.maxY))
+            stage.closeSubpath()
+            ctx.fill(stage, with: .color(ArcadeInk.mark.opacity(0.16)))
+            let door = CGRect(x: body.minX + body.width * (0.2 + 0.4 * arcadeNoise(i, 2)), y: body.maxY - body.height * 0.45,
+                              width: body.width * 0.22, height: body.height * 0.45)
+            ctx.fill(Path(door), with: .color(ArcadeInk.mark.opacity(0.14)))
+        }
+        for p in nearProps {
+            let base = ground - 10
+            var fence = Path()
+            fence.move(to: CGPoint(x: p.x, y: base - p.h * 0.7)); fence.addLine(to: CGPoint(x: p.x + p.w, y: base - p.h * 0.7))
+            fence.move(to: CGPoint(x: p.x, y: base - p.h * 0.25)); fence.addLine(to: CGPoint(x: p.x + p.w, y: base - p.h * 0.25))
+            var x = p.x
+            while x <= p.x + p.w { fence.move(to: CGPoint(x: x, y: base)); fence.addLine(to: CGPoint(x: x, y: base - p.h)); x += 9 }
+            ctx.stroke(fence, with: .color(ArcadeInk.mark.opacity(0.3)), lineWidth: 1.4)
+        }
+
+        // Road: asphalt, a kerb line, and dashes keyed by index so they move,
+        // not rebuild. Gated on Reduce Motion at render so `dashPhase` stays
+        // coherent and toggling the setting resumes seamlessly.
+        let road = CGRect(x: 0, y: ground, width: w, height: ConvoyTuning.roadHeight)
+        ctx.fill(Path(road), with: .color(ArcadeInk.ink.opacity(0.82)))
+        ctx.fill(Path(CGRect(x: 0, y: ground, width: w, height: 2)), with: .color(ArcadeInk.mark.opacity(0.6)))
         let phase = reduceMotion ? 0 : dashPhase
-        return ZStack(alignment: .topLeading) {
-            Rectangle()
-                .fill(Color.primary.opacity(0.09))
-                .frame(height: ConvoyTuning.roadHeight)
-                .position(x: width / 2, y: ground + ConvoyTuning.roadHeight / 2)
-            Rectangle()
-                .fill(Color.primary.opacity(0.22))
-                .frame(height: 1.5)
-                .position(x: width / 2, y: ground)
-            // Keyed by INDEX, not by the moving x: `dashPhase` changes every
-            // tick, so keying on the x gave all ~13 capsules a new identity
-            // 60x/s and SwiftUI rebuilt them instead of repositioning them.
-            // Neutral ink, not warning orange — inside Convoy, orange means
-            // "cone", i.e. the thing that ends the run.
-            ForEach(0..<count, id: \.self) { i in
-                Capsule()
-                    .fill(Color.primary.opacity(0.18))
-                    .frame(width: 20, height: 3)
-                    .position(x: CGFloat(i) * ConvoyTuning.dashSpacing
-                                 - ConvoyTuning.dashSpacing + phase,
-                              y: ground + ConvoyTuning.roadHeight * 0.45)
+        for i in 0..<dashCount(width: w) {
+            let x = CGFloat(i) * ConvoyTuning.dashSpacing - ConvoyTuning.dashSpacing + phase
+            ctx.fill(Path(roundedRect: CGRect(x: x - 10, y: ground + ConvoyTuning.roadHeight * 0.45 - 1.5, width: 20, height: 3),
+                          cornerRadius: 1.5), with: .color(ArcadeInk.cream.opacity(0.45)))
+        }
+
+        // Contact shadow: the only fixed reference for "am I high enough".
+        // Static, so it stays under Reduce Motion.
+        let liftT = min(1, truckLift / ConvoyTuning.apex)
+        let sw = ConvoyTuning.inkWidth * (1 - 0.30 * liftT)
+        ctx.fill(Path(ellipseIn: CGRect(x: truckX - sw / 2, y: ground - 1, width: sw, height: 6)),
+                 with: .color(Color.black.opacity(0.32 * (1 - 0.72 * Double(liftT)))))
+
+        for puff in puffs {
+            ctx.fill(Path(ellipseIn: CGRect(x: puff.x - puff.r, y: puff.y - puff.r, width: puff.r * 2, height: puff.r * 2)),
+                     with: .color(ArcadeInk.mark.opacity(Double(max(0, puff.life)) * 0.3)))
+        }
+
+        for ob in obstacles {
+            switch ob.kind {
+            case .cone:
+                ArcadeArt.cone(ctx, base: CGPoint(x: ob.x, y: ground + 1), height: ob.height)
+            case .pothole:
+                ArcadeArt.pothole(ctx, center: CGPoint(x: ob.x, y: ground + ob.height * 0.6),
+                                  width: ob.width, depth: ob.height * 1.2)
             }
         }
+
+        // Seat the truck by the ARTWORK's ground line, not the frame centre:
+        // the logo's tyres sit at unit y 0.757 of a square that `.fit`
+        // renders 48x48 inside a 72x48 frame.
+        let cy = ground - truckLift - ConvoyTuning.tyreInset + ConvoyTuning.truckHeight / 2
+        let shake = reduceMotion ? CGSize.zero
+            : CGSize(width: deathShake * 5 * sin(shakePhase * 46), height: deathShake * 3 * sin(shakePhase * 37))
+        var truck = ctx
+        truck.translateBy(x: truckX + shake.width, y: cy + shake.height)
+        truck.rotate(by: .degrees(truckTilt))
+        // Mirrored: the logo art faces left, but Convoy runs the classic
+        // runner direction (truck travels right). Flip the ART, never the
+        // world — a right-to-left world read backwards (Joshua, 2026-08-26).
+        ArcadeArt.logoTruck(truck, in: CGRect(x: -ConvoyTuning.truckWidth / 2, y: -ConvoyTuning.truckHeight / 2,
+                                              width: ConvoyTuning.truckWidth, height: ConvoyTuning.truckHeight),
+                            mirrored: true)
     }
 
     /// Stable dash count: `dashPhase` stays in [0, dashSpacing), so one extra
     /// dash at each end covers the wrap and the count depends only on `width`.
-    /// The surplus dash is off-screen and already clipped by `.clipped()`.
     private func dashCount(width: CGFloat) -> Int {
         guard width > 0 else { return 0 }
         return Int(((width + 2 * ConvoyTuning.dashSpacing)
                     / ConvoyTuning.dashSpacing).rounded(.up)) + 1
-    }
-
-    private func obstacleView(_ ob: ConvoyObstacle, ground: CGFloat) -> some View {
-        Group {
-            switch ob.kind {
-            case .cone:
-                Image(systemName: "cone.fill")
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .foregroundStyle(Semantics.warning)
-                    // cone.fill is near-square, so `.fit` is width-constrained
-                    // here and leaves ~3 pt of slack in a 28 pt frame.
-                    // `.bottom` seats it on the road instead of floating it.
-                    .frame(width: ob.width, height: ob.height, alignment: .bottom)
-                    .position(x: ob.x, y: ground - ob.height / 2)
-            case .pothole:
-                // Fixed black fill + a fixed LIGHT rim: `Color.primary` resolves
-                // to black in light mode, which drew a dark rim on a dark fill —
-                // invisible exactly where the read matters. `strokeBorder` keeps
-                // the stroke inside `ob.width` rather than straddling it.
-                Ellipse()
-                    .fill(Color.black.opacity(0.45))
-                    .overlay { Ellipse().strokeBorder(Color.white.opacity(0.20), lineWidth: 1) }
-                    .frame(width: ob.width, height: ob.height * 1.6)
-                    .position(x: ob.x, y: ground + ob.height * 0.5)
-            }
-        }
     }
 
     private var truckTilt: Double {
@@ -484,24 +437,6 @@ struct ConvoyView: View {
         // and positive rotation is CLOCKWISE — which drives a right-side
         // point DOWN — so raising the hood takes the negative sign.
         return -t * 16
-    }
-
-    private var gameOverPanel: some View {
-        VStack(spacing: 10) {
-            Text("RUN ENDED")
-                .font(.system(size: 15, weight: .bold, design: .rounded))
-                .foregroundStyle(Semantics.dangerText)
-            Text("\(meters) m" + (isNewBest ? "  ·  new best" : ""))
-                .font(.system(size: 12, design: .rounded))
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-            Button("Restart") { restart() }
-                .buttonStyle(.borderedProminent)
-                .tint(Semantics.running)
-        }
-        .padding(22)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: Input
@@ -654,7 +589,7 @@ struct ConvoyView: View {
                 Haptics.level()                  // "hit a wall"
                 // Announced alongside the cue so the end of a run is not gated
                 // on Pref.soundEffects (same as Gravel Drop and Scavenger).
-                arcadeAnnounce("Run ended. \(meters) metres." + (isNewBest ? " New best." : ""))
+                arcadeAnnounce("Run ended. \(meters) meters." + (isNewBest ? " New best." : ""))
                 return
             }
             // Cleared it this frame, and only just. Stateless: the trailing
@@ -724,7 +659,16 @@ struct ConvoyView: View {
         // median 0.93 s against a declared 1.0-1.8 s range), not a uniform one.
         spawnCountdown -= dt
         guard spawnCountdown <= 0 else { return }
-        obstacles.append(ConvoyObstacle(x: width + 40, kind: Bool.random() ? .cone : .pothole))
+        var extra: CGFloat = 0
+        if meters >= ConvoyTuning.pairFromMeters, Double.random(in: 0..<1) < ConvoyTuning.pairChance {
+            let gap = ConvoyTuning.pairSpacing(speed: speed)
+            obstacles.append(ConvoyObstacle(x: width + 40, kind: .cone))
+            obstacles.append(ConvoyObstacle(x: width + 40 + gap, kind: .cone))
+            // The gap floor below is measured from the SECOND cone.
+            extra = gap / speed
+        } else {
+            obstacles.append(ConvoyObstacle(x: width + 40, kind: Bool.random() ? .cone : .pothole))
+        }
 
         // Ramp the floor toward (never below) `airtime` so speed buys real
         // pressure; with a FLAT gap in seconds the ramp would be purely
@@ -733,7 +677,7 @@ struct ConvoyView: View {
                             / (ConvoyTuning.maxSpeed - ConvoyTuning.baseSpeed)))
         let lo = ConvoyTuning.gapSecondsEasy
                + (ConvoyTuning.gapSecondsHard - ConvoyTuning.gapSecondsEasy) * p
-        spawnCountdown = CGFloat.random(in: lo...(lo * ConvoyTuning.gapSpread))
+        spawnCountdown = extra + CGFloat.random(in: lo...(lo * ConvoyTuning.gapSpread))
     }
 
     private func updatePuffs(dt: CGFloat, speed: CGFloat) {

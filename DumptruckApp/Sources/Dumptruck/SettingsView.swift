@@ -145,7 +145,7 @@ private struct IngestPresetSettingsView: View {
                             .help("Delete preset \(preset.name)")
                             .accessibilityLabel("Delete preset \(preset.name)")
                         }
-                        Text("\(preset.settings.projectName.isEmpty ? "" : "\(preset.settings.projectName) · ")\(preset.destinationAnchors.count) destination\(preset.destinationAnchors.count == 1 ? "" : "s") · \(preset.settings.verifyMode == "fast" ? "Fast (size check only, not verified)" : "Full verification") · \(preset.settings.queueMode == "single" ? "one at a time" : "all at once")")
+                        Text("\(preset.settings.projectName.isEmpty ? "" : "\(preset.settings.projectName), ")\(preset.destinationAnchors.count) destination\(preset.destinationAnchors.count == 1 ? "" : "s"), \(preset.settings.verifyMode == "fast" ? "Fast (size check only, not verified)" : "Full verification"), \(preset.settings.queueMode == "single" ? "one at a time" : "all at once")")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         if !preset.mirroredDestinationFolder.isEmpty {
@@ -250,7 +250,7 @@ private struct TransferSettings: View {
 
             Section {
                 settingRow(caption: levelCaption) {
-                    Picker("Verification level", selection: verificationLevel) {
+                    Picker("Verification preset", selection: verificationLevel) {
                         Text("Standard").tag(VerificationLevel.standard)
                         Text("Maximum").tag(VerificationLevel.maximum)
                         Text("Custom").tag(VerificationLevel.custom)
@@ -259,13 +259,13 @@ private struct TransferSettings: View {
                     .help("One-click bundles for the individual verification controls below")
                 }
 
-                Picker("Verification", selection: $verifyMode) {
+                Picker("Destination check", selection: $verifyMode) {
                     Text("Full: every destination byte re-read and compared").tag("full")
                     Text("Fast: size check only, not verified").tag("fast")
                 }
                 .pickerStyle(.radioGroup)
                 if verifyMode == "fast" {
-                    Text("Fast copies aren't verified or sealed into MHL manifests. A later full offload verifies them.")
+                    Text("Fast copies aren't verified or written to ASC MHL manifests. A later full offload verifies them.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -277,13 +277,13 @@ private struct TransferSettings: View {
                            isOn: $sourceReread)
                 }
                 settingRow(caption: "Needed for a topped-up card to be called safe to clear. Slower on big continuation cards; also use when a destination drive is suspect.") {
-                    Toggle("Re-verify previously offloaded files instead of trusting sealed history",
+                    Toggle("Re-verify previously offloaded files instead of trusting saved history",
                            isOn: $reverifyExisting)
                 }
             }
 
             Section {
-                settingRow(caption: "xxHash64 always runs and is what manifests seal. Extras ride along at no extra disk reads and are written to the per-file table in each offload's receipt JSON (Reports folder).") {
+                settingRow(caption: "xxHash64 always runs and is what manifests record. Extras ride along at no extra disk reads and are written to the per-file table in each offload's receipt JSON (Reports folder).") {
                     LabeledContent("Extra checksums") {
                         HStack {
                             ForEach(hashOptions, id: \.self) { h in
@@ -410,7 +410,7 @@ private struct OrganizeSettings: View {
                     .monospaced()
                     .frame(width: 320)
             }
-            settingRow(caption: "The card-name folder is always added last so top-ups find earlier copies. Card folders need to stay at the same path for top-ups to work, so avoid date tokens in the standing template.") {
+            settingRow(caption: "The card-name folder is always added last so top-ups find earlier copies. Card folders need to stay at the same path for top-ups to work, so avoid date tokens in the folder template.") {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         ForEach(tokens.prefix(5), id: \.self) { t in
@@ -583,7 +583,7 @@ private struct CardSettings: View {
                             .font(.caption)
                             .foregroundStyle(Semantics.warningText)
                     }
-                    settingRow(caption: "Saved securely in the macOS Keychain, never stored in settings preferences, journals, or reports.") {
+                    settingRow(caption: "Saved in the macOS Keychain, never in preferences, job history, or reports.") {
                         LabeledContent("Bearer secret (optional)") {
                             SecureField("Secret token stored in Keychain", text: $bearerSecret)
                                 .textFieldStyle(.roundedBorder)
@@ -773,7 +773,7 @@ private struct DisplaySettings: View {
                 }
             }
             Section {
-                settingRow(caption: "Enlarges every label in the workbench, including verdicts, lane captions and rail echoes. Column widths stay the same, so long names truncate rather than reflow.") {
+                settingRow(caption: "Enlarges every label in the workbench, including verdicts, destination status, and drive labels. Column widths stay the same, so long names truncate rather than reflow.") {
                     Picker("Text size", selection: $textScaleRaw) {
                         ForEach(TextScale.allCases) { s in Text(s.title).tag(s.rawValue) }
                     }
@@ -781,7 +781,7 @@ private struct DisplaySettings: View {
                 }
             }
             Section {
-                settingRow(caption: "Shows active jobs, their combined speed, and the most urgent outstanding verdict. Clicking it opens Dumptruck.") {
+                settingRow(caption: "Shows active jobs, their total speed, and the most urgent verdict. Clicking it opens Dumptruck.") {
                     Toggle("Show transfer status in the menu bar", isOn: $menuBarHUD)
                 }
             }
