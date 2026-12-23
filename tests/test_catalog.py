@@ -15,7 +15,7 @@ from unittest.mock import patch
 from uuid import uuid4
 import wave
 
-from dumptruck import catalog, cli, media, qc, receipts
+from dumptruck import catalog, cli, media, qc, receipts, reread
 
 
 def make_prores(path, *extra):
@@ -113,7 +113,11 @@ class CatalogTest(unittest.TestCase):
         detail = catalog.detail(self.db, clip["id"])
         self.assertEqual(len(detail["copies"]), 2)
         self.assertTrue(all(c["online"] for c in detail["copies"]))
-        catalog.annotate(self.db, clip["id"], True, "Boom noise at the tail")
+        # Notes and the flag are saved apart: one never undoes the other.
+        catalog.annotate(self.db, clip["id"], notes="Boom noise at the tail")
+        catalog.annotate(self.db, clip["id"], flag=True)
+        saved = catalog.detail(self.db, clip["id"])
+        self.assertEqual((saved["notes"], saved["clip"]["flagged"]), ("Boom noise at the tail", True))
         self.b.rename(self.base / "Disconnected")
         self.assertEqual(catalog.refresh(self.db), 0)
         with closing(catalog.connect()) as reopened:
@@ -302,7 +306,7 @@ class CatalogTest(unittest.TestCase):
         bad = saved("A001_C001.mov")
         self.assertEqual(bad["clip"]["status"], "Check")
         self.assertIn("at 01:00:00:10, 01:00:01:09.", bad["findings"][0])
-        self.assertEqual(bad["findings"][1], qc.BAD_ON_CARD)
+        self.assertEqual(bad["findings"][1], catalog.BAD_ON_CARD)
         self.assertEqual(catalog.search(self.db, issues=True)["total"], 1)
         # The full check finds the same frames, and a later quick pass keeps its result.
         full = {r.name: r for r in qc.scan(self.db, run, str(root))}
@@ -315,7 +319,7 @@ class CatalogTest(unittest.TestCase):
         damage_prores(root / "A001_C003.mov", (5,))
         late = quick()["A001_C003.mov"]
         self.assertTrue(late.mismatch)
-        self.assertNotIn(qc.BAD_ON_CARD, late.findings)
+        self.assertNotIn(catalog.BAD_ON_CARD, late.findings)
         for missing in ("_apple_pass", "_prores_checker"):
             with patch.object(qc, missing, return_value=None):
                 unchecked = quick()["A001_C002.mov"]
@@ -325,6 +329,171 @@ class CatalogTest(unittest.TestCase):
             self.assertEqual(full.status, "Passed" if missing == "_apple_pass" else "Check")
         qc.scan(self.db, run, str(root), clip=row_id("A001_C002.mov"))
         self.assertEqual(saved("A001_C002.mov")["clip"]["status"], "Passed")
+
+    @unittest.skipUnless(shutil.which("cc") and shutil.which("ffmpeg"), "compiler and media tools required")
+    def test_reread_tells_recorded_damage_from_a_read_error(self):
+        clip, other = self.card / "A001_C001.mov", self.card / "A001_C002.mov"
+        make_prores(clip)
+        shutil.copy2(clip, other)
+        damage_prores(clip, (10, 33))
+        run = self.transfer(self.card, self.a)
+        catalog.refresh(self.db)
+        root = self.a / "S001"
+        uid = next(r["id"] for r in catalog.search(self.db, run=run)["rows"] if r["relative"] == clip.name)
+        real, date = clip.read_bytes(), clip.stat()
+        reads, events, runs, verdicts = [], [], [], []
+
+        def saved():
+            return catalog.detail(self.db, uid)
+
+        def again(*answers, source=self.card):
+            """Reread the card. Each answer replaces what one read returns."""
+            answers = list(answers)
+            reads.clear()
+            events.clear()
+            runs.clear()
+            hashed = reread.hasher.hash_file_at
+
+            def flaky(fd, name, *args, **kw):
+                reads.append(name)
+                hashes, cold, identity = hashed(fd, name, *args, **kw)
+                wrong = answers.pop(0) if answers else None
+                return ({"xxh64": wrong} if wrong else hashes), cold, identity
+            with patch.object(reread.hasher, "hash_file_at", flaky):
+                reread.reread(self.db, run, str(source), notify=lambda event, text, run=None, clean=None: (
+                    events.append((event, text)), clean is None or verdicts.append(clean), run and runs.append(run)))
+            return saved()["findings"]
+
+        with self.assertRaisesRegex(ValueError, "Check the roll first"):
+            again()
+        qc.scan(self.db, run, str(root), quick=True)
+        self.assertEqual((saved()["suspect"], saved()["suspects"]), (True, 1))
+        damage = saved()["findings"][0]
+        self.assertEqual(saved()["findings"], [damage, catalog.BAD_ON_CARD])
+
+        # The card agrees with the copy. Only the damaged clip is read, once.
+        self.assertEqual(again(), [damage, catalog.RECORDED])
+        self.assertEqual(reads, [clip.name])
+        self.assertEqual(events[-1], ("complete", "Card reread: 1 recorded damaged"))
+        self.assertIs(verdicts[-1], True)
+        # Later checks of the copy keep that answer instead of the open question.
+        qc.scan(self.db, run, str(root), quick=True)
+        self.assertEqual(saved()["findings"], [damage, catalog.RECORDED])
+        qc.scan(self.db, run, str(root), clip=uid)
+        self.assertEqual(saved()["findings"], [damage, catalog.RECORDED])
+
+        # One bad read out of two is the reader's fault, and the copy is right.
+        self.assertEqual(again("0" * 16), [damage, catalog.READ_ONCE_WRONG])
+        self.assertEqual(len(reads), 2)
+        self.assertNotIn("readError", dict(events))
+        self.assertIs(verdicts[-1], False)
+
+        # The copy was made from a bad read.
+        for answers in (("0" * 16, "0" * 16), ("0" * 16, "1" * 16)):
+            self.assertEqual(again(*answers), [damage, catalog.READ_ERROR])
+            self.assertIn(("readError", clip.name), events)
+            self.assertEqual(runs, [run])
+        # Another offload with the same bad data is held too, not one that differs.
+        newer = self.transfer(self.card, self.b)
+        # The same with real files: the card now gives other bytes.
+        clip.write_bytes(other.read_bytes())
+        os.utime(clip, ns=(date.st_atime_ns, date.st_mtime_ns))
+        better = self.transfer(self.card, self.b, label="S002")
+        with self.db:  # as when only a folder of the card was offloaded
+            self.db.execute("UPDATE clips SET relative='DCIM/' || relative WHERE run=?", (newer,))
+        self.assertEqual(again(), [damage, catalog.READ_ERROR])
+        self.assertEqual(sorted(runs), sorted([run, newer]))
+        self.assertNotIn(better, runs)
+
+        # Anything that is not the same recording is not called a read error.
+        def not_compared(words):
+            findings = again()
+            self.assertEqual(findings[:2], [damage, catalog.READ_ERROR])
+            self.assertEqual(len(findings), 3)
+            self.assertIn(words, findings[2])
+            self.assertEqual(events[-1], ("complete", "Card reread: 1 not compared"))
+
+        os.utime(clip, (date.st_atime, date.st_mtime + 400))
+        not_compared("different file with this name")
+        os.utime(clip, (date.st_atime, date.st_mtime + 7201))  # another time zone, FAT rounding
+        self.assertEqual(again(), [damage, catalog.READ_ERROR])
+        clip.write_bytes(real + b"more")
+        not_compared("different file with this name")
+        # Without a copy to compare dates with, it could be another recording.
+        clip.write_bytes(other.read_bytes())
+        os.utime(clip, ns=(date.st_atime_ns, date.st_mtime_ns))
+        (self.a / "S001").rename(self.a / "away")
+        not_compared("Connect a drive with a copy")
+        qc.scan(self.db, run, str(root), clip=uid)
+        self.assertEqual(saved()["clip"]["status"], "Offline")
+        qc.scan(self.db, run, str(root), quick=True)
+        (self.a / "away").rename(self.a / "S001")
+        qc.scan(self.db, run, str(root), clip=uid)
+        self.assertEqual(saved()["findings"], [damage, catalog.READ_ERROR], "going offline lost the read error")
+        with patch.object(reread.macio, "setup_fresh_fd", return_value=False), \
+                patch.object(reread.macio, "IS_MACOS", True):
+            not_compared("Mac's cache")
+        clip.unlink()
+        not_compared("no longer on the card")
+        clip.symlink_to(other)
+        not_compared("Could not read the clip")
+        clip.unlink()
+        clip.write_bytes(real)
+        self.assertEqual(again(), [damage, catalog.RECORDED])
+
+        with self.assertRaisesRegex(ValueError, "different location"):
+            again(source=self.b)
+        # Nor does a copy that was changing while its frames were checked.
+        copy, decoded = root / clip.name, qc.prores_findings
+
+        def touched(*args, **kw):
+            os.utime(copy)
+            return decoded(*args, **kw)
+        for quick in (True, False):
+            with self.db:
+                self.db.execute("DELETE FROM reviews WHERE id=?", (uid,))
+            with patch.object(qc, "prores_findings", touched):
+                qc.scan(self.db, run, str(root), clip=None if quick else uid, quick=quick)
+            self.assertIn("File changed during the check. Scan it again.", saved()["findings"])
+            self.assertFalse(saved()["suspect"])
+        # A later check that compares the checksum replaces what older ones said about it.
+        for stale in (catalog.CHANGED, catalog.DIFFERS):
+            with self.db:
+                self.db.execute("UPDATE reviews SET status='Check', findings=?, checkedPath=? WHERE id=?",
+                                (json.dumps([damage, catalog.BAD_ON_CARD, stale]), str(copy), uid))
+            self.assertFalse(saved()["suspect"])
+            qc.scan(self.db, run, str(root), quick=True)
+            self.assertEqual(saved()["findings"], [damage, catalog.BAD_ON_CARD])
+            self.assertTrue(saved()["suspect"])
+        with self.db:
+            self.db.execute("UPDATE reviews SET findings=? WHERE id=?",
+                            (json.dumps([damage, catalog.DIFFERS, catalog.RECORDED]), uid))
+        qc.scan(self.db, run, str(root), quick=True)
+        self.assertEqual(saved()["findings"], [damage, catalog.RECORDED])
+        # A copy that changed after the offload says nothing about the card.
+        damage_prores(root / clip.name, (5,))
+        qc.scan(self.db, run, str(root), quick=True)
+        self.assertEqual((saved()["suspect"], saved()["suspects"]), (False, 0))
+        self.assertEqual(real, clip.read_bytes())
+
+        # Nor does one whose checksum could not be read.
+        with self.db:
+            self.db.execute("UPDATE reviews SET findings=? WHERE id=?",
+                            (json.dumps([damage, "Could not finish the quick check. gone"]), uid))
+        self.assertFalse(saved()["suspect"])
+
+    @unittest.skipUnless(reread.macio.IS_MACOS, "macOS cache")
+    def test_a_fresh_read_leaves_nothing_in_memory(self):
+        clip = self.base / "cached.mov"
+        clip.write_bytes(os.urandom(3 << 20))
+        clip.read_bytes()
+        with open(clip, "rb") as f:
+            self.assertTrue(reread.macio.setup_fresh_fd(f.fileno()))
+            self.assertEqual(f.read(), clip.read_bytes())
+        empty = self.base / "empty.mov"
+        empty.touch()
+        with open(empty, "rb") as f:
+            self.assertTrue(reread.macio.setup_fresh_fd(f.fileno()))
 
     @unittest.skipUnless(apple_decodes_prores(), "Apple's ProRes decoder required")
     def test_every_frame_rejected_is_not_mistaken_for_an_unsupported_clip(self):

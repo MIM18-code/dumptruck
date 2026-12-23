@@ -28,6 +28,8 @@ final class DriveAudit: ObservableObject {
     @Published var result: String?
     @Published var recovery: String?
     @Published var repairing = false
+    /// Whether the last finished check or repair left nothing to look at.
+    @Published private(set) var clean = false
 
     func select(_ path: String) {
         guard !task.running else { return }
@@ -35,7 +37,8 @@ final class DriveAudit: ObservableObject {
         rows = []
         result = nil
         recovery = nil
-        task.error = nil
+        clean = false
+        task.reset()
         problems = []
     }
 
@@ -53,6 +56,7 @@ final class DriveAudit: ObservableObject {
         }
         result = nil
         recovery = nil
+        clean = false
         var complete = false
         task.start(model, module: "maintenance", arguments: arguments, media: media, consume: { [self] data in
             let invalid = ProductionError("The drive check returned incomplete results. Run it again.")
@@ -81,6 +85,7 @@ final class DriveAudit: ObservableObject {
                     guard repaired > 0, rows.first(where: { $0.path == repair.path })?.summary.isClean == true
                     else { throw invalid }
                     let unit = repaired == 1 ? "file" : "files"
+                    clean = true
                     result = "Restored \(repaired) \(unit) and verified the roll. Check the drive again before handoff."
                 } else {
                     guard total == rows.count, failed == rows.filter({ !$0.summary.isClean }).count,
@@ -91,6 +96,7 @@ final class DriveAudit: ObservableObject {
                         let remaining = skipped - issues.count
                         problems.append("\(remaining) more \(remaining == 1 ? "folder needs" : "folders need") review.")
                     }
+                    clean = total > 0 && failed == 0 && skipped == 0
                     let unit = total == 1 ? "roll" : "rolls"
                     result = "\(total - failed) of \(total) \(unit) verified" + (skipped > 0 ? ". Scan incomplete." : "")
                 }
@@ -99,7 +105,7 @@ final class DriveAudit: ObservableObject {
             }
         }, finished: { [self] succeeded in
             repairing = false
-            if !succeeded { result = nil }
+            if !succeeded { (result, clean) = (nil, false) }
             else if !complete { task.error = "The drive check ended without a result. Check the drive again." }
         })
     }

@@ -188,7 +188,12 @@ final class ExistingVerificationModel: ObservableObject {
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let path = url.path
+        select(url.path)
+    }
+
+    func select(_ path: String) {
+        guard !isRunning else { return }
+        runStartedAt = nil
         guard Self.isExistingDirectory(path), !Self.isSymlink(path) else {
             selectedFolderPath = path
             summary = nil

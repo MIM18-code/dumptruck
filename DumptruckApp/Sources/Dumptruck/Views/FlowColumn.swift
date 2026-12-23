@@ -1453,28 +1453,10 @@ private struct JobMessagesView: View {
             guard response == .OK, let url = panel.url else { return }
             exporting = true
             let messages = job.messages
+            // The panel asked about replacing only a file that was there.
+            let replace = FileManager.default.fileExists(atPath: url.path)
             Task {
-                let failure = await Task.detached(priority: .utility) { () -> String? in
-                    do {
-                        // Stream to a sibling temporary file, then replace atomically.
-                        let temp = url.deletingLastPathComponent().appendingPathComponent(".dumptruck-\(UUID().uuidString).txt")
-                        defer { try? FileManager.default.removeItem(at: temp) }
-                        guard FileManager.default.createFile(atPath: temp.path, contents: nil) else {
-                            throw CocoaError(.fileWriteUnknown)
-                        }
-                        let file = try FileHandle(forWritingTo: temp)
-                        defer { try? file.close() }
-                        for message in messages {
-                            try file.write(contentsOf: Data("[\(message.severity)] \(message.text)\n".utf8))
-                        }
-                        try file.synchronize()
-                        if FileManager.default.fileExists(atPath: url.path) {
-                            _ = try FileManager.default.replaceItemAt(url, withItemAt: temp)
-                        } else { try FileManager.default.moveItem(at: temp, to: url) }
-                        return nil
-                    } catch { return "Message export failed: \(error.localizedDescription)" }
-                }.value
-                exportError = failure
+                exportError = await JobMessage.export(messages, to: url, overwrite: replace)
                 exporting = false
             }
         }
@@ -1562,7 +1544,9 @@ struct JobHeaderBand: View {
                       systemImage: "xmark.octagon.fill")
                     .font(Typo.safety).foregroundStyle(Semantics.dangerText)
                     .accessibilityLabel("Clearing is no longer safe: \(reason)")
-                Text("The verdict above is out of date. Verify the copies again before clearing the card.")
+                Text(reason.hasPrefix(Job.readErrorPrefix)
+                     ? "The verdict above is out of date. Offload the card again under a new name before clearing it."
+                     : "The verdict above is out of date. Verify the copies again before clearing the card.")
                     .font(Typo.safetyBody)
             }
             if let later = job.laterVerification {

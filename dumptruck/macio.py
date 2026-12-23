@@ -54,6 +54,48 @@ def setup_verify_fd(fd) -> bool:
     return ok
 
 
+def setup_fresh_fd(fd) -> bool:
+    """setup_verify_fd for a file another app may have read already.
+
+    F_NOCACHE still returns pages that are in memory. This drops them first
+    and reports True only when macOS says none are left.
+    """
+    return _drop_cached(fd) and setup_verify_fd(fd)
+
+
+def _drop_cached(fd, window=1 << 30):
+    if not IS_MACOS:
+        return False
+    import ctypes
+    import mmap
+    import os
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                          ctypes.c_int, ctypes.c_int, ctypes.c_longlong]
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    libc.msync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+    MS_INVALIDATE = 2  # sys/mman.h
+    size = os.fstat(fd).st_size
+    for start in range(0, size, window):
+        length = min(window, size - start)
+        pages = (length + mmap.PAGESIZE - 1) // mmap.PAGESIZE
+        resident = ctypes.create_string_buffer(pages)
+        at = libc.mmap(None, length, mmap.PROT_READ, mmap.MAP_SHARED, fd, start)
+        if at == ctypes.c_void_p(-1).value:
+            return False
+        try:
+            if (libc.msync(at, length, MS_INVALIDATE) != 0
+                    or libc.mincore(at, length, resident) != 0
+                    or any(page & 1 for page in resident.raw)):
+                return False
+        finally:
+            libc.munmap(at, length)
+    return True
+
+
 def full_fsync(fd) -> bool:
     """True only when the full flush-to-media primitive succeeded."""
     return flush_to_media(fd)[0] is None

@@ -4,6 +4,24 @@ extension BackupRequest {
     var folder: String { "\(context.day)/Backup \(id.uuidString.prefix(8))" }
     var base: String { (destination.path as NSString).appendingPathComponent(folder) }
     var roll: String { (base as NSString).appendingPathComponent(label) }
+    /// Work the archive drive still needs. Cancelled copies were a choice.
+    var isUnfinished: Bool { state == .waiting || state == .running || state == .failed }
+    var archiveStatus: String {
+        switch state {
+        case .waiting: "Archive waiting"
+        case .running: "Archive copying"
+        case .failed: "Archive needs attention"
+        case .done: "Archive verified"
+        case .cancelled: "Archive cancelled"
+        }
+    }
+
+    @MainActor
+    var waitReason: String {
+        if !source.connected { return "Reconnect the drive with the source copy." }
+        if !destination.connected { return "Reconnect the drive with the original archive folder." }
+        return "Waiting for other transfers to finish."
+    }
 }
 
 extension ShootBook {
@@ -18,6 +36,21 @@ extension ShootBook {
                 (request.state == .waiting || request.state == .running)
                     && (onVolume(request.source) || onVolume(request.destination))
             }
+    }
+
+    /// Archive copies of this roll that are waiting, copying or failed. A
+    /// failed copy of an earlier offload stops counting once the current
+    /// offload has a verified copy in the same archive folder.
+    func unfinishedBackups(_ roll: DayRoll) -> [BackupRequest] {
+        let all = data.backups.filter { roll.matches($0.context, label: $0.label) }
+        return all.filter { item in
+            guard item.state == .failed else { return item.isUnfinished }
+            return !all.contains {
+                $0.state == .done && $0.context.parentRun == roll.runID
+                    && $0.destination.path == item.destination.path
+                    && $0.destination.volumeUUID == item.destination.volumeUUID
+            }
+        }
     }
 
     @discardableResult
@@ -188,6 +221,9 @@ extension AppModel {
             stop(job: job)
         } else if item.state == .waiting {
             shootBook.changeBackup(item.id) { $0.state = .cancelled; $0.message = "Cancelled before copying." }
+        } else if item.state == .failed {
+            // Gives up on this copy, so Roll call stops counting it.
+            shootBook.changeBackup(item.id) { $0.state = .cancelled }
         }
     }
 }

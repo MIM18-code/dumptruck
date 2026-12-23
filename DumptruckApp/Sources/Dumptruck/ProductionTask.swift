@@ -28,7 +28,15 @@ final class ProductionTask: ObservableObject {
     @Published private(set) var stopping = false
     @Published var error: String?
     @Published var detail = ""
+    /// Names one run, so a caller can tell its own result from a later one.
+    private(set) var id: UUID?
     private var process: Process?
+
+    /// Drops the last run's name and error, so nobody reads them as current.
+    func reset() {
+        guard !running else { return }
+        (id, error, detail) = (nil, nil, "")
+    }
 
     func stop() {
         guard let process, process.isRunning, !stopping else { return }
@@ -41,6 +49,7 @@ final class ProductionTask: ObservableObject {
                finished: @escaping @MainActor (Bool) -> Void = { _ in }) {
         guard !running else { return }
         let run = UUID()
+        id = run
         error = nil
         detail = ""
         if let reason = model.beginMediaTask(run, paths: media) {

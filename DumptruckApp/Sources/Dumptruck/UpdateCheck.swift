@@ -227,6 +227,15 @@ extension AppModel {
         return nil
     }
 
+    /// Why this build cannot take the update that way. Only a private build
+    /// accepts a disk image; a public one needs a download with a checksum.
+    func downloadRefusal(_ update: AvailableUpdate, image: URL? = nil) -> String? {
+        if Self.isPrivateBuild { return nil }
+        if image != nil { return "Only a private build can update from a disk image. Leave out --image to download the update." }
+        return update.downloadURL == nil || update.digest == nil
+            ? "A download with a checksum isn’t available yet. Check again later." : nil
+    }
+
     func downloadUpdate(from localFile: URL? = nil) {
         switch updatePhase {
         case .idle, .failed: break
@@ -234,7 +243,10 @@ extension AppModel {
         }
         guard let update = availableUpdate, let current = Self.runningVersion,
               UpdateCheck.isNewer(update.version, than: current) else { return }
-        if let issue = updateLocationIssue { updatePhase = .failed(issue); return }
+        if let issue = updateLocationIssue ?? downloadRefusal(update, image: localFile) {
+            updatePhase = .failed(issue)
+            return
+        }
         let app = Bundle.main.bundleURL
         let channel = Self.isPrivateBuild ? "private" : "public"
         var repo: String?

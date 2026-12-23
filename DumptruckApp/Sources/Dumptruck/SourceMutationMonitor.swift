@@ -93,7 +93,7 @@ final class SourceMutationCallbackBox: @unchecked Sendable {
 final class SourceMutationMonitor: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dumptruck.source-mutation", qos: .utility)
     private let callbackBox: SourceMutationCallbackBox
-    private let judge: DestinationChangeJudge?
+    let judge: DestinationChangeJudge?
     private var stream: FSEventStreamRef?
 
     /// `filter` is a struct, not a closure, so the trailing-closure call
@@ -435,7 +435,8 @@ final class DestinationChangeJudge: @unchecked Sendable {
                     walker.skipDescendants()
                     continue
                 }
-                guard var e = Self.entry(at: url.path) else { failed = true; break }
+                // Another drive mounted in here is not on the drive that was counted.
+                guard var e = Self.entry(at: url.path), e.dev == rootIdentity?.dev else { failed = true; break }
                 if !e.isDir {
                     // The engine's readback still stands for a file whose
                     // identity has not moved since its commit: no third read.
@@ -469,6 +470,20 @@ final class DestinationChangeJudge: @unchecked Sendable {
     private func rootIsUnchanged() -> Bool {
         guard let now = Self.entry(at: root), let then = rootIdentity else { return false }
         return now.isDir && now.dev == then.dev && now.ino == then.ino
+    }
+
+    /// Compares every file with the baseline by size, date and identity. It
+    /// reads no footage, so a release can ask right before it is granted.
+    func looksUnchanged() -> Bool {
+        lock.lock()
+        let baseline = snapshot
+        lock.unlock()
+        guard let baseline, rootIsUnchanged() else { return false }
+        return baseline.allSatisfy { rel, entry in
+            var then = entry
+            then.digest = nil
+            return then.isDir || Self.entry(at: resolvedRoot + "/" + rel) == then
+        }
     }
 
     func provesChange(_ path: String, metadataOnly: Bool = false) -> Bool {
@@ -565,6 +580,35 @@ struct DestinationXXH64 {
         h ^= h >> 33; h &*= Self.p2
         h ^= h >> 29; h &*= Self.p3
         return h ^ (h >> 32)
+    }
+}
+
+/// Every file on a card by size and date. A change can be on disk before its
+/// event arrives, so a release compares this with the card at that moment.
+struct CardListing: Equatable {
+    struct File: Equatable {
+        let size: Int64
+        let mtimeNs: Int64
+        let type: UInt16
+    }
+    private(set) var files: [String: File] = [:]
+
+    init?(_ root: String) {
+        var failed = false
+        guard let walker = FileManager.default.enumerator(
+            at: URL(fileURLWithPath: root), includingPropertiesForKeys: nil, options: [],
+            errorHandler: { _, _ in failed = true; return false }) else { return nil }
+        while let url = walker.nextObject() as? URL {
+            if MutationEventFilter.isEngineJunk(url.lastPathComponent) { walker.skipDescendants(); continue }
+            var st = stat()
+            guard lstat(url.path, &st) == 0 else { return nil }
+            if st.st_mode & S_IFMT == S_IFDIR { continue }
+            files[url.path] = File(size: Int64(st.st_size),
+                                   mtimeNs: Int64(st.st_mtimespec.tv_sec) * 1_000_000_000
+                                       + Int64(st.st_mtimespec.tv_nsec),
+                                   type: UInt16(st.st_mode & S_IFMT))
+        }
+        if failed || files.isEmpty { return nil }
     }
 }
 

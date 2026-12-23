@@ -19,6 +19,8 @@ package enum DumptruckChecks {
 
         try await ControlInterfaceCheck.run()
         print("ControlInterfaceCheck: PASS")
+        try await ControlCommandsCheck.run()
+        print("ControlCommandsCheck: PASS")
 
         try await DesktopQACheck.run()
         print("DesktopQACheck: PASS")

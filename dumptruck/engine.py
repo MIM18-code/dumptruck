@@ -1664,6 +1664,54 @@ def _check_sealed_copies(result, root_fds, held_locks, bindings, ev):
         ev({"event": "file_failed", "path": "(manifest)", "error": msg})
 
 
+def _snapshot_source_stores(result, source_root, source_fd, source_pin):
+    # Snapshot the source's disks while pinned, so a remount mid-job
+    # cannot hide that a destination shares the card's disk.
+    _src_probed = macio.physical_stores(source_root)
+    try:
+        _now = os.lstat(source_root)
+        if (_now.st_dev, _now.st_ino) == source_pin:
+            result.source_stores = _src_probed
+    except OSError:
+        pass
+    if result.source_stores == macio.UNKNOWN_DEVICE:
+        # A source read off a network share has no disk to compare. It
+        # counts as the one store all shares are, so a copy sent back to a
+        # share is never a separate copy from it. Local drives still are.
+        _src_vol = macio.describe_volume(source_fd)
+        if _src_vol is not None and not _src_vol[2]:
+            result.source_stores = NETWORK_SHARE_STORES
+
+
+def _snapshot_destination_stores(result, card_roots, root_fds, root_pins):
+    """Record which disks hold each copy. Returns the network shares to watch."""
+    # Snapshot the physical topology NOW, bracketed by pin checks —
+    # attestation() must consume this snapshot, never re-resolve live
+    # paths after the pinned lifetime (a post-run mount swap fabricated
+    # a second "independent device"; round-10 CRITICAL, reproduced).
+    def _pinned_now(cr):
+        try:
+            pst = os.lstat(cr)
+            return (pst.st_dev, pst.st_ino) == root_pins[cr]
+        except OSError:
+            return False
+    share_volumes = {}
+    for cr in card_roots:
+        stores = macio.UNKNOWN_DEVICE
+        if _pinned_now(cr):
+            probed = macio.physical_stores(cr)
+            if _pinned_now(cr):
+                stores = probed
+        result.physical_stores_by_root[cr] = stores
+        volume = macio.describe_volume(root_fds[cr])
+        if volume is not None and not volume[2]:
+            result.network_roots[cr] = macio.share_label(volume)
+            if stores == macio.UNKNOWN_DEVICE and not macio.share_on_this_mac(volume):
+                result.counted_shares.add(cr)
+                share_volumes[cr] = volume
+    return share_volumes
+
+
 def _dest_is_case_sensitive(path):
     """True only when the filesystem holding `path` is probed case-sensitive."""
     try:
@@ -1911,22 +1959,7 @@ def offload(
             hash_formats = tuple(dict.fromkeys((*hash_formats, *sorted(result.incoming.formats))))
         if original is not None:
             result.incoming.require_original(original, entries)
-        # Snapshot the source's disks while pinned, so a remount mid-job
-        # cannot hide that a destination shares the card's disk.
-        _src_probed = macio.physical_stores(source_root)
-        try:
-            _now = os.lstat(source_root)
-            if (_now.st_dev, _now.st_ino) == source_pin:
-                result.source_stores = _src_probed
-        except OSError:
-            pass
-        if result.source_stores == macio.UNKNOWN_DEVICE:
-            # A source read off a network share has no disk to compare. It
-            # counts as the one store all shares are, so a copy sent back to a
-            # share is never a separate copy from it. Local drives still are.
-            _src_vol = macio.describe_volume(source_fd)
-            if _src_vol is not None and not _src_vol[2]:
-                result.source_stores = NETWORK_SHARE_STORES
+        _snapshot_source_stores(result, source_root, source_fd, source_pin)
         for dest, cr in zip(result.destinations, card_roots):
             dest_fd = _open_dir_nofollow(dest)
             made = []
@@ -1954,30 +1987,7 @@ def offload(
                     "itself. Refused.")
 
         result.destination_identities = dict(root_pins)
-        # Snapshot the physical topology NOW, bracketed by pin checks —
-        # attestation() must consume this snapshot, never re-resolve live
-        # paths after the pinned lifetime (a post-run mount swap fabricated
-        # a second "independent device"; round-10 CRITICAL, reproduced).
-        def _pinned_now(cr):
-            try:
-                pst = os.lstat(cr)
-                return (pst.st_dev, pst.st_ino) == root_pins[cr]
-            except OSError:
-                return False
-        share_volumes = {}
-        for cr in card_roots:
-            stores = macio.UNKNOWN_DEVICE
-            if _pinned_now(cr):
-                probed = macio.physical_stores(cr)
-                if _pinned_now(cr):
-                    stores = probed
-            result.physical_stores_by_root[cr] = stores
-            volume = macio.describe_volume(root_fds[cr])
-            if volume is not None and not volume[2]:
-                result.network_roots[cr] = macio.share_label(volume)
-                if stores == macio.UNKNOWN_DEVICE and not macio.share_on_this_mac(volume):
-                    result.counted_shares.add(cr)
-                    share_volumes[cr] = volume
+        share_volumes = _snapshot_destination_stores(result, card_roots, root_fds, root_pins)
         verify_admission = _VerifyAdmissionGovernor(
             card_roots, result.physical_stores_by_root)
         result.verify_schedule = verify_admission.schedule
@@ -2643,6 +2653,13 @@ def _place_beside(root_fd, rel_path, size, want_hash, result, reserved, *, recov
 def _file_identity(st):
     return {"dev": st.st_dev & 0xFFFFFFFF, "ino": st.st_ino, "size": st.st_size,
             "mtime_ns": st.st_mtime_ns, "ctime_ns": st.st_ctime_ns}
+
+
+def _identity_fields(identity):
+    """hasher.file_identity's tuple in the form the app reads."""
+    dev, ino, size, mtime_ns, ctime_ns = identity
+    return {"dev": dev & 0xFFFFFFFF, "ino": ino, "size": size,
+            "mtime_ns": mtime_ns, "ctime_ns": ctime_ns}
 
 
 def _stat_identity(name, leaf_fd):

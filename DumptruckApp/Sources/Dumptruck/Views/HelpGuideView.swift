@@ -144,12 +144,14 @@ struct HelpGuideView: View {
                     record the names of the people who take the backups.
 
                     Keep the card and backup drives connected while recording \
-                    QC or editorial approval. A reviewer can resolve only \
-                    their own step. A failed check still holds the card. \
-                    If you quit with approvals pending, offload the card \
-                    again after reopening to start a fresh review. \
+                    QC or editorial approval. Each reviewer can sign off \
+                    only on their own step. A failed check still holds the card. \
+                    If you quit or eject with approvals pending, connect the \
+                    card and its drives, open the roll and press Check Card \
+                    and Resume Review. Dumptruck reads every file on the card \
+                    and every copy again. If anything changed, the card stays held. \
                     The receipt shows the original transfer result. Export \
-                    the roll call CSV to deliver later approvals and handoffs.
+                    the roll call CSV to include later approvals and handoffs.
                     """)
 
                     section("Reviewing picture and sound", """
@@ -172,6 +174,14 @@ struct HelpGuideView: View {
                     It is much faster than Check Roll but skips sound, \
                     timecode and checksums. Neither runs during an offload. \
                     Use one before you erase a card that matters.
+
+                    If a check finds damaged frames, keep the card connected \
+                    and press Reread Clip from Card. Dumptruck reads only the \
+                    damaged clips. If the card returns the same data, the \
+                    frames were recorded damaged and another offload will not \
+                    fix them. If the data does not match, it was a read error. \
+                    Dumptruck holds the card. Try another reader or cable and \
+                    offload the card again under a new name.
                     """)
 
                     section("Verifying old copies", """
@@ -199,6 +209,11 @@ struct HelpGuideView: View {
                     open. A secondary copy does not release the card. Turn \
                     off automatic backups to stop adding jobs. Cancel existing \
                     requests individually.
+
+                    At wrap, check Archives left in Roll call. It counts \
+                    archive copies that are waiting, copying or failed. The \
+                    CSV lists them too. If you no longer need a failed copy, \
+                    cancel it to remove it from the count.
                     """)
 
                     section("Ejecting drives and cards", """

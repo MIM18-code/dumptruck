@@ -1195,11 +1195,14 @@ final class AppModel: ObservableObject {
     /// clearing its card, a batch session ending, quit).
     private var jobDestinationMonitors: [UUID: [SourceMutationMonitor]] = [:]
     private var pendingDestinationNotifications: Set<UUID> = []
+    /// Jobs whose card is being listed for the last look before a release.
+    private var listingCards: Set<UUID> = []
 
     private func destinationMonitoringSettled(jobID: UUID) {
         guard let job = jobs.first(where: { $0.id == jobID }),
               jobDestinationMonitors[jobID] != nil else { return }
-        let pending = !destinationWatchersReady(for: job) && job.destinationAuthorityWithdrawn == nil
+        let pending = (!destinationWatchersReady(for: job) || listingCards.contains(jobID))
+            && job.destinationAuthorityWithdrawn == nil
         if job.destinationCheckPending != pending { job.destinationCheckPending = pending }
         objectWillChange.send()
         updateDockTile()
@@ -1289,6 +1292,16 @@ final class AppModel: ObservableObject {
             monitors.append(monitor)
         }
         jobDestinationMonitors[jobID] = monitors
+        if job.awaitingApproval, job.cardListing == nil {
+            // The card is already watched, so a change while this runs still counts.
+            listingCards.insert(jobID)
+            let path = job.sourcePath
+            Task { [weak self] in
+                job.cardListing = await Task.detached { CardListing(path) }.value
+                self?.listingCards.remove(jobID)
+                self?.destinationMonitoringSettled(jobID: jobID)
+            }
+        }
         return true
     }
 
@@ -1834,6 +1847,27 @@ final class AppModel: ObservableObject {
     func assignDroppedDestinations(_ rawPaths: [String]) -> Bool {
         let paths = Self.standardizedDropPaths(rawPaths)
         guard !paths.isEmpty else { return false }
+        // Of two nested folders, one would replace the other below without a
+        // word. Refused first, so a source among them keeps its place.
+        let plain = paths.filter { containingVolume(for: $0) == nil }
+        if let inner = plain.first(where: { path in
+            plain.contains { $0 != path && pathIsAtOrInsideLexically(path, root: $0) }
+        }) {
+            lastSetupError = "\(endpointDisplayName(inner)) is inside another folder you chose, "
+                + "so the destinations did not change. Choose separate folders."
+            return false
+        }
+        let shared = Set(paths.compactMap { path in
+            containingVolume(for: path).flatMap { volume in
+                path == volume.path ? nil : DestinationFolderProjection.relativePath(selected: path, under: volume.path)
+            }
+        })
+        guard shared.count <= 1 else {
+            lastSetupError = "Dropped folders sit at different paths on their drives. "
+                + "Destinations share one folder path. Drop drive roots, or "
+                + "folders with the same path on each drive."
+            return false
+        }
         releaseStaged(paths, except: .destination)
         var nestedRels = Set<String>()
         var nestedPaths: [String] = []
@@ -1872,12 +1906,6 @@ final class AppModel: ObservableObject {
                 nestedPaths.append(path)
             }
             if !anchors.contains(vol.path) { anchors.append(vol.path) }
-        }
-        guard nestedRels.count <= 1 else {
-            lastSetupError = "Dropped folders sit at different paths on their drives. "
-                + "Destinations share one folder path. Drop drive roots, or "
-                + "folders with the same path on each drive."
-            return false
         }
         // Publish ONCE from the validated values (codex verify F4): the old
         // commit re-ran per-item assign(), whose gates could fail on a
@@ -2684,7 +2712,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func containingVolume(for path: String) -> Volume? {
+    func containingVolume(for path: String) -> Volume? {
         volumes
             .filter { pathIsContained(path, in: $0.path) }
             .max { $0.path.count < $1.path.count }
@@ -3362,17 +3390,19 @@ final class AppModel: ObservableObject {
             + "Wait for it to finish, then press Check Again or reopen Dumptruck."
     }
 
-    private func restoreJob(_ record: JobJournalRecord, interrupted: Bool) -> Job {
+    /// `session` is set only by `resumeReview`, after the card and copies
+    /// were read again. Everything else restores as history.
+    private func restoreJob(_ record: JobJournalRecord, interrupted: Bool, session: UUID? = nil) -> Job {
         let phase = JobPhase(rawValue: record.phase) ?? .failed
         let job = Job(label: record.label, sourcePath: record.sourcePath,
                       destinations: record.destinations,
                       // A relaunched app has no source assignment session in
                       // common with a historical run. Nil prevents any old
                       // completion from authorizing a newly mounted card.
-                      sourceAssignmentID: nil, id: record.id,
+                      sourceAssignmentID: session, id: record.id,
                       runID: record.runID, createdDate: record.createdDate,
-                      destinationWithdrawal: record.recordedWithdrawal)
-        job.markRestoredFromJournal()
+                      destinationWithdrawal: session == nil ? record.recordedWithdrawal : nil)
+        if session == nil { job.markRestoredFromJournal() }
         // The interrupted marker must survive LATER relaunches too: once the
         // recovered record persists as terminal-failed, the next restore no
         // longer classifies it live, so the fact rides in the record itself
@@ -3418,7 +3448,11 @@ final class AppModel: ObservableObject {
         job.rereadTotal = record.rereadTotal
         job.sourceMutatedAfterStart = record.sourceMutatedAfterStart
         job.stopRequested = record.stopRequested
-        job.replaceMessages(record.messages.map { message in
+        // A resumed review proved the copies again, so an old withdrawal must
+        // not come back from its warning line at the next launch.
+        job.replaceMessages(record.messages.filter {
+            session == nil || !$0.text.hasPrefix(JobJournalRecord.withdrawalPrefix)
+        }.map { message in
             JobMessage(severity: message.severity == "error" ? .error : .warning,
                        text: message.text)
         }, errorTotal: record.errorTotal, warningTotal: record.warningTotal)
@@ -4046,6 +4080,8 @@ final class AppModel: ObservableObject {
             later.id != bad.id
                 && later.sourcePath == bad.sourcePath
                 && later.createdUptime > bad.createdUptime
+                // A resumed review is an older offload, not a retry.
+                && later.recheckedAt == nil
                 && !later.isRunning
                 && later.verdict != .failed && later.verdict != .unverified
                 && !later.verifiedNeedsAttention && !later.safeWithdrawnByCopyChange
@@ -6271,7 +6307,7 @@ final class AppModel: ObservableObject {
     /// one that finished after the card appeared ran on this mount too.
     func runReadThisMount(_ job: Job, _ volume: Volume) -> Bool {
         guard !job.isRunning, let appeared = volume.appearedAt else { return true }
-        if let finished = job.finishedDate, finished > appeared { return true }
+        if let finished = job.recheckedAt ?? job.finishedDate, finished > appeared { return true }
         return job.createdDate >= appeared
     }
 
@@ -6735,6 +6771,11 @@ extension AppModel {
         guard job.awaitingApproval, jobs.contains(where: { $0 === job }) else {
             return "Only a live, fully verified card with pending approvals can be released."
         }
+        // A roll shows sign-off for its newest offload alone.
+        guard shootBook.data.rolls.contains(where: { $0.jobID == job.id && $0.runID == job.runID }) else {
+            return "This roll was offloaded again. Review the newer offload."
+        }
+        guard job.cardListing != nil else { return "The card or a copy changed, or Dumptruck could not read the card. Check the card and copies again." }
         guard !job.destinationCheckPending, job.destinationAuthorityWithdrawn == nil,
               isCurrentSourceVerdict(job), destinationWatchersReady(for: job) else {
             return "Wait for the copy check to finish. If a drive or the card changed, verify the card again."
@@ -6743,33 +6784,262 @@ extension AppModel {
     }
 
     @discardableResult
-    func approve(_ kind: ApprovalKind, for job: Job, reviewer: String) -> String? {
+    func approve(_ kind: ApprovalKind, for job: Job, reviewer: String,
+                 by: String = NSFullUserName()) async -> String? {
         let name = reviewer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name.count <= 120,
               name.rangeOfCharacter(from: .controlCharacters) == nil else {
             return "Enter the name of the person who approved this card."
         }
-        guard job.pendingApprovals.contains(kind) else { return "This approval isn’t pending." }
-        let monitor = sourcePath == job.sourcePath ? sourceMutationMonitor : batchAuthorityMonitors[job.sourcePath]
-        monitor?.flush()
-        guard monitor?.isReady == true else { return "The source changed. Verify the card again." }
+        let notPending = "This approval isn’t pending.", changed = "The card or a copy changed. Check the card again."
+        guard job.pendingApprovals.contains(kind) else { return notPending }
         if let reason = approvalRefusal(job) { return reason }
+        let releases = job.pendingApprovals == [kind]
+        if releases {
+            // A change can be on disk before its event arrives. The sign-off
+            // that releases the card looks at every file itself, waits for
+            // changes made during that look, looks again, then asks the watches.
+            let path = job.sourcePath, listing = job.cardListing
+            let judges = (jobDestinationMonitors[job.id] ?? []).compactMap(\.judge)
+            for pause: UInt64 in [0, 500_000_000] {
+                try? await Task.sleep(nanoseconds: pause)
+                let unchanged = await Task.detached {
+                    CardListing(path) == listing && judges.allSatisfy { $0.looksUnchanged() }
+                }.value
+                guard unchanged else {
+                    // The watches can miss this, such as a new date alone. Without
+                    // the listing, only a new check can bring the sign-off back.
+                    job.cardListing = nil
+                    return changed
+                }
+            }
+            // Anything can have happened to the job in the meantime.
+            guard job.pendingApprovals == [kind] else { return notPending }
+            guard approvalRefusal(job) == nil else { return changed }
+        }
+        let monitor = sourcePath == job.sourcePath ? sourceMutationMonitor : batchAuthorityMonitors[job.sourcePath]
+        let copies = jobDestinationMonitors[job.id] ?? []
+        func watchesAreQuiet() -> Bool {
+            monitor?.flush()
+            return monitor?.isReady == true && copies.allSatisfy { $0.isReady }
+        }
+        guard watchesAreQuiet() else { return changed }
         let held = job.wipeBlockers
         let prior = job.approvals
-        job.approvals.append(CardApproval(kind: kind, reviewer: name, recordedBy: NSFullUserName(),
+        job.approvals.append(CardApproval(kind: kind, reviewer: name, recordedBy: by,
                                           timestamp: Date(), runID: job.runID))
         job.wipeBlockers.removeAll { $0 == kind.blocker }
         job.safeToWipe = job.pendingApprovals.isEmpty && job.wipeBlockers.isEmpty
-        guard persistJournal() else {
+        func undo() {
             job.safeToWipe = false
             job.approvals = prior
             job.wipeBlockers = held
+        }
+        guard persistJournal() else {
+            undo()
             return journalError ?? "Approval could not be saved. Keep the card."
         }
-        shootBook.record(job)
+        // The roll's record must hold the sign-off before a card is released.
+        let roll = shootBook.data.rolls.first { $0.runID == job.runID }
+        guard shootBook.record(job) else {
+            undo()
+            _ = persistJournal()
+            return shootBook.storageWarning ?? "Approval could not be saved. Keep the card."
+        }
+        // A change seen during either save must stop the release before it is announced.
+        guard !releases || watchesAreQuiet() else {
+            undo()
+            _ = persistJournal()
+            if let roll { shootBook.withdraw(to: roll) }
+            return changed
+        }
         objectWillChange.send()
         updateDockTile()
         if job.safeToWipe { notify(job: job) }
         return nil
+    }
+
+    /// Why a card cannot be logged as returned: only a release that still
+    /// covers the connected card lets it go back to camera.
+    func cardReturnRefusal(_ roll: DayRoll) -> String? {
+        guard let job = jobs.first(where: { $0.id == roll.jobID && $0.runID == roll.runID }),
+              !job.restoredFromJournal, !job.destinationCheckPending,
+              job.verdict == .safeToWipe, roll.releaseRecorded, isCurrentSourceVerdict(job) else {
+            return "This card is not cleared for reuse. Keep it."
+        }
+        return nil
+    }
+
+    /// Why the card and copies of an unfinished review cannot be checked now.
+    func reviewRefusal(_ job: Job) -> String? {
+        if let journalError { return journalError }
+        if let error = shootBook.storageWarning { return error }
+        guard job.onlyApprovalsPending, let plan = job.launchPlanSnapshot,
+              jobs.contains(where: { $0 === job }) else {
+            return "Only a fully verified card with pending approvals can be reviewed again."
+        }
+        guard shootBook.data.rolls.contains(where: { $0.runID == job.runID }) else {
+            return "This roll was offloaded again. Review the newer offload."
+        }
+        guard !jobs.contains(where: { $0.isRunning && $0.sourcePath == job.sourcePath }) else {
+            return "This card is being offloaded. Review the new offload when it finishes."
+        }
+        // The newest offload of a card decides about it, under its own rules.
+        if let newer = jobs.first(where: { other in
+            // A queued job that never started copied nothing.
+            guard other !== job, other.startedDate != nil, other.createdDate > job.createdDate,
+                  let its = other.launchPlanSnapshot, its.shoot?.parentRun == nil,
+                  its.sourceVolumeUUID == plan.sourceVolumeUUID else { return false }
+            // A run that was cut off never reported its scope. Its source does.
+            let whole = other.transferScope.map { $0 == .wholeCard }
+                ?? ((other.sourcePath as NSString).deletingLastPathComponent == "/Volumes")
+            return other.sourcePath == job.sourcePath || (plan.sourceVolumeUUID != nil && whole)
+        }) {
+            return "This card was offloaded again as \(newer.label). Review that offload."
+        }
+        guard Self.fileID(job.sourcePath) != nil else {
+            return "Connect the original card, \(volumeRelativePath(job.sourcePath))."
+        }
+        guard let card = plan.sourceVolumeUUID else {
+            return "This card has no volume ID, so Dumptruck cannot identify it. Offload it again."
+        }
+        guard Self.volumeUUID(job.sourcePath) == card else {
+            return "This is a different card with the same name. Connect the original card."
+        }
+        guard plan.rawRoots.count == plan.rootVolumeUUIDs.count,
+              plan.rawRoots.count == plan.rootFileIDs.count else {
+            return "The original drives were not recorded. Offload the card again."
+        }
+        for (root, uuid) in zip(plan.rawRoots, plan.rootVolumeUUIDs) {
+            guard Self.fileID(root) != nil else { return "Connect the drive \(volumeRelativePath(root))." }
+            guard Self.volumeUUID(root) == uuid else {
+                return "\(volumeRelativePath(root)) is not the drive used for this offload. Connect the original drive."
+            }
+            // Network shares have no volume ID. The check still reads every file on them.
+            let local = try? URL(fileURLWithPath: root).resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal
+            guard uuid != nil || local == false else {
+                return "\(volumeRelativePath(root)) has no volume ID, so Dumptruck cannot identify it. Offload the card again."
+            }
+        }
+        return nil
+    }
+
+    /// The offload whose card can be read again now, or why it cannot.
+    func cardForReread(_ run: String) -> Result<Job, PlanError> {
+        guard let job = jobs.first(where: { $0.runID == UUID(uuidString: run) }),
+              let plan = job.launchPlanSnapshot else {
+            return .failure(PlanError(message: "This offload is no longer in job history, so Dumptruck cannot tell which card it came from."))
+        }
+        guard !job.isRunning else { return .failure(PlanError(message: "Wait for the offload to finish.")) }
+        guard Self.fileID(job.sourcePath) != nil else {
+            return .failure(PlanError(message: "Connect the original card, \(volumeRelativePath(job.sourcePath))."))
+        }
+        guard let card = plan.sourceVolumeUUID else {
+            return .failure(PlanError(message: "This card has no volume ID, so Dumptruck cannot identify it."))
+        }
+        guard Self.volumeUUID(job.sourcePath) == card else {
+            return .failure(PlanError(message: "This is a different card with the same name. Connect the original card."))
+        }
+        return .success(job)
+    }
+
+    /// The card gave other data than the copies hold, twice. Damaged frames
+    /// alone never change clearance. A copy that does not match its card does,
+    /// in every offload of this card that recorded the same data.
+    func recordReadError(_ clip: String, runID: UUID, card: UUID) {
+        let volume = jobs.first { $0.runID == card }?.launchPlanSnapshot?.sourceVolumeUUID
+        for job in jobs where job.runID == runID && job.phase == .done && job.fullyVerified
+            && (runID == card || job.launchPlanSnapshot?.sourceVolumeUUID == volume) {
+            withdrawDestinationAuthority(job, reason: Job.readErrorPrefix + "\(clip) when reread")
+        }
+    }
+
+    /// Watches the card from before the first read of a review check.
+    func watchCardForReview(_ path: String) -> SourceMutationMonitor? {
+        SourceMutationMonitor(path: path, filter: .sourceJunk(root: path)) { [weak self] in
+            // Does nothing until resumeReview registers this watch.
+            Task { @MainActor [weak self] in self?.retireBatchSourceAuthority(for: path) }
+        }
+    }
+
+    /// Puts a review back in progress after `dumptruck.review` read the card
+    /// and every copy again. The new evidence replaces the old in full, and
+    /// both sides stay watched from before those reads until sign-off.
+    /// Returns the reason when the review cannot resume.
+    func resumeReview(_ old: Job, proof: ReviewProof, watch: SourceMutationMonitor) -> String? {
+        let path = old.sourcePath
+        let changed = "The card changed during the check. Check it again."
+        if let reason = reviewRefusal(old) { watch.stop(); return reason }
+        guard var plan = old.launchPlanSnapshot, let index = jobs.firstIndex(where: { $0 === old }),
+              proof.hashes.count == old.filesTotal, proof.bytes == old.bytesTotal,
+              verdictLaneRoots(old).allSatisfy({ proof.identities[$0]?.count == old.filesTotal }) else {
+            watch.stop()
+            return "The check did not cover every file. Offload the card again."
+        }
+        let session: UUID
+        if sourcePath == path {
+            // The staged card has its own watch. One that already saw a
+            // change cannot vouch for the card, so stage the card again first.
+            sourceMutationMonitor?.flush()
+            if sourceMutationMonitor?.isReady != true { rereadStagedSource() }
+            watch.flush()
+            let unchanged = watch.isReady
+            guard sourcePath == path, sourceMutationMonitor?.isReady == true,
+                  let staged = sourceAssignmentID, unchanged else { watch.stop(); return changed }
+            watch.stop()
+            session = staged
+        } else {
+            watch.flush()
+            guard watch.isReady else { watch.stop(); return changed }
+            batchAuthorityMonitors[path]?.stop()
+            session = UUID()
+            batchSourceSessions[path] = session
+            batchAuthorityMonitors[path] = watch
+        }
+        // Device numbers can change when a drive is connected again. The
+        // volume IDs were checked above and the files were just read.
+        plan.sourceFileID = Self.fileID(path)
+        plan.rootFileIDs = plan.rawRoots.map(Self.fileID)
+        let job = restoreJob(JobJournalRecord(job: old, plan: plan), interrupted: false, session: session)
+        job.recheckedAt = Date()
+        job.cardListing = proof.card
+        job.verifiedFileHashes = proof.hashes
+        job.savedAsPaths = proof.savedAs
+        job.verifiedFileIdentities = proof.identities
+        Self.carryCustodyFailures(into: job, from: jobs)
+        let accepted = Self.apply(event: proof.attestation, to: job)
+        let signed = Set(job.approvals.map(\.kind.blocker))
+        job.wipeBlockers.removeAll { signed.contains($0) }
+        guard accepted, job.awaitingApproval else {
+            retireBatchSourceAuthority(for: path)
+            return "The check did not confirm this card. Keep it and offload it again."
+        }
+        jobs[index] = job
+        guard persistJournal() else {
+            jobs[index] = old
+            retireBatchSourceAuthority(for: path)
+            return journalError ?? "Job history unavailable"
+        }
+        stopDestinationMonitoring(forSource: path)
+        armDestinationAuthority(for: job)
+        job.verifiedFileHashes.removeAll()
+        job.savedAsPaths.removeAll()
+        job.verifiedFileIdentities.removeAll()
+        // The watch starts on whatever folder is there now. It has to be the
+        // one that was read, on the drive that was counted.
+        if let moved = verdictLaneRoots(job).first(where: { ReviewProof.folderID($0) != proof.folders[$0] }) {
+            withdrawDestinationAuthority(job, reason: "destination \(volumeRelativePath(moved)) "
+                                         + "was replaced after it was checked", root: moved)
+        }
+        shootBook.record(job)
+        if job.destinationAuthorityWithdrawn == nil,
+           let roll = shootBook.data.rolls.first(where: { $0.runID == job.runID }) {
+            shootBook.editRoll(roll.id) {
+                $0.log.append(.init(text: "Card and copies read again. Every file matched."))
+            }
+        }
+        objectWillChange.send()
+        updateDockTile()
+        return job.destinationAuthorityWithdrawn
     }
 }

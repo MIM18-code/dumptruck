@@ -315,6 +315,12 @@ enum SetupFlowCheck {
                 "a symlinked destination folder was accepted: \(String(describing: model.lastSetupError))")
         require(!model.folderEndpoints.contains { $0.path.hasSuffix("/LINK") },
                 "a refused symlinked folder got a shelf tile")
+        // Folders that cannot share one path are refused before the source
+        // among them is taken off the rail.
+        let kept = model.sourcePath
+        require(kept != nil && !model.assignDroppedDestinations([kept!, realFolder]) && model.sourcePath == kept
+                    && model.lastSetupError?.contains("different paths") == true,
+                "a refused drop removed the staged source: \(String(describing: model.lastSetupError))")
         model.volumes = volumesBeforeDriveCheck
         model.lastSetupError = nil
 

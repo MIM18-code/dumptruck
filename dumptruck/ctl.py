@@ -1,29 +1,63 @@
 """dumptruck-ctl: drive the running Dumptruck app from a shell or an agent.
 
-    dumptruck-ctl status [--all]
-    dumptruck-ctl stage SOURCE [--label NAME]      volume name or absolute path
-    dumptruck-ctl label NAME
-    dumptruck-ctl reread | unstage
-    dumptruck-ctl add-dest PATH | remove-dest PATH | clear-dests
-    dumptruck-ctl mirror FOLDER | clear-mirror     /Volumes/X9/Raws, X9/Raws, or a folder in the staged drive
-    dumptruck-ctl start [--wait SECONDS] [--verify fast|full]
-    dumptruck-ctl job JOB | wait JOB [--timeout SECONDS] [--accept-copied]
-    dumptruck-ctl pause JOB | resume JOB
-    dumptruck-ctl stop JOB --confirm
-    dumptruck-ctl retry JOB [--settings current|saved]
-    dumptruck-ctl eject-check VOLUME
-    dumptruck-ctl eject VOLUME [--confirm | --force]
-    dumptruck-ctl raw '{"command": "status"}'
+  Offload
+    status [--all]                            volumes, bench, jobs, eject answers
+    stage SOURCE... [--label NAME] | stage-files FILE... [--add] | label NAME | reread | unstage
+    add-dest PATH... | add-folder FOLDER | remove-dest PATH | clear-dests | last-dests
+    mirror FOLDER | clear-mirror              /Volumes/X9/Raws, X9/Raws, or a folder in the staged drive
+    batch [list | add PATH... | label CARD NAME | remove CARD | clear --confirm | recheck | start]
+    preset [list | apply NAME | save NAME [--replace] | delete NAME --confirm]
+    start [--wait SECONDS] [--verify fast|full] | continue
+  Jobs
+    job JOB [--messages] | messages JOB --out FILE [--overwrite]
+    wait JOB [--timeout SECONDS] [--accept-copied]
+    pause JOB|--all | resume JOB|--all | stop JOB --confirm | retry JOB [--settings current|saved]
+    queue [list | hold | release | earlier JOB | later JOB | remove JOB]
+    eject-check VOLUME | eject VOLUME [--confirm | --force] | eject-dumped
+  Sign-off
+    approve JOB qc|editorial --by NAME --confirm
+    review JOB                                read the card and copies again so sign-off can go on
+  Shoot Day
+    project [--name N] [--day DATE|today] [--copies 2|3] [--qc on|off] [--editorial on|off]
+            [--fps RATE|clip] [--archive FOLDER|off]
+    rolls [--day DATE|all] [--issues] [--csv FILE] | roll ROLL
+    expect ROLL... [--unit UNIT] | unexpect ROLL | received ROLL
+    handoff ROLL --to NAME | card-return ROLL --to NAME | roll-note ROLL [--unit U] [--notes TEXT]
+    backup [list | add ROLL | retry BACKUP | cancel BACKUP --confirm | check]
+  Clips and checks
+    clips [QUERY] [--roll ROLL] [--flagged | --issues] [--page N] | clip CLIP
+    clip-note CLIP [--notes TEXT] [--flag on|off]
+    check-clip CLIP | check-roll ROLL [--quick] [--copy FOLDER] | reread-clip CLIP | reread-roll ROLL
+    check-drive FOLDER | repair ROLL_FOLDER --from FOLDER --confirm | verify-copy FOLDER
+    task [NAME] | stop-task NAME              clips, drive, review or verify
+  Records and app
+    history [--search TEXT] [--status S] [--when W] [--from DATE] [--to DATE] [--csv FILE]
+    wrap-report JOB... --out FOLDER
+    settings [NAME [VALUE]] | test-webhook | test-engine
+    update [status | check | download [--image DMG] | cancel | hide | install --confirm]
+    recovery-check | new-history --confirm
+    raw '{"command": "status"}'
 
 Every command goes through the same app code as the button it stands for,
 so jobs started here show in the window, Job History and the verdicts, and
 a refusal prints the reason the window would show. JOB is a job id (or its
-first 8+ characters) or a card label.
+first 8+ characters) or a card label. ROLL is a roll id or label; --day and
+--project pick another day or project. CLIP is a clip id or a file name.
 
-Exit codes: 0 done, 1 refused (the reason is printed), 2 usage, 3 the app is
-not answering, 4 `wait` timed out, 5 `wait` ended on a clean COPIED · NOT
-VERIFIED (Fast mode; `--accept-copied` makes that 0). `--json` prints the
-app's reply as is.
+approve signs for the person named with --by. An agent may run it only after
+that person has said they approve that card. The log records that the
+sign-off came from the command line.
+
+Checks that read media print their progress and end with the result. Use
+--no-wait to return at once, then `task` to read the result.
+
+Three things stay in the window: typing the webhook secret, accepting the
+camera makers' terms and playing clips.
+
+Exit codes: 0 done, 1 refused or a check found a problem (the reason is
+printed), 2 usage, 3 the app is not answering, 4 `wait` timed out, 5 `wait`
+ended on a clean COPIED · NOT VERIFIED (Fast mode; `--accept-copied` makes
+that 0). `--json` prints the app's reply as is.
 
 The socket: --socket, else $DUMPTRUCK_CONTROL_SOCKET, else
 $DUMPTRUCK_HOME/control.sock, else
@@ -196,12 +230,179 @@ def job_line(job):
     return line
 
 
+def print_job(job):
+    """One job with its sign-offs and messages."""
+    print(job_line(job))
+    if job.get("rules"):
+        print(f"  {job.get('project') or 'No project'}, {job.get('day')}: {job['rules']}")
+    for item in job.get("approvals", []):
+        print(f"  {item['kind']} approved by {item['reviewer']} at {item['at']}")
+    if job.get("pendingApprovals"):
+        print(f"  waiting for: {', '.join(job['pendingApprovals'])}")
+    if job.get("approvalRefusal"):
+        print(f"  sign-off: {job['approvalRefusal']}")
+        print(f"  review: {job.get('reviewRefusal') or 'ready to check (dumptruck-ctl review)'}")
+    for item in job.get("messages", []):
+        print(f"  {item['severity']}: {item['text']}")
+    for key, name in (("receiptPath", "receipt"), ("reportPath", "report")):
+        if job.get(key):
+            print(f"  {name}: {job[key]}")
+
+
+def print_batch(cards):
+    for card in cards:
+        size = f"  {_size(card['bytes'])}" if card.get("bytes") is not None else ""
+        print(f"  {card.get('label') or '-'}  {card['path']}{size}  {card['status']}")
+        if card.get("note"):
+            print(f"      {card['note']}")
+
+
+def print_roll(roll):
+    mark = "!" if roll.get("issue") else " "
+    print(f"{mark} {roll['label']}  [{roll['id'][:8]}]  {roll['day']}  {roll['unit']}  {roll['status']}"
+          + (f"  {roll['copies']} drives  {_size(roll['bytes'])}" if roll.get("run") else ""))
+    if roll.get("pendingApprovals"):
+        print(f"      waiting for: {', '.join(roll['pendingApprovals'])}")
+    for item in roll.get("unfinishedBackups", []):
+        print(f"      archive copy: {item['state']} {item.get('message', '')}".rstrip())
+    if "log" not in roll:
+        return
+    for folder in roll.get("folders", []):
+        print(f"      {folder}")
+    if roll.get("notes"):
+        print(f"      notes: {roll['notes']}")
+    if roll.get("cardReturnRefusal"):
+        print(f"      card return: {roll['cardReturnRefusal']}")
+    for entry in roll["log"]:
+        print(f"      {entry['at']}  {entry['by']}: {entry['text']}")
+
+
+def print_project(project):
+    archive = project.get("archive")
+    print(f"project: {project['name'] or '-'}")
+    print(f"shoot day: {project['day']}" + (" (today)" if project.get("usesToday") else ""))
+    print(f"verified drives needed: {project['copies']}")
+    print(f"picture and sound QC: {'required' if project['qc'] else 'off'}")
+    print(f"editorial sign-off: {'required' if project['editorial'] else 'off'}")
+    print(f"frame rate: {project.get('fps') or 'from each clip'}")
+    print("archive folder: " + (f"{archive['path']} ({'connected' if archive['connected'] else 'not connected'})"
+                                if archive else "off"))
+
+
+def print_backups(items):
+    for item in items:
+        print(f"{item['label']}  [{item['id'][:8]}]  {item['day']}  {item['state']}  {item['folder']}")
+        if item.get("message") and item["message"] != item["folder"]:
+            print(f"      {item['message']}")
+    if not items:
+        print("No archive copies.")
+
+
+def print_clips(found, page):
+    for clip in found["rows"]:
+        flag = "  flagged" if clip["flagged"] else ""
+        print(f"{clip['relative']}  [{clip['id']}]  {clip['label']}  {_size(clip['bytes'])}  "
+              f"{clip['status'] or 'not checked'}{flag}")
+    pages = max(1, -(-found["total"] // found["pageSize"]))
+    print(f"{found['total']} clips, page {page} of {pages}")
+    if found.get("skipped"):
+        print(f"{found['skipped']} receipts could not be read.")
+
+
+def print_clip(details):
+    clip = details["clip"]
+    print(f"{clip['relative']}  [{clip['id']}]")
+    for line in (f"{clip['day']}  {clip['project']}  {clip['label']}", clip["spec"],
+                 "  ".join(filter(None, (clip["camera"], clip["reel"], clip["timecode"], _size(clip["bytes"]))))):
+        if line.strip():
+            print(f"  {line}")
+    print(f"  check: {clip['status'] or 'not checked'}"
+          + (f" ({details['checked']}, {details['checkedPath']})" if details.get("checked") else ""))
+    for finding in details["findings"]:
+        print(f"      {finding}")
+    if details["suspects"]:
+        print(f"  damaged clips on this roll: {details['suspects']} (reread-clip or reread-roll checks the card)")
+    print(f"  flagged: {'yes' if clip['flagged'] else 'no'}")
+    if details["notes"]:
+        print(f"  notes: {details['notes']}")
+    for copy in details["copies"]:
+        kind = "archive" if copy["secondary"] else "copy"
+        other = "" if copy["run"] == clip["run"] else "  (same file, another roll)"
+        print(f"  {kind}: {copy['path']}  {'mounted' if copy['online'] else 'offline'}{other}")
+
+
+def print_task(task):
+    if task.get("running"):
+        print(f"{task['name']}: running  {task.get('detail', '')}".rstrip())
+        return
+    if not task.get("id"):
+        print(f"{task['name']}: not run")
+        return
+    if task.get("result"):
+        print(task["result"])
+    for roll in task.get("rolls", []):
+        print(f"  {'ok ' if roll['clean'] else 'BAD'} {roll['path']}  {roll['matched']} matched")
+        for issue in roll["issues"]:
+            print(f"      {issue}")
+        if roll["canRepair"] and not roll["clean"]:
+            print("      dumptruck-ctl repair can restore it from another copy")
+    for line in task.get("problems", []) + task.get("issues", []):
+        print(f"  {line}")
+    if task.get("recoveryFolder"):
+        print(f"  replaced files: {task['recoveryFolder']}")
+    for path in task.get("reports", []):
+        print(f"  {path}")
+    if task.get("error"):
+        print(task["error"], file=sys.stderr)
+
+
+def print_update(update):
+    print(f"installed: {update['current'] or '?'}")
+    print(f"available: {update.get('available', '-')}")
+    print(f"state: {update['phase']}")
+    if update.get("available") and update.get("blocker"):
+        print(f"install: {update['blocker']}")
+
+
+def print_details(reply):
+    """Whatever a reply carries besides its message."""
+    if reply.get("batch"):
+        print_batch(reply["batch"])
+    for roll in reply.get("rolls", []):
+        print_roll(roll)
+    if reply.get("roll"):
+        print_roll(reply["roll"])
+    if reply.get("project") and isinstance(reply["project"], dict):
+        print_project(reply["project"])
+    if "backups" in reply:
+        print_backups(reply["backups"])
+    if reply.get("clips"):
+        print_clips(reply["clips"], reply.get("page", 1))
+    if reply.get("clip"):
+        print_clip(reply["clip"])
+    for preset in reply.get("presets", []):
+        print(f"{preset['name']}  {preset['project'] or 'no project'}  {preset['verify']}  "
+              + ", ".join(preset["destinations"] + preset["extraFolders"])
+              + (f"  into {preset['mirrorFolder']}" if preset["mirrorFolder"] else ""))
+    for item in reply.get("settings", []):
+        print(f"{item['name']}: {item['value'] or '-'}    {item['about']} ({item['values']})")
+    for task in reply.get("tasks", []) + ([reply["task"]] if reply.get("task") else []):
+        print_task(task)
+    if reply.get("update"):
+        print_update(reply["update"])
+    for key in ("html", "pdf"):
+        if reply.get(key):
+            print(reply[key])
+
+
 def print_status(state, show_all):
     app = state["app"]
     print(f"Dumptruck {app.get('version', '?')} (pid {app.get('pid')}, {app.get('bundleID')}, "
           f"protocol {app.get('protocol', '?')})")
     for key, label in (("journalError", "journal"), ("engineError", "engine"),
-                       ("lastSetupError", "last refusal"), ("lastEjectError", "eject")):
+                       ("recoveryBlocked", "recovery"), ("shootDayError", "shoot day"),
+                       ("lastSetupError", "last refusal"), ("lastEjectError", "eject"),
+                       ("updateAvailable", "newer version")):
         if app.get(key):
             print(f"  {label}: {app[key]}")
     print("\nVolumes")
@@ -228,10 +429,17 @@ def print_status(state, show_all):
     print_card_folders(bench)
     if bench.get("stagedRetry"):
         print(f"  staged retry: {bench['stagedRetry']} ({bench.get('retrySettings')} settings)")
+    if bench.get("continues"):
+        print(f"  card seen before: `continue` uses {', '.join(bench['continues']['folders'])}")
+    if bench.get("batch"):
+        print("  batch:")
+        print_batch(bench["batch"])
     if bench.get("startBlockedReason"):
         print(f"  start: {bench['startBlockedReason']}")
     else:
         print("  start: ready")
+    if app.get("dispatchPaused"):
+        print("  queue: on hold")
     jobs = state["jobs"]
     shown = jobs if show_all else [j for j in jobs if j.get("running")] + \
         [j for j in jobs if not j.get("running")][:10]
@@ -255,119 +463,363 @@ def print_card_folders(bench):
 
 # ---------------------------------------------------------------- commands
 
+def _on(value):
+    if value not in ("on", "off"):
+        raise argparse.ArgumentTypeError("on or off")
+    return value == "on"
+
+
+def file_arg(value):
+    """A file on this Mac, resolved against the caller's directory."""
+    return os.path.abspath(os.path.expanduser(value))
+
+
+def _given(args, **keys):
+    """The options the caller set, under the names the app reads."""
+    return {name: getattr(args, attr) for name, attr in keys.items() if getattr(args, attr) is not None}
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
-        prog="dumptruck-ctl", description="Drive the running Dumptruck app.",
-        epilog="Exit codes: 0 done, 1 refused, 2 usage, 3 app not answering, 4 wait timed out, "
-        "5 wait ended COPIED · NOT VERIFIED (clean Fast-mode copy).")
+        prog="dumptruck-ctl", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        usage="dumptruck-ctl [--socket PATH] [--json] [--timeout SECONDS] COMMAND ...")
     parser.add_argument("--socket", default=None, help="control socket path")
     parser.add_argument("--json", action="store_true", help="print the app's JSON reply")
-    parser.add_argument("--timeout", type=float, default=90.0, help="seconds to wait for a reply")
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    parser.add_argument("--timeout", type=float, default=None,
+                        help="seconds to wait for a reply (default 90; 900 for sign-off and wrap reports)")
+    sub = parser.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
 
-    p = sub.add_parser("status", help="volumes, bench, jobs, eject answers")
+    def command(name, help_text, make, into=sub, **defaults):
+        p = into.add_parser(name, help=help_text, description=help_text)
+        p.set_defaults(make=make, **defaults)
+        return p
+
+    def group(name, help_text, first):
+        """A command with actions; without one it lists."""
+        p = command(name, help_text, lambda a: first)
+        return p.add_subparsers(dest="action", metavar="ACTION")
+
+    def confirm(p, help_text="yes, do it"):
+        p.add_argument("--confirm", action="store_true", help=help_text)
+
+    def job(p):
+        p.add_argument("job", help="job id or card label")
+
+    # Offload
+    p = command("status", "volumes, bench, jobs, eject answers", lambda a: {"command": "status"})
     p.add_argument("--all", action="store_true", help="list every job, not the last 10")
-    p = sub.add_parser("stage", help="stage a source card or folder")
-    p.add_argument("source")
-    p.add_argument("--label", help="card name")
-    p = sub.add_parser("label", help="set the staged card's name")
+    def places(values):
+        """One path is staged alone; several together, like a selection on the shelf."""
+        found = [path_arg(v) for v in values]
+        return {"path": found[0]} if len(found) == 1 else {"paths": found}
+
+    p = command("stage", "stage a source card or folder; several go to the batch",
+                lambda a: dict({"command": "stage-source"}, **places(a.source), **_given(a, label="label")))
+    p.add_argument("source", nargs="+", metavar="SOURCE")
+    p.add_argument("--label", help="card name, for one source")
+    p = command("stage-files", "stage files as the source",
+                lambda a: {"command": "stage-files", "paths": [file_arg(f) for f in a.files], "add": a.add})
+    p.add_argument("files", nargs="+", metavar="FILE")
+    p.add_argument("--add", action="store_true", help="keep the staged source and add these beside it")
+    p = command("label", "set the staged card's name", lambda a: {"command": "set-label", "label": a.name})
     p.add_argument("name")
-    sub.add_parser("reread", help="re-read the staged card")
-    sub.add_parser("unstage", help="remove the staged source")
-    p = sub.add_parser("add-dest", help="add a destination drive or folder")
+    command("reread", "re-read the staged card", lambda a: {"command": "reread-source"})
+    command("unstage", "remove the staged source", lambda a: {"command": "clear-source"})
+    p = command("add-dest", "add destination drives or folders",
+                lambda a: dict({"command": "stage-destination"}, **places(a.path)))
+    p.add_argument("path", nargs="+", metavar="PATH")
+    p = command("add-folder", "also copy to another folder on a drive that is already a destination",
+                lambda a: {"command": "add-extra-folder", "path": path_arg(a.path)})
+    p.add_argument("path", metavar="FOLDER")
+    p = command("remove-dest", "remove a destination",
+                lambda a: {"command": "remove-destination", "path": path_arg(a.path)})
     p.add_argument("path")
-    p = sub.add_parser("remove-dest", help="remove a destination")
-    p.add_argument("path")
-    sub.add_parser("clear-dests", help="remove every destination")
-    p = sub.add_parser("mirror", help="mirror this folder to every destination: /Volumes/X9/Raws, "
-                       "X9/Raws (drive name first), or Raws (inside the one staged drive)")
+    command("clear-dests", "remove every destination", lambda a: {"command": "clear-destinations"})
+    command("last-dests", "use the last destinations again", lambda a: {"command": "use-last-destinations"})
+    p = command("mirror", "mirror this folder to every destination: /Volumes/X9/Raws, "
+                "X9/Raws (drive name first), or Raws (inside the one staged drive)",
+                lambda a: {"command": "set-mirror-folder", "path": mirror_arg(a.folder)})
     p.add_argument("folder")
-    sub.add_parser("clear-mirror", help="copy to the top of each destination")
-    p = sub.add_parser("start", help="press Start")
-    p.add_argument("--wait", type=float, default=0.0, metavar="SECONDS",
-                   help="keep trying while the card is still being read")
-    p.add_argument("--verify", choices=["fast", "full"],
-                   help="this job only: fast (size check, ends COPIED · NOT VERIFIED) or full; "
-                   "the saved Verification setting is not changed")
-    p = sub.add_parser("job", help="one job's state")
-    p.add_argument("job")
-    p = sub.add_parser("wait", help="wait for a job to finish; exit 0 when verified, "
-                       "5 on a clean Fast-mode copy")
-    p.add_argument("job")
+    command("clear-mirror", "copy to the top of each destination", lambda a: {"command": "clear-mirror-folder"})
+
+    batch = group("batch", "several cards at once", {"command": "batch"})
+    command("list", "the cards in the batch", lambda a: {"command": "batch"}, batch)
+    p = command("add", "add cards or folders",
+                lambda a: {"command": "batch", "action": "add", "paths": [path_arg(v) for v in a.paths]}, batch)
+    p.add_argument("paths", nargs="+", metavar="PATH")
+    p = command("label", "name a card in the batch",
+                lambda a: {"command": "batch", "action": "label", "card": path_arg(a.card), "label": a.name}, batch)
+    p.add_argument("card")
+    p.add_argument("name")
+    p = command("remove", "remove a card from the batch",
+                lambda a: {"command": "batch", "action": "remove", "card": path_arg(a.card)}, batch)
+    p.add_argument("card")
+    confirm(command("clear", "empty the batch (needs --confirm)",
+                    lambda a: {"command": "batch", "action": "clear", "confirm": a.confirm}, batch))
+    command("recheck", "read the cards again", lambda a: {"command": "batch", "action": "recheck"}, batch)
+
+    preset = group("preset", "saved destinations and settings", {"command": "presets"})
+    command("list", "the saved presets", lambda a: {"command": "presets"}, preset)
+    p = command("apply", "use a preset", lambda a: {"command": "apply-preset", "preset": a.name}, preset)
+    p.add_argument("name")
+    p = command("save", "save the current destinations and settings",
+                lambda a: {"command": "save-preset", "preset": a.name, "replace": a.replace}, preset)
+    p.add_argument("name")
+    p.add_argument("--replace", action="store_true", help="save over a preset with this name")
+    p = command("delete", "delete a preset (needs --confirm)",
+                lambda a: {"command": "delete-preset", "preset": a.name, "confirm": a.confirm}, preset)
+    p.add_argument("name")
+    confirm(p)
+
+    for p in (command("start", "press Start", lambda a: dict({"command": "start"}, **_given(a, verify="verify"))),
+              command("start", "start the batch and leave the other staged card",
+                      lambda a: dict({"command": "start", "batch": True}, **_given(a, verify="verify")), batch)):
+        p.add_argument("--wait", dest="start_wait", type=float, default=0.0, metavar="SECONDS",
+                       help="keep trying while cards are still being read")
+        p.add_argument("--verify", choices=["fast", "full"],
+                       help="this run only: fast (size check, ends COPIED · NOT VERIFIED) or full; "
+                       "the saved Verification setting is not changed")
+    command("continue", "copy a card seen before into its earlier folders", lambda a: {"command": "continue-card"})
+
+    # Jobs
+    p = command("job", "one job's state", lambda a: {"command": "job", "job": a.job, "messages": a.messages})
+    job(p)
+    p.add_argument("--messages", action="store_true", help="every message, not the last 20")
+    p = command("messages", "save all of a job's messages to a text file", lambda a: {
+        "command": "export-messages", "job": a.job, "file": file_arg(a.out), "overwrite": a.overwrite})
+    job(p)
+    p.add_argument("--out", required=True, metavar="FILE", help="where to save it")
+    p.add_argument("--overwrite", action="store_true", help="replace the file")
+    p = command("wait", "wait for a job to finish; exit 0 when verified, 5 on a clean Fast-mode copy", None)
+    job(p)
     p.add_argument("--timeout", dest="wait_timeout", type=float, default=0.0,
                    help="give up after SECONDS (default: never)")
     p.add_argument("--interval", type=float, default=2.0)
     p.add_argument("--accept-copied", action="store_true",
                    help="exit 0 on a clean COPIED · NOT VERIFIED (Fast mode) too")
     for name in ("pause", "resume"):
-        p = sub.add_parser(name, help=f"{name} a running transfer")
-        p.add_argument("job")
-    p = sub.add_parser("stop", help="stop a transfer (needs --confirm)")
-    p.add_argument("job")
-    p.add_argument("--confirm", action="store_true", help="yes, stop it")
-    p = sub.add_parser("retry", help="Stage Retry for a finished job")
-    p.add_argument("job")
+        p = command(name, f"{name} a running transfer",
+                    lambda a: {"command": a.cmd, "all": True} if a.all else {"command": a.cmd, "job": a.job})
+        which = p.add_mutually_exclusive_group(required=True)
+        which.add_argument("job", nargs="?", help="job id or card label")
+        which.add_argument("--all", action="store_true", help="every transfer")
+    p = command("stop", "stop a transfer (needs --confirm)",
+                lambda a: {"command": "stop", "job": a.job, "confirm": a.confirm})
+    job(p)
+    confirm(p, "yes, stop it")
+    p = command("retry", "Stage Retry for a finished job",
+                lambda a: dict({"command": "stage-retry", "job": a.job}, **_given(a, settings="settings")))
+    job(p)
     p.add_argument("--settings", choices=["current", "saved"])
-    p = sub.add_parser("eject-check", help="what Eject would do, without ejecting")
+    queue = group("queue", "waiting transfers", {"command": "queue"})
+    command("list", "the waiting transfers", lambda a: {"command": "queue"}, queue)
+    command("hold", "hold waiting transfers", lambda a: {"command": "queue", "action": "hold"}, queue)
+    command("release", "start waiting transfers again", lambda a: {"command": "queue", "action": "release"}, queue)
+    for name in ("earlier", "later"):
+        p = command(name, f"move a waiting transfer {name}",
+                    lambda a: {"command": "queue", "action": a.action, "job": a.job}, queue)
+        job(p)
+    job(command("remove", "remove a waiting transfer from the queue",
+                lambda a: {"command": "queue", "action": "remove", "job": a.job}, queue))
+    p = command("eject-check", "what Eject would do, without ejecting",
+                lambda a: {"command": "eject-check", "volume": a.volume})
     p.add_argument("volume")
-    p = sub.add_parser("eject", help="eject a volume")
+    p = command("eject", "eject a volume", lambda a: {"command": "eject", "volume": a.volume,
+                                                      "confirm": a.confirm, "force": a.force})
     p.add_argument("volume")
-    p.add_argument("--confirm", action="store_true",
-                   help="eject past a warning when no copy is in progress (a Fast-mode or "
-                   "failed run, a card not SAFE TO CLEAR)")
+    confirm(p, "eject past a warning when no copy is in progress (a Fast-mode or "
+            "failed run, a card not SAFE TO CLEAR)")
     p.add_argument("--force", action="store_true",
                    help="eject while a transfer is reading or writing it, which can damage that copy")
-    p = sub.add_parser("raw", help="send a raw JSON request")
+    command("eject-dumped", "eject every offloaded card that is SAFE TO CLEAR",
+            lambda a: {"command": "eject-dumped"})
+
+    # Sign-off
+    p = command("approve", "record a sign-off for the person named with --by. Run it only after that person "
+                "has said they approve this card. The last sign-off can release the card and eject it.",
+                lambda a: {"command": "approve", "job": a.job, "kind": a.kind, "reviewer": a.by,
+                           "confirm": a.confirm}, reply=900.0)
+    job(p)
+    p.add_argument("kind", choices=["qc", "editorial"])
+    p.add_argument("--by", required=True, metavar="NAME", help="who approved the card")
+    confirm(p, "yes, that person approved this card")
+
+    def check(name, help_text, make):
+        p = command(name, help_text, make, polls=True)
+        p.add_argument("--no-wait", action="store_true", help="return at once; `task` reads the result")
+        return p
+
+    def roll(p, many=False):
+        if many:
+            p.add_argument("rolls", nargs="+", metavar="ROLL")
+        else:
+            p.add_argument("roll", help="roll id or label")
+        p.add_argument("--day", help="YYYY-MM-DD or today (default: the active shoot day)")
+        p.add_argument("--project", help="project name (default: the active project)")
+
+    def about(a, **more):
+        return dict({"roll": a.roll}, **_given(a, day="day", project="project"), **more)
+
+    p = check("review", "read the card and every copy again so a paused sign-off can go on",
+              lambda a: {"command": "review", "job": a.job})
+    job(p)
+
+    # Shoot Day
+    p = command("project", "show or change the active project's rules",
+                lambda a: dict({"command": "project"}, **_given(
+                    a, name="name", day="day", copies="copies", qc="qc", editorial="editorial", fps="fps"),
+                    **({"archive": path_arg(a.archive)} if a.archive else {})))
+    p.add_argument("--name", help="make this the active project")
+    p.add_argument("--day", help="shoot day: YYYY-MM-DD, or today to follow the calendar")
+    p.add_argument("--copies", type=int, choices=[2, 3], help="verified drives a card needs")
+    p.add_argument("--qc", type=_on, metavar="on|off", help="require picture and sound QC")
+    p.add_argument("--editorial", type=_on, metavar="on|off", help="require editorial sign-off")
+    p.add_argument("--fps", help="expected frame rate, or clip for each clip's own rate")
+    p.add_argument("--archive", metavar="FOLDER|off", help="folder for automatic archive copies")
+    p = command("rolls", "the roll call", lambda a: dict(
+        {"command": "rolls", "issues": a.issues, "overwrite": a.overwrite}, **_given(a, day="day", project="project"),
+        **({"csv": file_arg(a.csv)} if a.csv else {})))
+    p.add_argument("--day", help="YYYY-MM-DD, today or all (default: the active shoot day)")
+    p.add_argument("--project", help="project name (default: the active project)")
+    p.add_argument("--issues", action="store_true", help="only rolls that need attention")
+    p.add_argument("--csv", metavar="FILE", help="save the list as CSV")
+    p.add_argument("--overwrite", action="store_true", help="replace the CSV file")
+    roll(command("roll", "one roll and its log", lambda a: dict({"command": "roll"}, **about(a))))
+    p = command("expect", "add expected rolls", lambda a: dict(
+        {"command": "expect-rolls", "names": a.rolls}, **_given(a, unit="unit", day="day", project="project")))
+    roll(p, many=True)
+    p.add_argument("--unit", help="unit (default: Camera A)")
+    roll(command("unexpect", "remove an expected roll",
+                 lambda a: dict({"command": "remove-expected"}, **about(a))))
+    roll(command("received", "mark an expected roll received",
+                 lambda a: dict({"command": "mark-received"}, **about(a))))
+    p = command("handoff", "log a drive handoff", lambda a: dict({"command": "hand-off"}, **about(a, to=a.to)))
+    roll(p)
+    p.add_argument("--to", required=True, metavar="NAME")
+    p = command("card-return", "log a cleared card going back to camera",
+                lambda a: dict({"command": "return-card"}, **about(a, to=a.to)))
+    roll(p)
+    p.add_argument("--to", required=True, metavar="NAME")
+    p = command("roll-note", "change a roll's unit or notes",
+                lambda a: dict({"command": "roll-details"}, **about(a), **_given(a, unit="unit", notes="notes")))
+    roll(p)
+    p.add_argument("--unit")
+    p.add_argument("--notes")
+    backup = group("backup", "archive copies", {"command": "backups"})
+    command("list", "queued and finished archive copies", lambda a: {"command": "backups"}, backup)
+    roll(command("add", "queue an archive copy of a verified roll",
+                 lambda a: dict({"command": "add-backup"}, **about(a)), backup))
+    p = command("retry", "queue a failed or cancelled archive copy again",
+                lambda a: {"command": "retry-backup", "backup": a.backup}, backup)
+    p.add_argument("backup", help="archive copy id or roll label")
+    p = command("cancel", "cancel an archive copy (needs --confirm)",
+                lambda a: {"command": "cancel-backup", "backup": a.backup, "confirm": a.confirm}, backup)
+    p.add_argument("backup", help="archive copy id or roll label")
+    confirm(p)
+    command("check", "look for the archive drives now", lambda a: {"command": "check-backup-connections"}, backup)
+
+    # Clips and checks
+    def clip(p):
+        p.add_argument("clip", help="clip id or file name")
+        p.add_argument("--roll", help="look for the name on this roll only")
+        p.add_argument("--day", help="the roll's shoot day")
+        p.add_argument("--project", help="the roll's project")
+
+    def which(a, **more):
+        return dict({"clip": a.clip}, **_given(a, roll="roll", day="day", project="project"), **more)
+
+    p = command("clips", "search the clip list", lambda a: dict(
+        {"command": "clips", "query": a.query, "flagged": a.flagged, "issues": a.issues, "page": a.page},
+        **_given(a, roll="roll", day="day", project="project")))
+    p.add_argument("query", nargs="?", default="")
+    p.add_argument("--roll", help="only this roll")
+    p.add_argument("--day", help="the roll's shoot day")
+    p.add_argument("--project", help="the roll's project")
+    some = p.add_mutually_exclusive_group()
+    some.add_argument("--flagged", action="store_true", help="only flagged clips")
+    some.add_argument("--issues", action="store_true", help="only clips with QC issues")
+    p.add_argument("--page", type=int, default=1)
+    clip(command("clip", "one clip and its copies", lambda a: dict({"command": "clip"}, **which(a))))
+    p = command("clip-note", "save a clip's notes or flag; what you leave out stays the same",
+                lambda a: dict({"command": "clip-note"}, **which(a), **_given(a, notes="notes", flag="flag")))
+    clip(p)
+    p.add_argument("--notes")
+    p.add_argument("--flag", type=_on, metavar="on|off")
+    p = check("check-clip", "check one clip's file, picture and sound", lambda a: dict(
+        {"command": "check-clips"}, **which(a), **({"copy": path_arg(a.copy)} if a.copy else {})))
+    clip(p)
+    p.add_argument("--copy", metavar="PATH", help="check this copy (default: the first mounted one)")
+    p = check("check-roll", "check every clip on a roll",
+              lambda a: dict({"command": "check-clips", "quick": a.quick}, **about(a),
+                             **({"copy": path_arg(a.copy)} if a.copy else {})))
+    roll(p)
+    p.add_argument("--copy", metavar="FOLDER", help="check the roll in this folder (default: the first mounted copy)")
+    p.add_argument("--quick", action="store_true", help="only look for damaged frames in ProRes clips")
+    clip(check("reread-clip", "read a damaged clip from the card again; exit 0 when the card matches the copy",
+               lambda a: dict({"command": "check-clips", "card": True}, **which(a))))
+    roll(check("reread-roll", "read a roll's damaged clips from the card again; exit 0 when the card matches the copy",
+               lambda a: dict({"command": "check-clips", "card": True}, **about(a))))
+    p = check("check-drive", "check every roll in a folder or on a drive against its saved checksums",
+              lambda a: {"command": "check-drive", "path": path_arg(a.path)})
+    p.add_argument("path", metavar="FOLDER")
+    p = check("repair", "restore a damaged roll from another copy (after check-drive; needs --confirm)",
+              lambda a: {"command": "repair-roll", "path": path_arg(a.path), "from": path_arg(a.donor),
+                         "confirm": a.confirm})
+    p.add_argument("path", metavar="ROLL_FOLDER")
+    p.add_argument("--from", dest="donor", required=True, metavar="FOLDER", help="a good copy of the same roll")
+    confirm(p)
+    p = check("verify-copy", "verify one card folder against its saved checksums",
+              lambda a: {"command": "verify-copy", "path": path_arg(a.path)})
+    p.add_argument("path", metavar="FOLDER")
+    tasks = ["clips", "drive", "review", "verify"]
+    p = command("task", "the running or last checks", lambda a: dict({"command": "task"}, **_given(a, name="name")))
+    p.add_argument("name", nargs="?", choices=tasks)
+    p = command("stop-task", "stop a check", lambda a: {"command": "stop-task", "name": a.name})
+    p.add_argument("name", choices=tasks)
+
+    # Records and app
+    p = command("history", "search job history", lambda a: dict(
+        {"command": "history", "overwrite": a.overwrite},
+        **_given(a, search="search", status="status", when="when", to="to", sort="sort", **{"from": "since"}),
+        **({"csv": file_arg(a.csv)} if a.csv else {})))
+    p.add_argument("--search")
+    p.add_argument("--status", choices=["all", "safe", "verified", "attention", "live"])
+    p.add_argument("--when", choices=["all", "today", "24h", "7d", "30d"])
+    p.add_argument("--from", dest="since", metavar="DATE", help="first day, YYYY-MM-DD")
+    p.add_argument("--to", metavar="DATE", help="last day, YYYY-MM-DD")
+    p.add_argument("--sort", choices=["newest", "oldest", "name", "name-reversed", "size"])
+    p.add_argument("--csv", metavar="FILE", help="save the list as CSV")
+    p.add_argument("--overwrite", action="store_true", help="replace the CSV file")
+    p = command("wrap-report", "one report for several cards", lambda a: {
+        "command": "wrap-report", "jobs": a.jobs, "folder": file_arg(a.out)}, reply=900.0)
+    p.add_argument("jobs", nargs="+", metavar="JOB")
+    p.add_argument("--out", required=True, metavar="FOLDER", help="where to save it")
+    p = command("settings", "show or change settings", lambda a: dict(
+        {"command": "settings"}, **_given(a, name="name"),
+        **({} if a.value is None else {"value": path_arg(a.value) if a.name == "engine" else a.value})))
+    p.add_argument("name", nargs="?")
+    p.add_argument("value", nargs="?")
+    command("test-webhook", "send a test webhook", lambda a: {"command": "test-webhook"})
+    command("test-engine", "ask the engine for its version", lambda a: {"command": "test-engine"})
+    update = group("update", "newer versions", {"command": "update"})
+    command("status", "the installed and available versions", lambda a: {"command": "update"}, update)
+    command("check", "ask GitHub for a newer version", lambda a: {"command": "update", "action": "check"}, update)
+    p = command("download", "download and check the update", lambda a: dict(
+        {"command": "update", "action": "download"}, **({"image": file_arg(a.image)} if a.image else {})), update)
+    p.add_argument("--image", metavar="DMG", help="use this disk image instead of downloading (private build)")
+    command("cancel", "cancel or discard the update", lambda a: {"command": "update", "action": "cancel"}, update)
+    command("hide", "hide this version's notice", lambda a: {"command": "update", "action": "hide"}, update)
+    p = command("install", "install the update and reopen Dumptruck (needs --confirm)",
+                lambda a: {"command": "update", "action": "install", "confirm": a.confirm}, update)
+    confirm(p)
+    command("recovery-check", "check again whether an interrupted copy has ended",
+            lambda a: {"command": "recovery-check"})
+    p = command("new-history", "replace a job history that cannot be read (needs --confirm)",
+                lambda a: {"command": "new-history", "confirm": a.confirm})
+    confirm(p)
+    p = command("raw", "send a raw JSON request", lambda a: json.loads(a.payload))
     p.add_argument("payload")
     return parser
-
-
-def payload_for(args):
-    cmd = args.cmd
-    simple = {
-        "status": {"command": "status"},
-        "reread": {"command": "reread-source"},
-        "unstage": {"command": "clear-source"},
-        "clear-dests": {"command": "clear-destinations"},
-        "clear-mirror": {"command": "clear-mirror-folder"},
-    }
-    if cmd in simple:
-        return simple[cmd]
-    if cmd == "start":
-        out = {"command": "start"}
-        if args.verify:
-            out["verify"] = args.verify
-        return out
-    if cmd == "stage":
-        out = {"command": "stage-source", "path": path_arg(args.source)}
-        if args.label is not None:
-            out["label"] = args.label
-        return out
-    if cmd == "label":
-        return {"command": "set-label", "label": args.name}
-    if cmd == "add-dest":
-        return {"command": "stage-destination", "path": path_arg(args.path)}
-    if cmd == "remove-dest":
-        return {"command": "remove-destination", "path": path_arg(args.path)}
-    if cmd == "mirror":
-        return {"command": "set-mirror-folder", "path": mirror_arg(args.folder)}
-    if cmd in ("job", "pause", "resume"):
-        return {"command": cmd, "job": args.job}
-    if cmd == "stop":
-        return {"command": "stop", "job": args.job, "confirm": args.confirm}
-    if cmd == "retry":
-        out = {"command": "stage-retry", "job": args.job}
-        if args.settings:
-            out["settings"] = args.settings
-        return out
-    if cmd == "eject-check":
-        return {"command": "eject-check", "volume": args.volume}
-    if cmd == "eject":
-        return {"command": "eject", "volume": args.volume,
-                "confirm": args.confirm, "force": args.force}
-    if cmd == "raw":
-        return json.loads(args.payload)
-    raise SystemExit(f"unknown command {cmd}")
 
 
 def report(args, reply):
@@ -378,16 +830,52 @@ def report(args, reply):
     elif args.cmd == "status":
         print_status(reply["state"], args.all)
     elif args.cmd == "job":
-        print(job_line(reply["job"]))
+        print_job(reply["job"])
     else:
-        print(reply.get("message", "done"))
+        if reply.get("message", "done"):
+            print(reply.get("message", "done"))
         if reply.get("note"):
             print(f"note: {reply['note']}")
-        if args.cmd in ("add-dest", "stage", "label") and reply.get("bench"):
+        if args.cmd in ("add-dest", "add-folder", "last-dests", "stage", "stage-files", "label") and reply.get("bench"):
             print_card_folders(reply["bench"])
         for job in reply.get("jobs", []):
             print("  " + job_line(job))
+        print_details(reply)
     return EXIT_OK if reply.get("ok") else EXIT_REFUSED
+
+
+def run_check(args, path, reply):
+    """Follow a check to its end. Exit 0 only when it found nothing wrong."""
+    task, last = reply["task"], None
+    if not args.json:
+        print(reply["message"], flush=True)
+    try:
+        while task.get("running"):
+            time.sleep(0.5)
+            reply = request(path, {"command": "task", "name": task["name"], "id": task["id"]}, args.timeout)
+            if not reply.get("ok"):
+                return report(args, reply)
+            task = reply["task"]
+            line = task.get("detail")
+            if line and line != last and not args.json:
+                print(line, flush=True)
+                last = line
+    except KeyboardInterrupt:
+        print(f"\nThe check is still running. Stop it with dumptruck-ctl stop-task {task['name']}.", file=sys.stderr)
+        return EXIT_REFUSED
+    if args.json:
+        print(json.dumps(reply, indent=2, sort_keys=True))
+    else:
+        print_task(task)
+    return EXIT_OK if task.get("clean") else EXIT_REFUSED
+
+
+def run_download(args, path, reply):
+    while (reply.get("update") or {}).get("phase") in ("downloading", "verifying", "cancelling"):
+        time.sleep(1.0)
+        reply = request(path, {"command": "update"}, args.timeout)
+    code = report(args, reply)
+    return code if (reply.get("update") or {}).get("phase") == "ready" else EXIT_REFUSED
 
 
 def run_wait(args, path):
@@ -429,8 +917,30 @@ def run_wait(args, path):
         time.sleep(max(0.2, args.interval))
 
 
+def _empty(args):
+    """The first argument given as "", such as an unset shell variable. The app
+    would read it as left out and act on something else."""
+    may = {"query", "notes", "value", "search", "label"}
+    if args.cmd == "label" or getattr(args, "action", None) == "label":
+        may.add("name")
+    for name, value in vars(args).items():
+        values = value if isinstance(value, list) else [value]
+        if name not in may and any(isinstance(v, str) and not v.strip() for v in values):
+            return name
+    return None
+
+
 def main(argv=None):
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    empty = _empty(args)
+    if empty:
+        # "--copy", or the plain name of an argument without dashes.
+        flag = {"donor": "from", "since": "from"}.get(empty, empty)
+        given = argv if argv is not None else sys.argv[1:]
+        parser.error(f"{'--' if any(str(v).split('=')[0] == '--' + flag for v in given) else ''}{flag} cannot be empty")
+    if args.timeout is None:
+        args.timeout = getattr(args, "reply", 90.0)
     path = args.socket or default_socket_path()
     if path == "off":
         # The app reads "off" as no socket at all; it is not a path to try.
@@ -440,25 +950,31 @@ def main(argv=None):
         if args.cmd == "wait":
             return run_wait(args, path)
         try:
-            payload = payload_for(args)
+            payload = args.make(args)
         except json.JSONDecodeError as exc:
             print(f"raw: not JSON ({exc})", file=sys.stderr)
             return EXIT_USAGE
         reply = request(path, payload, args.timeout)
-        if args.cmd == "start" and args.wait > 0:
-            deadline = time.monotonic() + args.wait
-            bench = reply.get("bench") or {}
-            session = bench.get("session")
-            if session:
-                # Pin the card and its destinations from the same first reply,
-                # so a retry cannot copy to drives picked after the command ran.
-                payload = dict(payload, expectSession=session,
+        if getattr(args, "start_wait", 0) > 0:
+            deadline = time.monotonic() + args.start_wait
+            bench = reply.get("bench")
+            if bench:
+                # Pin the cards and their destinations from the same first
+                # reply, so a retry cannot copy another card, or copy to
+                # drives picked after the command ran.
+                payload = dict(payload, expectSession=bench.get("session") or "",
+                               expectBatch=[card["id"] for card in bench.get("batch", [])],
                                expectDestinations=bench.get("destinations", []),
                                expectMirrorFolder=bench.get("mirrorFolder") or "",
-                               expectExtraFolders=bench.get("extraFolders", []))
+                               expectExtraFolders=bench.get("extraFolders", []),
+                               expectPins=reply.get("pins"))
             while not reply.get("ok") and reply.get("retryable") and time.monotonic() < deadline:
                 time.sleep(1.0)
                 reply = request(path, payload, args.timeout)
+        if reply.get("ok") and getattr(args, "polls", False) and not args.no_wait:
+            return run_check(args, path, reply)
+        if reply.get("ok") and args.cmd == "update" and args.action == "download":
+            return run_download(args, path, reply)
         return report(args, reply)
     except Unreachable as exc:
         print(str(exc), file=sys.stderr)

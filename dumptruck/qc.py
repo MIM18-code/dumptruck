@@ -163,8 +163,6 @@ REJECTED = "that Apple's decoder rejects"
 # others: an M5 Max refused nine frames, and an M1 Ultra drew eight of them.
 # So ProRes frames are also checked bit by bit, the same way on every Mac.
 DAMAGED = "with damaged picture data"
-BAD_ON_CARD = ("This copy matches its offload checksum, so the frames were already bad when "
-               "the card was read. Keep the card and check the original clip.")
 
 
 # FFmpeg can lose the drive partway, report this and still exit 0.
@@ -429,6 +427,7 @@ class Result:
     status: str
     frames: int = 0
     mismatch: bool = False
+    compared: bool = False  # a quick check read the checksum of a file that held still
 
     def flag(self, note):
         self.findings.append(note)
@@ -452,7 +451,7 @@ def check(row, path, expected_fps=None):
                 and hasher.hash_file(path, ["xxh64"])["xxh64"] != row["digest"])):
             result.status = "Check"
             result.mismatch = True
-            result.flag("This file differs from its original receipt. Recheck the drive before handoff.")
+            result.flag(catalog.DIFFERS)
             return result
         probe = media.probe(path)
         if probe:
@@ -468,8 +467,9 @@ def check(row, path, expected_fps=None):
             result.status = "Passed"
         for issue in findings:
             result.flag(issue)
-        if row["digest"] and any(REJECTED in issue or DAMAGED in issue for issue in findings):
-            result.flag(BAD_ON_CARD)
+        changed = hasher.file_identity(before) != hasher.file_identity(os.stat(path))
+        if row["digest"] and not changed and any(REJECTED in issue or DAMAGED in issue for issue in findings):
+            result.flag(catalog.BAD_ON_CARD)
         result.findings.extend(notes)
         if not row["digest"]:
             result.flag("No original checksum was recorded for this clip.")
@@ -478,8 +478,8 @@ def check(row, path, expected_fps=None):
         tc = result.probe.get("timecode")
         if tc and fps and timecode_frames(tc, fps) is None:
             result.flag(f"Invalid starting timecode {tc}.")
-        if hasher.file_identity(before) != hasher.file_identity(os.stat(path)):
-            result.flag("File changed during the check. Scan it again.")
+        if changed:
+            result.flag(catalog.CHANGED)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         result.flag(f"Could not finish the media check. {exc}")
     return result
@@ -500,7 +500,7 @@ def quick_check(row, path):
         before = os.stat(path)
         if before.st_size != row["bytes"]:
             result.status, result.mismatch = "Check", True
-            result.flag("This file differs from its original receipt. Recheck the drive before handoff.")
+            result.flag(catalog.DIFFERS)
             return result
         if probe := media.probe(path):
             result.probe = catalog._metadata(probe)
@@ -522,8 +522,9 @@ def quick_check(row, path):
         if not total and not notes:
             result.flag("No readable frames. Check the media in the camera software.")
             return result
-        if hasher.file_identity(before) != hasher.file_identity(os.stat(path)):
-            issues.append("File changed during the check. Scan it again.")
+        changed = hasher.file_identity(before) != hasher.file_identity(os.stat(path))
+        if changed:
+            issues.append(catalog.CHANGED)
         if notes:
             result.findings.extend(notes)
         else:
@@ -532,11 +533,13 @@ def quick_check(row, path):
         if issues:
             result.status, result.findings = "Check", issues + notes
             if row["digest"]:
-                if hasher.hash_file(path, ["xxh64"])["xxh64"] != row["digest"]:
+                matches = hasher.hash_file(path, ["xxh64"])["xxh64"] == row["digest"]
+                result.compared = not changed
+                if not matches:
                     result.mismatch = True
-                    result.flag("This file differs from its original receipt. Recheck the drive before handoff.")
-                elif any(REJECTED in issue or DAMAGED in issue for issue in issues):
-                    result.flag(BAD_ON_CARD)
+                    result.flag(catalog.DIFFERS)
+                elif not changed and any(REJECTED in issue or DAMAGED in issue for issue in issues):
+                    result.flag(catalog.BAD_ON_CARD)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         result.flag(f"Could not finish the quick check. {exc}")
     return result
@@ -548,7 +551,9 @@ def save_quick(db, row, result):
         return
     if result.status == "Check":
         if row["status"] == "Check" and row["checkedPath"] == result.path:
-            result.findings += [note for note in json.loads(row["findings"]) if note not in result.findings]
+            checksum = (catalog.DIFFERS, catalog.BAD_ON_CARD, catalog.CHANGED)
+            result.findings += [note for note in json.loads(row["findings"]) if note not in result.findings
+                                and not (result.compared and note in checksum)]
     elif row["status"] not in ("", "Offline", "Quick pass"):
         return
     save(db, result)
@@ -620,6 +625,10 @@ def scan(db, run, root, clip=None, expected_fps=None, notify=None, *, selected_p
                          if c["root"] == root and (clip or c["run"] == row["run"])), None)
         path = location["path"] if location and location["online"] else None
         result = quick_check(row, path) if quick else check(row, path, expected_fps)
+        # What the card said still stands unless this copy changed or its frames are fine.
+        if (answer := catalog.reread_answer(row)) and not result.mismatch \
+                and result.status in ("Check", "Untested", "Offline"):
+            result.findings = [f for f in result.findings if f != catalog.BAD_ON_CARD] + [answer]
         if notify and result.mismatch:
             notify("mismatch", os.path.relpath(result.path, root))
         reviewed.append(result)
@@ -645,8 +654,8 @@ def main():
                         help="check only the picture data, on ProRes clips")
     args = parser.parse_args()
 
-    def emit(event, text):
-        print(json.dumps(dict(event=event, text=text)), flush=True)
+    def emit(event, text, **more):
+        print(json.dumps(dict(event=event, text=text, **more)), flush=True)
 
     try:
         with closing(catalog.connect()) as db:
@@ -656,7 +665,8 @@ def main():
         parts = [f"{counts[status]} {label}" for status, label in (
             ("Passed", "passed"), ("Quick pass", "passed"), ("Check", "need review"),
             ("Untested", "untested"), ("Offline", "offline"), ("", "not ProRes, skipped")) if counts[status]]
-        emit("complete", ("Quick check finished: " if args.quick else "QC finished: ") + (", ".join(parts) or "0 clips"))
+        emit("complete", ("Quick check finished: " if args.quick else "QC finished: ") + (", ".join(parts) or "0 clips"),
+             clean=counts["Passed"] + counts["Quick pass"] > 0 and not (counts["Check"] or counts["Untested"] or counts["Offline"]))
         return 0
     except KeyboardInterrupt:
         return 130

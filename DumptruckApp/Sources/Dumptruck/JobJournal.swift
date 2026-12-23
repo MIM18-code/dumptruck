@@ -110,11 +110,13 @@ struct JobJournalRecord: Codable, Identifiable, Hashable {
     let errorTotal: Int?
     let warningTotal: Int?
 
+    static let withdrawalPrefix = "current clearing permission withdrawn: "
+
     /// Older versions wrote only this warning. Recover a known problem
     /// when the line survived the message cap. Never infer a path from text.
     var recordedWithdrawal: DestinationWithdrawal? {
         if let destinationWithdrawal { return destinationWithdrawal }
-        let prefix = "current clearing permission withdrawn: "
+        let prefix = Self.withdrawalPrefix
         let suffix = ". The verdict above records what this run proved; verify the copies again before clearing."
         guard safeToWipe, let message = messages.first(where: {
             $0.severity == "warning" && $0.text.hasPrefix(prefix) && $0.text.hasSuffix(suffix)

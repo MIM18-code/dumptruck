@@ -61,6 +61,9 @@ struct ShootContext: Codable, Hashable {
     }
 }
 
+/// Who the log names for a change made with `dumptruck-ctl`.
+func commandLineOperator() -> String { NSFullUserName() + " (command line)" }
+
 struct CardLogEntry: Codable, Hashable {
     var at = Date()
     var by = NSFullUserName()
@@ -111,6 +114,7 @@ struct DayRoll: Identifiable, Codable, Hashable {
             && self.label.caseInsensitiveCompare(label) == .orderedSame
     }
     var missing: Bool { stage == .expected }
+    var needsAttention: Bool { missing || stage == .attention || (hasCopy && !wholeCardVerified) }
     var isDelivered: Bool { stage == .handedOff || stage == .returned }
     var hasCopy: Bool { stage == .verified || isDelivered }
     var wholeCardVerified: Bool { hasCopy && scope == .wholeCard }
@@ -131,6 +135,7 @@ struct DayRoll: Identifiable, Codable, Hashable {
 }
 
 struct ProjectSettings: Codable, Hashable {
+    static let frameRates = [23.976, 24, 25, 29.97, 30, 47.952, 48, 50, 59.94, 60, 120]
     var rules = ClearanceRules()
     var dayOverride: String?
     var expectedFPS: Double?
@@ -206,6 +211,7 @@ final class ShootBook: ObservableObject {
     @Published var verifyPath: String?
     let audit = DriveAudit()
     let library = ClipLibrary()
+    let review = ReviewResume()
     struct Ledger: Codable {
         var version = 1
         var profiles: [String: ProjectSettings] = [:]
@@ -294,14 +300,28 @@ final class ShootBook: ObservableObject {
         return rows.count
     }
 
-    func editRoll(_ id: UUID, _ change: (inout DayRoll) -> Void) {
+    func isIssue(_ roll: DayRoll) -> Bool { roll.needsAttention || !unfinishedBackups(roll).isEmpty }
+
+    @discardableResult
+    func editRoll(_ id: UUID, _ change: (inout DayRoll) -> Void) -> Bool {
         save { book in
             if let index = book.rolls.firstIndex(where: { $0.id == id }) { change(&book.rolls[index]) }
         }
     }
 
-    func record(_ job: Job) {
-        guard let context = job.launchPlanSnapshot?.shoot, context.parentRun == nil else { return }
+    /// Puts a roll back as it was before a sign-off that was withdrawn. When
+    /// that cannot be saved, the app still stops showing the release, and the
+    /// next save writes it.
+    func withdraw(to roll: DayRoll) {
+        guard !editRoll(roll.id, { $0 = roll }),
+              let index = data.rolls.firstIndex(where: { $0.id == roll.id }) else { return }
+        data.rolls[index] = roll
+    }
+
+    /// False when the roll's record could not be saved.
+    @discardableResult
+    func record(_ job: Job) -> Bool {
+        guard let context = job.launchPlanSnapshot?.shoot, context.parentRun == nil else { return true }
         let stage: DayRoll.Stage = job.isRunning ? .copying
             : job.phase == .done && job.fullyVerified && !job.verifiedNeedsAttention
                 && !job.safeWithdrawnByCopyChange ? .verified : .attention
@@ -310,11 +330,11 @@ final class ShootBook: ObservableObject {
         // Keep the active record bound to the newest transfer.
         if let previous, previous.runID != job.runID,
            previous.log.last.map({ $0.at > job.createdDate }) == true,
-           previous.runID != nil, !job.isRunning { return }
+           previous.runID != nil, !job.isRunning { return true }
         let released = job.safeToWipe && !job.safeWithdrawnByCopyChange && !job.hasCustodyFailure
         if let previous, previous.runID == job.runID, previous.approvals == job.approvals,
            previous.releaseRecorded == released,
-           previous.stage == stage || (previous.isDelivered && stage == .verified) { return }
+           previous.stage == stage || (previous.isDelivered && stage == .verified) { return true }
         var row = previous ?? DayRoll(project: context.project, day: context.day,
                                       department: "Unassigned", label: job.label)
         let retainDelivery = row.isDelivered && stage == .verified && row.runID == job.runID
@@ -339,14 +359,69 @@ final class ShootBook: ObservableObject {
         if !retainDelivery { row.stage = stage }
         if previous?.runID == job.runID, previous?.approvals != job.approvals,
            let approval = job.approvals.last {
-            row.log.append(.init(text: "\(approval.kind.title) approved by \(approval.reviewer)"))
+            row.log.append(.init(by: approval.recordedBy, text: "\(approval.kind.title) approved by \(approval.reviewer)"))
         } else {
             row.log.append(.init(text: "\(stage.rawValue) · \(job.runID.uuidString.prefix(8))"))
         }
-        save { book in
+        return save { book in
             if let i = book.rolls.firstIndex(where: { $0.id == row.id }) { book.rolls[i] = row }
             else { book.rolls.append(row) }
         }
+    }
+
+    /// The roll actions in Shoot Day. Each returns why it was refused.
+    func markReceived(_ id: UUID, by: String = NSFullUserName()) -> String? {
+        advance(id, from: [.expected], to: .received, "Received on set", by: by,
+                refusal: "Only an expected roll can be marked received.")
+    }
+
+    func removeExpected(_ id: UUID) -> String? {
+        guard data.rolls.contains(where: { $0.id == id && $0.stage == .expected }) else {
+            return "Only an expected roll can be removed from the list."
+        }
+        return save { $0.rolls.removeAll { $0.id == id && $0.stage == .expected } } ? nil : storageWarning
+    }
+
+    func handOff(_ id: UUID, to recipient: String, by: String = NSFullUserName()) -> String? {
+        guard let name = Self.personName(recipient) else { return "Enter the name of the recipient." }
+        let scope = data.rolls.first { $0.id == id }?.scope?.title ?? "Copy"
+        return advance(id, from: [.verified], to: .handedOff, "\(scope) handed off to \(name)", by: by,
+                       refusal: "Only a verified roll can be handed off.")
+    }
+
+    /// `AppModel.cardReturnRefusal` decides whether the card may go back.
+    func returnCard(_ id: UUID, to recipient: String, by: String = NSFullUserName()) -> String? {
+        guard let name = Self.personName(recipient) else { return "Enter the name of the recipient." }
+        return advance(id, from: [.verified, .handedOff], to: .returned, "Card returned to \(name)", by: by,
+                       refusal: "Only a verified or handed off roll can be returned.")
+    }
+
+    /// What is nil keeps its saved value.
+    func saveDetails(_ id: UUID, department: String?, notes: String?, by: String = NSFullUserName()) -> String? {
+        guard department?.isEmpty != true else { return "Enter the unit." }
+        guard let roll = data.rolls.first(where: { $0.id == id }),
+              (department ?? roll.department, notes ?? roll.notes) != (roll.department, roll.notes) else {
+            return "Nothing changed. Set a new unit or notes to save."
+        }
+        return editRoll(id) {
+            if let department { $0.department = department }
+            if let notes { $0.notes = notes }
+            $0.log.append(.init(by: by, text: "Updated roll details"))
+        } ? nil : storageWarning
+    }
+
+    private static func personName(_ text: String) -> String? {
+        let name = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty || name.rangeOfCharacter(from: .controlCharacters) != nil ? nil : name
+    }
+
+    private func advance(_ id: UUID, from stages: [DayRoll.Stage], to stage: DayRoll.Stage,
+                         _ text: String, by: String, refusal: String) -> String? {
+        guard let roll = data.rolls.first(where: { $0.id == id }), stages.contains(roll.stage) else { return refusal }
+        return editRoll(id) {
+            $0.stage = stage
+            $0.log.append(.init(by: by, text: text))
+        } ? nil : storageWarning
     }
 
     func showRoll(_ job: Job) {
@@ -364,15 +439,19 @@ final class ShootBook: ObservableObject {
     func csv(_ rows: [DayRoll]) -> String {
         let header = ["Project", "Shoot day", "Department", "Roll", "Status", "Scope", "Transfer ID",
                       "Independent drives", "Bytes", "Destinations", "Verified secondary backups",
+                      "Unfinished archive copies",
                       "Release rules", "Approvals", "Notes", "Log"]
         let archives = Dictionary(grouping: data.backups.filter { $0.state == .done },
                                   by: { $0.context.parentRun })
         let body = rows.map { row -> [String] in
             let log = row.log.map { "\($0.at.ISO8601Format()) \($0.by) \($0.text)" }.joined(separator: "\n")
             let copies = archives[row.runID, default: []].map(\.roll).joined(separator: "\n")
+            let unfinished = unfinishedBackups(row).map { item in
+                "\(item.state.rawValue): \(item.roll)" + (item.state == .failed ? " (\(item.message))" : "")
+            }.joined(separator: "\n")
             return [row.project, row.day, row.department, row.label, row.stage.rawValue, row.scope?.title ?? "",
                     row.runID?.uuidString ?? "", String(row.copies), String(row.bytes),
-                    row.copyFolders.joined(separator: "\n"), copies, row.rules?.summary ?? "",
+                    row.copyFolders.joined(separator: "\n"), copies, unfinished, row.rules?.summary ?? "",
                     row.approvalSummary, row.notes, log]
         }
         return "\u{feff}" + ([header] + body).map { fields in

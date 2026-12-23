@@ -48,6 +48,56 @@ enum Pref {
     ]
 }
 
+/// Setting changes that do more than store a value, shared by the Settings
+/// window and `dumptruck-ctl`.
+enum SettingActions {
+    /// Saves the project name as it may appear in a folder, and lists it in
+    /// the recent projects. Returns the saved name.
+    @discardableResult
+    static func setProject(_ raw: String, defaults: UserDefaults = .standard) -> String {
+        let name = CardLabelRules.cleanedProject(raw)
+        if defaults.string(forKey: Pref.projectName) ?? "" != name { defaults.set(name, forKey: Pref.projectName) }
+        guard !name.isEmpty else { return name }
+        let recents = (defaults.string(forKey: Pref.projectRecents) ?? "").split(separator: "|").map(String.init)
+        defaults.set(([name] + recents.filter { !$0.isEmpty && $0 != name }).prefix(8).joined(separator: "|"),
+                     forKey: Pref.projectRecents)
+        return name
+    }
+
+    /// Saves the webhook URL and keeps the bearer secret with the server it
+    /// was entered for. `secret` is the one saved in Keychain, or empty.
+    static func setWebhookURL(_ raw: String, secret: String, defaults: UserDefaults = .standard) {
+        func bindUnbound() {
+            guard !secret.isEmpty, (defaults.string(forKey: Pref.webhookSecretOrigin) ?? "").isEmpty else { return }
+            let url = defaults.string(forKey: Pref.webhookURL) ?? ""
+            defaults.set(WebhookEndpointValidator.origin(of: url) ?? "", forKey: Pref.webhookSecretOrigin)
+        }
+        // An unbound secret (saved by 0.6.6) belongs to the URL it was used
+        // with, so bind it before that URL changes. Binding only after would
+        // hand the old token to the new host on an upgraded install.
+        bindUnbound()
+        defaults.set(raw.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Pref.webhookURL)
+        // A secret saved before any URL binds to the first one entered.
+        bindUnbound()
+    }
+
+    /// Posts a sample payload marked TEST under the same rules as a real
+    /// delivery, secret binding included.
+    static func testWebhook(secret saved: String, defaults: UserDefaults = .standard) async -> (delivered: Bool, text: String) {
+        let endpoint = defaults.string(forKey: Pref.webhookURL) ?? ""
+        guard !endpoint.isEmpty else { return (false, "Enter a webhook URL first.") }
+        let withheld = !saved.isEmpty && !WebhookEndpointValidator.secretAllowed(
+            savedOrigin: defaults.string(forKey: Pref.webhookSecretOrigin) ?? "", endpoint: endpoint)
+        switch await WebhookNotificationService.shared.deliver(
+            payload: .test, endpointURLString: endpoint, bearerSecret: saved.isEmpty || withheld ? nil : saved) {
+        case .delivered(let code):
+            return (true, "Delivered (HTTP \(code))" + (withheld ? ", without the bearer secret." : "."))
+        case .failed(let warning):
+            return (false, warning)
+        }
+    }
+}
+
 /// One grouped-form row: a control with its explanatory caption attached, so
 /// the grouped style doesn't split the caption into its own separated row.
 @ViewBuilder
@@ -480,12 +530,7 @@ private struct OrganizeSettings: View {
     }
 
     private func rememberProject() {
-        let c = CardLabelRules.cleanedProject(projectName)
-        if c != projectName { projectName = c }
-        guard !c.isEmpty else { return }
-        var r = recents.filter { $0 != c }
-        r.insert(c, at: 0)
-        projectRecents = r.prefix(8).joined(separator: "|")
+        SettingActions.setProject(projectName)
     }
 }
 
@@ -642,33 +687,21 @@ private struct CardSettings: View {
             showSavedSecret()
             webhookSecretError = nil
         }
+        // Changed from the command line: the field must not write the old URL
+        // back. Watched here because the field is gone while webhooks are off.
+        .onChange(of: webhookURL) { old, new in
+            if webhookURLDraft.trimmingCharacters(in: .whitespacesAndNewlines) == old { webhookURLDraft = new }
+        }
     }
 
-    /// Post a sample payload marked TEST and show the answer next to the
-    /// button. Uses the same rules as a real delivery, secret binding
-    /// included.
+    /// Shows the answer next to the button.
     private func sendWebhookTest() {
         commitWebhookURL()
         commitBearerSecret()
-        let endpoint = webhookURL
-        guard !endpoint.isEmpty else {
-            webhookTestResult = "Enter a webhook URL first."
-            return
-        }
-        let withheld = !savedBearerSecret.isEmpty
-            && !WebhookEndpointValidator.secretAllowed(savedOrigin: webhookSecretOrigin, endpoint: endpoint)
-        let secret = savedBearerSecret.isEmpty || withheld ? nil : savedBearerSecret
         webhookTesting = true
         webhookTestResult = "Sending…"
         Task { @MainActor in
-            let result = await WebhookNotificationService.shared.deliver(
-                payload: .test, endpointURLString: endpoint, bearerSecret: secret)
-            switch result {
-            case .delivered(let code):
-                webhookTestResult = "Delivered (HTTP \(code))" + (withheld ? ", without the bearer secret." : ".")
-            case .failed(let warning):
-                webhookTestResult = warning
-            }
+            webhookTestResult = await SettingActions.testWebhook(secret: savedBearerSecret).text
             webhookTesting = false
         }
     }
@@ -708,21 +741,9 @@ private struct CardSettings: View {
     }
 
     private func commitWebhookURL() {
-        let trimmed = webhookURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        // An unbound secret (saved by 0.6.6) belongs to the URL it was used
-        // with, so bind it before that URL changes. Binding only after would
-        // hand the old token to the new host on an upgraded install.
-        if webhookSecretOrigin.isEmpty, !savedBearerSecret.isEmpty {
-            bindSecretToURL()
-        }
-        if trimmed != webhookURL {
-            webhookURL = trimmed
-            webhookTestResult = nil  // the last test was for the old URL
-        }
-        // A secret saved before any URL binds to the first one entered.
-        if webhookSecretOrigin.isEmpty, !savedBearerSecret.isEmpty {
-            bindSecretToURL()
-        }
+        let previous = webhookURL
+        SettingActions.setWebhookURL(webhookURLDraft, secret: savedBearerSecret)
+        if webhookURL != previous { webhookTestResult = nil }  // the last test was for the old URL
         showSavedSecret()
     }
 
@@ -802,7 +823,7 @@ private struct DisplaySettings: View {
 
 // MARK: - Engine
 
-private struct EngineSettings: View {
+struct EngineSettings: View {
     // Blank means automatic. The field used to be pre-filled with the
     // resolved path, so any keystroke pinned that path as an override that
     // outlived the next upgrade.
@@ -866,26 +887,27 @@ private struct EngineSettings: View {
     }
 
     private func testEngine() {
-        // The engine the app actually runs: the override, or the packaged
-        // one when the field is blank.
+        testResult = "Testing…"
+        Task { @MainActor in testResult = await Self.probe() }
+    }
+
+    /// Asks the engine the app actually runs, the override or the packaged
+    /// one when the field is blank. A good answer starts with "OK".
+    static func probe() async -> String {
         let engineRoot = EngineRootResolver.resolve()
         let python = "\(engineRoot)/.venv/bin/python"
-        guard FileManager.default.fileExists(atPath: python) else {
-            testResult = "No engine at \(python)"
-            return
-        }
+        guard FileManager.default.fileExists(atPath: python) else { return "No engine at \(python)" }
         // Off the main thread: a slow .venv import beachballed the whole app
         // for the child's duration (round-24 finding).
-        testResult = "Testing…"
-        DispatchQueue.global(qos: .userInitiated).async {
-            let outcome = Self.engineVersionProbe(engineRoot: engineRoot,
-                                                  python: python)
-            DispatchQueue.main.async { testResult = outcome }
+        return await withCheckedContinuation { done in
+            DispatchQueue.global(qos: .userInitiated).async {
+                done.resume(returning: engineVersionProbe(engineRoot: engineRoot, python: python))
+            }
         }
     }
 
-    private static func engineVersionProbe(engineRoot: String,
-                                           python: String) -> String {
+    nonisolated private static func engineVersionProbe(engineRoot: String,
+                                                       python: String) -> String {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: python)
         p.arguments = ["-m", "dumptruck.cli", "--version"]

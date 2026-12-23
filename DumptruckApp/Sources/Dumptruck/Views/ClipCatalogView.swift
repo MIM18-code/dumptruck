@@ -2,7 +2,7 @@ import AVKit
 import QuickLook
 import SwiftUI
 
-struct CatalogClip: Decodable, Identifiable {
+struct CatalogClip: Codable, Identifiable {
     let id, run, project, day, label, camera, reel, relative, status, digest, timecode, spec: String
     let bytes: Int64
     let flagged, secondary: Bool
@@ -13,7 +13,7 @@ struct CatalogClip: Decodable, Identifiable {
     }
 }
 
-struct ClipLocation: Decodable, Identifiable {
+struct ClipLocation: Codable, Identifiable {
     let path, root, state, run: String
     let online, secondary: Bool
     let roll, day: String?
@@ -42,14 +42,22 @@ struct ClipLocation: Decodable, Identifiable {
     }
 }
 
-struct ClipDetails: Decodable {
+struct ClipDetails: Codable {
     let clip: CatalogClip
     let notes, checked, checkedPath: String
     let findings: [String]
     let copies: [ClipLocation]
+    /// This clip, and how many on its roll, have damaged frames the card can be asked about.
+    let suspect: Bool
+    let suspects: Int
+
+    /// The copy a check reads: the chosen one, else the first that is mounted.
+    func copy(_ chosen: String? = nil) -> ClipLocation? {
+        copies.first { $0.path == chosen } ?? copies.first { $0.online } ?? copies.first
+    }
 }
 
-struct ClipPage: Decodable {
+struct ClipPage: Codable {
     let total, pageSize, skipped: Int
     let rows: [CatalogClip]
 }
@@ -69,39 +77,66 @@ final class ClipLibrary: ObservableObject {
     @Published var selected: String?
     @Published var offset = 0
     @Published var outcome = ""
+    /// Whether the last finished check found nothing to look at.
+    @Published private(set) var clean = false
+    /// Why the card could not be read again. Shown beside the button, for that roll.
+    @Published private(set) var rereadRefusal: (run: String, reason: String)?
     private var run: UUID?
     private var reload = false
+    /// Whether the list may move the selection when its clip drops out.
+    private var keepSelection = false
 
-    func search(_ model: AppModel, run: UUID?, offset: Int = 0) {
-        self.run = run
-        self.offset = max(0, offset)
-        if searchTask.running { reload = true; return }
-        var args = ["search", "--query=\(query)", "--offset", String(self.offset)]
+    static func searchArguments(query: String, filter: ClipFilter, run: UUID?, offset: Int) -> [String] {
+        var args = ["search", "--query=\(query)", "--offset", String(offset)]
         if let run { args.append("--run=\(run.uuidString)") }
         if filter == .flagged { args.append("--flagged") }
         if filter == .issues { args.append("--issues") }
+        return args
+    }
+
+    /// What is left out keeps its saved value.
+    static func noteArguments(_ id: String, flag: Bool?, notes: String?) -> [String] {
+        ["note", id] + (notes.map { ["--notes=\($0)"] } ?? []) + (flag.map { ["--flag=\($0 ? "on" : "off")"] } ?? [])
+    }
+
+    func search(_ model: AppModel, run: UUID?, offset: Int = 0, keepSelection: Bool = false) {
+        self.run = run
+        self.offset = max(0, offset)
+        if searchTask.running {
+            reload = true
+            self.keepSelection = self.keepSelection && keepSelection
+            return
+        }
+        self.keepSelection = keepSelection
+        let args = Self.searchArguments(query: query, filter: filter, run: run, offset: self.offset)
         var result: ClipPage?
         searchTask.start(model, module: "catalog", arguments: args, consume: { line in
             result = try JSONDecoder().decode(ClipPage.self, from: line)
         }, finished: { [self] succeeded in
             if reload {
                 reload = false
-                search(model, run: self.run, offset: self.offset)
+                search(model, run: self.run, offset: self.offset, keepSelection: self.keepSelection)
                 return
             }
             guard succeeded, let result else { return }
             page = result
-            if !result.rows.contains(where: { $0.id == selected }) { selected = result.rows.first?.id }
+            if selected == nil || !(self.keepSelection || result.rows.contains { $0.id == selected }) { selected = result.rows.first?.id }
             show(model)
         })
     }
 
-    func show(_ model: AppModel, save: (flag: Bool, notes: String)? = nil) {
+    /// Shows a change made outside this window, if the list has been opened.
+    /// The clip on screen stays: its notes may be half typed.
+    func refresh(_ model: AppModel) {
+        if page != nil { search(model, run: run, offset: offset, keepSelection: true) }
+    }
+
+    func show(_ model: AppModel, save: (flag: Bool?, notes: String?)? = nil) {
         if detail?.clip.id != selected { detail = nil }
         guard let selected, !detailsTask.running else { return }
         var args = ["show", selected]
         if let save {
-            args = ["note", selected, "--notes=\(save.notes)"] + (save.flag ? ["--flag"] : [])
+            args = Self.noteArguments(selected, flag: save.flag, notes: save.notes)
         }
         var result: ClipDetails?
         detailsTask.start(model, module: "catalog", arguments: args, consume: { line in
@@ -114,20 +149,22 @@ final class ClipLibrary: ObservableObject {
         })
     }
 
-    func scan(_ model: AppModel, location: ClipLocation, wholeRoll: Bool, quick: Bool = false) {
-        guard let clip = detail?.clip else { return }
+    func scan(_ model: AppModel, clip: CatalogClip, location: ClipLocation, wholeRoll: Bool, quick: Bool = false) {
+        guard !qcTask.running else { return }
         let rate = model.shootBook.settings(clip.project).expectedFPS
         var args = [clip.run, "--root=\(location.root)"]
         if !wholeRoll { args += ["--clip=\(clip.id)", "--path=\(location.path)"] }
         if let rate { args.append("--expected-fps=\(rate)") }
         if quick { args.append("--quick") }
         outcome = ""
+        clean = false
+        rereadRefusal = nil
         var reportedDamage = false
         qcTask.start(model, module: "qc", arguments: args, media: [location.root], consume: { [self] line in
-            struct Update: Decodable { let event, text: String }
+            struct Update: Decodable { let event, text: String; let clean: Bool? }
             let update = try JSONDecoder().decode(Update.self, from: line)
             switch update.event {
-            case "complete": outcome = update.text
+            case "complete": (outcome, clean) = (update.text, update.clean == true)
             case "progress": qcTask.detail = update.text
             case "mismatch":
                 // One confirmed difference is enough to withdraw clearance.
@@ -142,7 +179,42 @@ final class ClipLibrary: ObservableObject {
         }, finished: { [self] ok in
             if !ok { outcome = "" }
             else if outcome.isEmpty { qcTask.error = "The scan ended without a result. Check the roll again." }
-            search(model, run: run, offset: offset)
+            search(model, run: run, offset: offset, keepSelection: true)
+        })
+    }
+
+    /// Reads damaged clips from the card again, started by hand. The answer
+    /// says whether the frames were recorded that way or misread.
+    func reread(_ model: AppModel, clip: CatalogClip, wholeRoll: Bool) {
+        guard !qcTask.running else { return }
+        rereadRefusal = nil
+        outcome = ""
+        clean = false
+        let card: String, id: UUID
+        switch model.cardForReread(clip.run) {
+        case .failure(let refusal):
+            rereadRefusal = (clip.run, refusal.message)
+            return
+        case .success(let job): (card, id) = (job.sourcePath, job.runID)
+        }
+        var args = [clip.run, "--source=\(card)"]
+        if !wholeRoll { args.append("--clip=\(clip.id)") }
+        qcTask.start(model, module: "reread", arguments: args, media: [card], consume: { [self] line in
+            struct Update: Decodable { let event, text: String; let run: UUID?; let clean: Bool? }
+            let update = try JSONDecoder().decode(Update.self, from: line)
+            switch update.event {
+            case "complete": (outcome, clean) = (update.text, update.clean == true)
+            case "progress": qcTask.detail = update.text
+            case "readError": model.recordReadError(update.text, runID: update.run ?? id, card: id)
+            default: throw ProductionError("Unexpected result from the card. Try rereading the clips.")
+            }
+        }, finished: { [self] ok in
+            if !ok {
+                outcome = ""
+                rereadRefusal = qcTask.error.map { (clip.run, $0) }
+                qcTask.error = nil
+            } else if outcome.isEmpty { qcTask.error = "The card reread returned no result. Try rereading the clips." }
+            search(model, run: run, offset: offset, keepSelection: true)
         })
     }
 }
@@ -197,9 +269,9 @@ struct ClipCatalogView: View {
             if qc.running {
                 HStack {
                     ProgressView().controlSize(.small)
-                    Text(qc.detail.isEmpty ? "Preparing QC…" : qc.detail).lineLimit(1).truncationMode(.middle)
+                    Text(qc.detail.isEmpty ? "Preparing check…" : qc.detail).lineLimit(1).truncationMode(.middle)
                     Spacer()
-                    Button("Stop QC") { qc.stop() }.disabled(qc.stopping)
+                    Button("Stop") { qc.stop() }.disabled(qc.stopping)
                 }
             } else if !library.outcome.isEmpty {
                 Text(library.outcome).font(.callout.weight(.medium)).textSelection(.enabled)
@@ -271,9 +343,7 @@ private struct ClipInspector: View {
     private static let checkedParser = ISO8601DateFormatter()
 
     private var clip: CatalogClip { data.clip }
-    private var current: ClipLocation? {
-        data.copies.first { $0.path == chosen } ?? data.copies.first { $0.online } ?? data.copies.first
-    }
+    private var current: ClipLocation? { data.copy(chosen) }
     private var checkedText: String {
         Self.checkedParser.date(from: data.checked)?
             .formatted(date: .abbreviated, time: .shortened) ?? data.checked
@@ -287,15 +357,15 @@ private struct ClipInspector: View {
                 if let loc = current, loc.online {
                     playback(loc)
                     HStack {
-                        Button("Check Clip") { library.scan(model, location: loc, wholeRoll: false) }
+                        Button("Check Clip") { library.scan(model, clip: clip, location: loc, wholeRoll: false) }
                             .disabled(busy)
                         Button("Quick Look") { preview = checkCopy(loc) }
                         Button("Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: loc.path)]) }
                     }
                     HStack {
-                        Button("Check Roll") { library.scan(model, location: loc, wholeRoll: true) }
+                        Button("Check Roll") { library.scan(model, clip: clip, location: loc, wholeRoll: true) }
                             .disabled(busy || loc.run != clip.run)
-                        Button("Quick Check Roll") { library.scan(model, location: loc, wholeRoll: true, quick: true) }
+                        Button("Quick Check Roll") { library.scan(model, clip: clip, location: loc, wholeRoll: true, quick: true) }
                             .disabled(busy || loc.run != clip.run)
                             .help("Look for damaged frames in every ProRes clip on this roll. Much faster than Check Roll, but picture only.")
                     }
@@ -320,13 +390,34 @@ private struct ClipInspector: View {
                         Text(line).foregroundStyle(Semantics.warningText).textSelection(.enabled)
                     }
                 }
+                if data.suspects > 0 {
+                    HStack {
+                        if data.suspect {
+                            Button("Reread Clip from Card") { library.reread(model, clip: clip, wholeRoll: false) }
+                        }
+                        if data.suspects > (data.suspect ? 1 : 0) {
+                            Button("Reread \(data.suspects) Damaged \(data.suspects == 1 ? "Clip" : "Clips") from Card") {
+                                library.reread(model, clip: clip, wholeRoll: true)
+                            }
+                        }
+                    }.disabled(busy)
+                    Text("Checks whether the frames were recorded damaged or misread. Reads only damaged clips.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if let refusal = library.rereadRefusal, refusal.run == clip.run {
+                        Text(refusal.reason).foregroundStyle(Semantics.warningText)
+                    }
+                }
                 Text("Technical checks never approve a card for reuse.")
                     .font(.caption).foregroundStyle(.secondary)
                 Divider()
                 HStack {
                     Toggle("Flag take", isOn: $flagged).toggleStyle(.checkbox)
                     Spacer()
-                    Button("Save Notes") { library.show(model, save: (flagged, notes)) }
+                    // Only what was edited here: the command line may have changed the rest.
+                    Button("Save Notes") {
+                        library.show(model, save: (flagged == clip.flagged ? nil : flagged,
+                                                   notes == data.notes ? nil : notes))
+                    }
                         .disabled(busy || (flagged == clip.flagged && notes == data.notes))
                 }
                 TextField("Notes for editorial", text: $notes, axis: .vertical)
@@ -345,6 +436,9 @@ private struct ClipInspector: View {
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16)
         }
         .onAppear { notes = data.notes; flagged = clip.flagged }
+        // Notes saved from the command line replace text nobody has edited here.
+        .onChange(of: data.notes) { old, new in if notes == old { notes = new } }
+        .onChange(of: clip.flagged) { old, new in if flagged == old { flagged = new } }
         .onChange(of: current?.path) { _, _ in
             stopPlayback()
             playbackError = nil

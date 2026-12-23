@@ -927,6 +927,17 @@ public struct WrapReportResult: Sendable {
     }
 }
 
+extension WrapReportResult {
+    /// What was saved, for the History banner and the command line.
+    func summary(skippedNote: String) -> String {
+        if pdfGenerated, let pdfPath {
+            return "Generated Wrap Report PDF & HTML (\((pdfPath as NSString).lastPathComponent))" + skippedNote
+        }
+        return "Generated Wrap Report HTML (\((htmlPath as NSString).lastPathComponent))"
+            + (pdfNotice.map { ". No PDF: \($0)" } ?? "") + skippedNote
+    }
+}
+
 public enum WrapReportError: LocalizedError, Equatable, Sendable {
     case noJobsSelected
     case missingReceipts([String])
@@ -953,6 +964,45 @@ public enum WrapReportError: LocalizedError, Equatable, Sendable {
         case .cancelled:
             return "Wrap Report was cancelled."
         }
+    }
+}
+
+/// What one Wrap Report covers. A report protects no footage, so cards
+/// without a receipt are left out and named instead of refusing the whole day.
+struct WrapReportPlan {
+    let receiptPaths: [String]
+    let labels: [String]
+    let title: String
+    let skippedNote: String
+
+    static func make(_ jobs: [Job]) -> Result<WrapReportPlan, ProductionError> {
+        guard !jobs.isEmpty else { return .failure(ProductionError("No cards selected for the Wrap Report.")) }
+        var skipped: [String] = [], receipts: [String] = [], labels: [String] = []
+        for job in jobs {
+            if let url = JobEvidenceParser.findReceiptURL(for: job) {
+                receipts.append(url.path)
+                labels.append(job.label)
+            } else {
+                let reason = job.isRunning ? "still copying"
+                    : (job.verdict == .failed ? "stopped or failed before a receipt"
+                       : "receipt not found, is its drive connected?")
+                skipped.append("\(job.label) (\(reason))")
+            }
+        }
+        let list = skipped.prefix(3).joined(separator: ", ")
+            + (skipped.count > 3 ? " (and \(skipped.count - 3) more)" : "")
+        guard !receipts.isEmpty else {
+            return .failure(ProductionError("Can't create Wrap Report. No receipt on record for \(list)."))
+        }
+        guard Set(receipts).count == receipts.count else {
+            return .failure(ProductionError("Two selected cards point to the same receipt. Deselect the duplicate and try again."))
+        }
+        let count = labels.count
+        return .success(WrapReportPlan(
+            receiptPaths: receipts, labels: labels,
+            title: (count == 1 ? "Shoot Day Wrap Report: \(labels[0])" : "Shoot Day Wrap Report: \(count) Cards")
+                + (skipped.isEmpty ? "" : " (Partial)"),
+            skippedNote: skipped.isEmpty ? "" : ". Not included (no receipt): \(list)"))
     }
 }
 

@@ -114,8 +114,8 @@ struct UpdateView: View {
         if let issue = model.updateLocationIssue {
             Text(issue)
             checkActions
-        } else if !AppModel.isPrivateBuild && (update.downloadURL == nil || update.digest == nil) {
-            Text("A download with a checksum isn’t available yet. Check again later.")
+        } else if let issue = model.downloadRefusal(update) {
+            Text(issue)
             checkActions
         } else {
             VStack(alignment: .leading, spacing: 6) {

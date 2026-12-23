@@ -41,15 +41,21 @@ def locations(receipt, item):
         yield root, relative, state
 
 
+def transfer(label, run):
+    """This Mac's receipt for exactly this run, or None."""
+    run = str(UUID(run))
+    for path in local_receipts(label):
+        if path.name.endswith(f"_{run[:8]}.receipt.json"):
+            receipt = report.load_and_validate_receipt(path)
+            if receipt["job_id"] == run:
+                return receipt
+    return None
+
+
 def original_files(source, label, run):
     """Match a deferred source to the exact transfer, including numbered files."""
-    parent = str(UUID(run))
-    for path in local_receipts(label):
-        if not path.name.endswith(f"_{parent[:8]}.receipt.json"):
-            continue
-        receipt = report.load_and_validate_receipt(path)
-        if receipt["job_id"] != parent:
-            continue
+    receipt = transfer(label, run)
+    if receipt is not None:
         if (receipt.get("secondary_of") or receipt.get("errors")
                 or receipt["attestation"].get("damaged_destinations", 0)):
             raise ValueError("Choose a verified original transfer with no errors.")

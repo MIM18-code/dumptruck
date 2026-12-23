@@ -1,15 +1,17 @@
 """Card clearance and re-copy checks. Only drive identities are simulated."""
 
 import contextlib
+import fcntl
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from dumptruck import cli, engine, macio, maintenance, mhl
+from dumptruck import cli, engine, macio, maintenance, mhl, receipts, review
 
 
 class Cards(unittest.TestCase):
@@ -370,6 +372,197 @@ class Cards(unittest.TestCase):
         bad, = self.audit(self.a)
         self.assertIsNone(bad["confirmation"])
         self.assertTrue(bad["summary"]["chain_problems_count"])
+
+    # A review that was waiting for sign-off when the app quit.
+
+    RUN = "7c0ffee0-1111-4222-8333-444455556666"
+
+    def held(self, *extra, rules=("--hold-for-qc", "--hold-for-editorial")):
+        self.enterContext(patch.object(engine, "_is_volume_root", return_value=True))
+        return self.command("offload", self.card, self.a, self.b, "--label", "A001", "--no-report",
+                            "--gui-run-id", self.RUN, *rules, *extra)
+
+    def resume(self, during=None, run=None):
+        """The events of one recheck. `during` runs after the last file is read."""
+        events = []
+
+        def note(event, **fields):
+            if event == "progress" and during and fields["done"] == fields["total"]:
+                during()
+            events.append(dict(event=event, **fields))
+        review.review(run or self.RUN, "A001", str(self.card), notify=note)
+        return events
+
+    def refuses(self, words, **kwargs):
+        with self.assertRaisesRegex(review.Refused, words) as caught:
+            self.resume(**kwargs)
+        return caught.exception
+
+    @staticmethod
+    def tree(root):
+        return {str(p): (p.stat().st_mtime_ns, p.stat().st_ino, p.is_file() and p.read_bytes())
+                for p in root.rglob("*")}
+
+    def test_resume_proves_card_and_copies_without_writing(self):
+        self.held()
+        roots = [self.card, self.a, self.b]
+        before = [self.tree(r) for r in roots]
+        events = self.resume()
+        self.assertEqual([self.tree(r) for r in roots], before)
+        done, files = events[-1], [e for e in events if e["event"] == "file"]
+        self.assertEqual((done["event"], done["run_id"], done["files"]), ("complete", self.RUN, 2))
+        proof = done["attestation"]
+        self.assertTrue(proof["eligible_for_approval"])
+        # The engine never clears the card. Both sign-offs are still needed.
+        self.assertFalse(proof["safe_to_wipe_source"])
+        self.assertEqual(len(proof["safe_to_wipe_blockers"]), 2)
+        self.assertEqual(proof["distinct_physical_devices"], 2)
+        for event in files:
+            for root in (self.a, self.b):
+                st = (root / "A001" / event["path"]).stat()
+                self.assertEqual(event["identity"][str(root / "A001")]["ino"], st.st_ino)
+        self.assertEqual({e["path"] for e in files}, {"FIRST/take.wav", "SECOND/take.wav"})
+        self.assertEqual(self.resume()[-1]["files"], 2)
+
+    def test_resume_refuses_a_changed_copy_and_names_the_folder(self):
+        self.held()
+        self.change(self.b / "A001/SECOND/take.wav")  # same size, same date
+        error = self.refuses("no longer matches")
+        self.assertEqual((error.folder, error.missing), (str(self.b / "A001"), False))
+        (self.b / "A001/SECOND/take.wav").unlink()
+        error = self.refuses("is missing from")
+        self.assertEqual((error.folder, error.missing), (str(self.b / "A001"), True))
+
+    def test_resume_refuses_a_changed_card(self):
+        self.held()
+        self.change(self.card / "FIRST/take.wav")
+        self.assertIsNone(self.refuses("the card no longer matches").folder)
+
+    def test_resume_refuses_another_card_or_added_footage(self):
+        self.held()
+        (self.card / "THIRD.wav").write_bytes(b"new take")
+        self.refuses("did not copy: THIRD.wav")
+        (self.card / "FIRST/take.wav").unlink()
+        self.refuses("another card with the same name")
+        (self.card / "THIRD.wav").unlink()
+        self.refuses("missing files that were offloaded")
+        (self.card / "FIRST/take.wav").write_bytes(b"reshot")
+        self.refuses("changed size")
+        # The same names and sizes from a different shoot.
+        (self.card / "FIRST/take.wav").write_bytes(b"OTHER\0" * 1200)
+        self.refuses("the card no longer matches")
+        (self.card / "LINK").symlink_to(self.a)
+        self.refuses("cannot be copied")
+
+    def test_resume_refuses_changes_made_during_the_check(self):
+        self.held()
+        late = self.card / "LATE.wav"
+        self.refuses("did not copy", during=lambda: late.write_bytes(b"x"))
+        late.unlink()
+        for target in (self.card, self.a / "A001"):
+            clip = target / "FIRST/take.wav"
+            self.refuses("changed", during=lambda clip=clip: self.change(clip))
+            clip.write_bytes(b"FIRST\0" * 1200)
+        lane, moved = self.b / "A001", self.b / "gone"
+
+        def swap():
+            lane.rename(moved)
+            shutil.copytree(moved, lane)
+        self.refuses("changed or disconnected", during=swap)
+
+    def test_resume_refuses_missing_or_dependent_drives(self):
+        self.held()
+        away = self.home / "Away"
+        self.b.rename(away)
+        self.refuses("not available")
+        self.b.symlink_to(away)
+        self.refuses("link to another folder")
+        self.b.unlink()
+        away.rename(self.b)
+        # Both copies on one disk, on the card's disk, or on an unknown one.
+        read = patch.object(review._Reader, "run", side_effect=AssertionError("read first"))
+        for stores in (lambda p: frozenset(["one" if "Card" not in str(p) else "card"]),
+                       lambda p: frozenset(["card" if "/A" in str(p) or "Card" in str(p) else "b"]),
+                       lambda p: macio.UNKNOWN_DEVICE):
+            with patch.object(macio, "physical_stores", stores), read:
+                self.refuses("2 separate drives|2\\+ required")
+        with patch.object(engine, "_is_volume_root", return_value=False), read:
+            self.refuses("selected folder")
+
+    def test_resume_refuses_footage_from_another_drive_or_a_shared_name(self):
+        self.held()
+        done = self.resume()[-1]
+        self.assertEqual(done["bytes"], sum(p.stat().st_size for p in self.card.rglob("*.wav")))
+        st = (self.b / "A001").stat()
+        self.assertEqual(done["folders"][str(self.b / "A001")], f"{st.st_dev}:{st.st_ino}")
+        real = review.hasher.hash_file_at
+
+        def mounted(fd, name, *args, **kwargs):
+            hashes, cold, identity = real(fd, name, *args, **kwargs)
+            return hashes, cold, (identity[0] + (name == "SECOND/take.wav"), *identity[1:])
+        with patch.object(review.hasher, "hash_file_at", mounted):
+            self.refuses("different drive")
+        with self.assertRaisesRegex(review.Refused, "same name"):
+            review._check_names({str(self.a): {"a.xml": "x.xml", "b.xml": "x.xml"}})
+
+    def test_resume_needs_this_runs_own_eligible_receipt(self):
+        self.held()
+        self.refuses("no longer has the receipt", run="7c0ffee0-0000-4222-8333-444455556666")
+        path, = receipts.local_receipts("A001")
+        good = json.loads(path.read_text())
+        for edit in (lambda r: r["attestation"].update(eligible_for_approval=False),
+                     lambda r: r["attestation"].update(source_scope="folder"),
+                     lambda r: r.update(errors=["one clip failed"]),
+                     lambda r: r.update(secondary_of=self.RUN)):
+            bad = json.loads(json.dumps(good))
+            edit(bad)
+            path.write_text(json.dumps(bad))
+            self.refuses("did not end with only approvals pending")
+        bad = json.loads(json.dumps(good))
+        bad["files"][0]["status"][str(self.b / "A001")] = "trusted"
+        path.write_text(json.dumps(bad))
+        self.refuses("complete verified copy on every drive")
+        path.unlink()
+        self.refuses("no longer has the receipt")
+
+    def test_resume_reads_numbered_copies_and_waits_for_other_offloads(self):
+        # The camera reused a clip name, so the new take sits beside the old.
+        self.command("offload", self.card, self.a, self.b, "--label", "A001", "--no-report")
+        (self.card / "FIRST/take.wav").write_bytes(b"a later take of the same name")
+        self.held("--force-label", "--reverify-existing")
+        files = {e["path"]: e for e in self.resume() if e["event"] == "file"}
+        name = files["FIRST/take.wav"]["saved_as"][str(self.a / "A001")]
+        self.assertEqual(name, "FIRST/take_2.wav")
+        lock = os.open(self.a / "A001" / engine.JOB_LOCK_NAME, os.O_RDWR)
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        self.refuses("Another offload is writing")
+
+    def test_resume_checks_the_cameras_own_checksum_records(self):
+        self.command("offload", self.card, self.c, "--label", "CAM", "--no-report")
+        shutil.copytree(self.c / "CAM/ascmhl", self.card / "ascmhl")
+        self.held()
+        self.assertEqual(self.resume()[-1]["event"], "complete")
+        (self.card / "ascmhl/.DS_Store").write_bytes(b"Finder")
+        self.assertEqual(self.resume()[-1]["event"], "complete")
+        record = next((self.b / "A001/ascmhl_camera").glob("*.mhl"))
+        self.change(record)
+        self.refuses("own checksum records")
+        shutil.rmtree(self.card / "ascmhl")
+        self.refuses("own checksum records")
+
+    def test_resume_command_reports_damage_and_stops_on_a_read_error(self):
+        self.held()
+        out, err = io.StringIO(), io.StringIO()
+        args = ["review", str(self.card), "--run", self.RUN, "--label", "A001"]
+        self.change(self.a / "A001/FIRST/take.wav")
+        with patch("sys.argv", args), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(review.main(), 1)
+        last = json.loads(out.getvalue().splitlines()[-1])
+        self.assertEqual((last["event"], last["folder"]), ("damaged", str(self.a / "A001")))
+        self.assertIn("no longer matches", err.getvalue())
+        with patch.object(review.hasher, "hash_file_at", side_effect=OSError(5, "Input/output error")):
+            self.assertIsNone(self.refuses("could not be read").folder)
 
 
 if __name__ == "__main__":

@@ -84,7 +84,7 @@ struct BackupQueueView: View {
                             Text("From \(item.source.path)").lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                             Text("To \(item.roll)").lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                             if item.state == .waiting {
-                                Text(waitReason(item)).foregroundStyle(Semantics.warningText)
+                                Text(item.waitReason).foregroundStyle(Semantics.warningText)
                             } else if item.state == .failed || item.state == .cancelled {
                                 Text(item.message).foregroundStyle(Semantics.warningText)
                             } else if let job = model.jobs.first(where: { $0.id == item.jobID && $0.isRunning }) {
@@ -95,7 +95,10 @@ struct BackupQueueView: View {
                         switch item.state {
                         case .running, .waiting:
                             Button("Cancel…") { cancelling = item }
-                        case .failed, .cancelled:
+                        case .failed:
+                            Button("Cancel…") { cancelling = item }
+                            Button("Retry") { model.retryBackup(item) }
+                        case .cancelled:
                             Button("Retry") { model.retryBackup(item) }
                         case .done:
                             Button("Check Copy…") { book.verifyPath = item.roll; book.section = .verify }
@@ -122,12 +125,6 @@ struct BackupQueueView: View {
         }
         issue = nil
         book.update(project) { $0.secondary = target }
-    }
-
-    private func waitReason(_ item: BackupRequest) -> String {
-        if !item.source.connected { return "Reconnect the source copy." }
-        if !item.destination.connected { return "Reconnect the original archive folder." }
-        return "Waiting for other transfers to finish."
     }
 }
 

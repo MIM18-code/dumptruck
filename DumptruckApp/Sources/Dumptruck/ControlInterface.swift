@@ -17,9 +17,12 @@ final class AppControl {
     nonisolated static let protocolVersion = 2
 
     private weak var model: AppModel?
+    /// Verify Old Copies belongs to the app, not to the model.
+    let verification: @MainActor () -> ExistingVerificationModel?
 
-    init(model: AppModel) {
+    init(model: AppModel, verification: @escaping @MainActor () -> ExistingVerificationModel? = { AppDelegate.verification }) {
         self.model = model
+        self.verification = verification
     }
 
     /// The socket entry point: bytes in, bytes out.
@@ -41,67 +44,80 @@ final class AppControl {
         guard let command = request["command"] as? String else {
             return refused("The request has no command.")
         }
-        switch command {
-        case "status":
-            // The model's own mount notifications and 30-second timer keep
-            // the volume list current; a status poll only reads it.
-            return ["ok": true, "state": state(model, landing: true)]
-        case "stage-source": return stageSource(model, request)
-        case "set-label": return setLabel(model, request)
-        case "reread-source": return rereadSource(model)
-        case "clear-source": return clearSource(model)
-        case "stage-destination": return stageDestination(model, request)
-        case "remove-destination": return removeDestination(model, request)
-        case "clear-destinations": return clearDestinations(model)
-        case "set-mirror-folder": return setMirrorFolder(model, request)
-        case "clear-mirror-folder":
+        guard let handler = Self.handlers[command] else {
+            return refused("Unknown command \"\(command)\". Commands: "
+                + Self.handlers.keys.sorted().joined(separator: ", ") + ".")
+        }
+        return await handler(self, model, request)
+    }
+
+    typealias Handler = @MainActor (AppControl, AppModel, [String: Any]) async -> [String: Any]
+
+    /// Every command. A new action in the app needs its entry here (or in
+    /// the two extensions) and its subcommand in `dumptruck/ctl.py`.
+    static let handlers: [String: Handler] = transferCommands
+        .merging(setupCommands) { first, _ in first }
+        .merging(shootDayCommands) { first, _ in first }
+
+    private static let transferCommands: [String: Handler] = [
+        // The model's own mount notifications and 30-second timer keep the
+        // volume list current; a status poll only reads it.
+        "status": { control, model, _ in ["ok": true, "state": control.state(model, landing: true)] },
+        "stage-source": { $0.stageSource($1, $2) },
+        "export-messages": { await $0.exportMessages($1, $2) },
+        "set-label": { $0.setLabel($1, $2) },
+        "reread-source": { control, model, _ in control.rereadSource(model) },
+        "clear-source": { control, model, _ in control.clearSource(model) },
+        "stage-destination": { $0.stageDestination($1, $2) },
+        "remove-destination": { $0.removeDestination($1, $2) },
+        "clear-destinations": { control, model, _ in control.clearDestinations(model) },
+        "set-mirror-folder": { $0.setMirrorFolder($1, $2) },
+        "clear-mirror-folder": { control, model, _ in
             model.clearMirroredDestinationFolder()
-            return ok("The mirrored folder is cleared.", ["bench": bench(model)])
-        case "job":
+            return control.ok("The mirrored folder is cleared.", ["bench": control.bench(model)])
+        },
+        "job": { control, model, request in
             // Reading a job is harmless, so a label shared by a retry and the
             // run it replaced reads the newest. Actions still refuse.
-            switch resolveJob(model, request, newestOnTie: true) {
-            case .failure(let refusal): return refused(refusal.reason)
-            case .success(let found): return ["ok": true, "job": job(model, found)]
+            switch control.resolveJob(model, request, newestOnTie: true) {
+            case .failure(let refusal): return control.refused(refusal.reason)
+            case .success(let found):
+                return ["ok": true, "job": control.job(model, found, full: true,
+                                                       messages: control.flag(request, "messages"))]
             }
-        case "start": return start(model, request)
-        case "pause": return pause(model, request)
-        case "resume": return resume(model, request)
-        case "stop": return stop(model, request)
-        case "stage-retry": return stageRetry(model, request)
-        case "eject-check": return ejectCheck(model, request)
-        case "eject": return await eject(model, request)
-        default:
-            return refused("Unknown command \"\(command)\". Commands: status, stage-source, "
-                + "set-label, reread-source, clear-source, stage-destination, remove-destination, "
-                + "clear-destinations, set-mirror-folder, clear-mirror-folder, job, start, "
-                + "pause, resume, stop, stage-retry, eject-check, eject.")
-        }
-    }
+        },
+        "start": { $0.start($1, $2) },
+        "pause": { $0.pause($1, $2) },
+        "resume": { $0.resume($1, $2) },
+        "stop": { $0.stop($1, $2) },
+        "stage-retry": { $0.stageRetry($1, $2) },
+        "eject-check": { $0.ejectCheck($1, $2) },
+        "eject": { await $0.eject($1, $2) },
+    ]
 
     // MARK: - Replies
 
-    private func ok(_ message: String, _ extra: [String: Any] = [:]) -> [String: Any] {
+    func ok(_ message: String, _ extra: [String: Any] = [:]) -> [String: Any] {
         var reply = extra
         reply["ok"] = true
         reply["message"] = message
         return reply
     }
 
-    private func refused(_ reason: String, _ extra: [String: Any] = [:]) -> [String: Any] {
+    func refused(_ reason: String, _ extra: [String: Any] = [:]) -> [String: Any] {
         var reply = extra
         reply["ok"] = false
         reply["error"] = reason
         return reply
     }
 
-    private func string(_ request: [String: Any], _ key: String) -> String? {
+    func string(_ request: [String: Any], _ key: String) -> String? {
         guard let value = request[key] as? String else { return nil }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : value
     }
 
-    private func flag(_ request: [String: Any], _ key: String) -> Bool {
+    func flag(_ request: [String: Any], _ key: String) -> Bool {
         request[key] as? Bool ?? false
     }
 
@@ -111,7 +127,7 @@ final class AppControl {
 
     /// An absolute path, or the name of a mounted volume ("B001" for
     /// /Volumes/B001). Names are what an operator says out loud.
-    private func resolvePath(_ model: AppModel, _ raw: String) -> Result<String, Refusal> {
+    func resolvePath(_ model: AppModel, _ raw: String) -> Result<String, Refusal> {
         if let ambiguous = ambiguousName(model, raw) { return .failure(ambiguous) }
         if raw.hasPrefix("/") {
             return .success(URL(fileURLWithPath: raw).standardizedFileURL.path)
@@ -150,7 +166,7 @@ final class AppControl {
             + matches.map(\.path).joined(separator: ", ") + ". Give the path.")
     }
 
-    private func volumeOrRefusal(_ model: AppModel, _ raw: String) -> Result<Volume, Refusal> {
+    func volumeOrRefusal(_ model: AppModel, _ raw: String) -> Result<Volume, Refusal> {
         if let ambiguous = ambiguousName(model, raw) { return .failure(ambiguous) }
         guard let volume = resolveVolume(model, raw) else {
             return .failure(Refusal(reason: "No mounted volume matches \"\(raw)\"."))
@@ -161,7 +177,7 @@ final class AppControl {
     /// A job by id, id prefix (8+ characters), or card label. A label that
     /// names several runs is refused with their ids rather than guessed,
     /// unless the caller only reads (`newestOnTie`).
-    private func resolveJob(_ model: AppModel, _ request: [String: Any],
+    func resolveJob(_ model: AppModel, _ request: [String: Any],
                             newestOnTie: Bool = false) -> Result<Job, Refusal> {
         guard let key = string(request, "job") else {
             return .failure(Refusal(reason: "Name the job: its id from `status`, or its card label."))
@@ -188,7 +204,26 @@ final class AppControl {
 
     // MARK: - Bench
 
+    /// Export All Messages on a job's card.
+    private func exportMessages(_ model: AppModel, _ request: [String: Any]) async -> [String: Any] {
+        let job: Job
+        switch resolveJob(model, request) {
+        case .failure(let refusal): return refused(refusal.reason)
+        case .success(let found): job = found
+        }
+        guard let path = string(request, "file"), path.hasPrefix("/") else { return refused("Give the full path of the file.") }
+        guard flag(request, "overwrite") || !FileManager.default.fileExists(atPath: path) else {
+            return refused("\(path) already exists. Pass overwrite (--overwrite) to replace it.")
+        }
+        guard !Self.isFolder(path) else { return refused("\(path) is a folder. Give a file name.") }
+        let count = job.messages.count
+        if let reason = await JobMessage.export(job.messages, to: URL(fileURLWithPath: path),
+                                                 overwrite: flag(request, "overwrite")) { return refused(reason) }
+        return ok("Saved \(count) \(count == 1 ? "message" : "messages") to \(path).")
+    }
+
     private func stageSource(_ model: AppModel, _ request: [String: Any]) -> [String: Any] {
+        if request["paths"] != nil { return stageTogether(model, request, as: .source) }
         guard let raw = string(request, "path") else {
             return refused("stage-source needs a path or volume name.")
         }
@@ -238,7 +273,40 @@ final class AppControl {
         return ok("Removed \(model.endpointDisplayName(path)) from the job.", ["bench": bench(model)])
     }
 
+    /// Several drives selected on the shelf and staged at once.
+    private func stageTogether(_ model: AppModel, _ request: [String: Any], as role: EndpointRole) -> [String: Any] {
+        let chosen: [String]
+        switch paths(model, request) {
+        case .failure(let refusal): return refused(refusal.reason)
+        case .success(let found): chosen = found
+        }
+        guard request["label"] == nil else {
+            return refused("A card name goes with one card. Stage them, then use dumptruck-ctl batch label.")
+        }
+        // A drop on the window may move a drive between the rails, or replace a
+        // folder that overlaps. A command says what is in the way instead, and
+        // a refusal changes nothing.
+        for path in chosen {
+            // Picked files are staged as a set of their own, as on the shelf.
+            if role == .source, FileManager.default.fileExists(atPath: path), !Self.isFolder(path) { continue }
+            if let reason = model.assignmentBlockedReason(path, as: role) { return refused(reason, ["bench": bench(model)]) }
+            let anchor = model.containingVolume(for: path)?.path ?? path
+            if role == .destination, !model.destinationPaths.contains(anchor),
+               model.destinationPaths.contains(where: { model.pathsOverlap($0, anchor) }) {
+                return refused(AppModel.destinationOverlapReason(model.endpointDisplayName(path)), ["bench": bench(model)])
+            }
+        }
+        let landed = role == .source ? model.stageDroppedSources(chosen) != nil : model.assignDroppedDestinations(chosen)
+        guard landed else {
+            return refused(model.lastSetupError ?? "Dumptruck did not stage them.", ["bench": bench(model)])
+        }
+        let names = chosen.map(model.endpointDisplayName).joined(separator: ", ")
+        if role == .source { return batchReply(model, "Staged \(names).") }
+        return ok("Added \(names) as destinations.", ["bench": bench(model, landing: true)])
+    }
+
     private func stageDestination(_ model: AppModel, _ request: [String: Any]) -> [String: Any] {
+        if request["paths"] != nil { return stageTogether(model, request, as: .destination) }
         guard let raw = string(request, "path") else {
             return refused("stage-destination needs a path or volume name.")
         }
@@ -377,9 +445,18 @@ final class AppControl {
         // mounted at the same path is a new session. The label is not pinned,
         // because the card read fills it in.
         if let expected = request["expectSession"] as? String,
-           model.sourceAssignmentID?.uuidString != expected {
+           (model.sourceAssignmentID?.uuidString ?? "") != expected {
             return refused("The staged card changed since Start was first pressed.",
                            ["bench": bench(model)])
+        }
+        if let batch = request["expectBatch"] as? [String],
+           batch != model.batchStagingModel.candidates.map(\.id.uuidString) {
+            return refused("The cards in the batch changed since Start was first pressed. "
+                + "Check them and press Start again.", ["bench": bench(model)])
+        }
+        if let pins = request["expectPins"] as? [String: String], pins != mounted(model) {
+            return refused("A card or drive was swapped since Start was first pressed. "
+                + "Check them and press Start again.", ["bench": bench(model)])
         }
         if let dests = request["expectDestinations"] as? [String],
            dests != model.destinationPaths
@@ -394,29 +471,78 @@ final class AppControl {
         guard verify == nil || verify == "fast" || verify == "full" else {
             return refused("verify is \"fast\" or \"full\", not \"\(verify ?? "")\".")
         }
-        if verify != nil, model.stagedRetryLabel != nil, !model.retryUsesCurrentSettings {
+        // The batch window's own Start, which leaves the card on the bench.
+        let batchOnly = flag(request, "batch"), staging = model.batchStagingModel
+        if batchOnly, staging.candidates.isEmpty { return refused("The batch is empty.") }
+        if !batchOnly, verify != nil, model.stagedRetryLabel != nil, !model.retryUsesCurrentSettings {
             return refused("The staged retry runs with its saved settings, which fix its verification. "
                 + "Stage it with current settings (dumptruck-ctl retry … --settings current) to choose.",
                 ["bench": bench(model)])
         }
         let before = Set(model.jobs.map(\.id))
-        model.startOrExplain(verifyMode: verify)
+        var refusal: String?
+        if !batchOnly {
+            model.startOrExplain(verifyMode: verify)
+        } else if let reason = model.batchStartBlockedReason {
+            refusal = reason
+        } else if case .failure(let error) = model.withVerifyOverride(verify, { staging.queueBatch(appModel: model) }) {
+            refusal = error.description
+        }
         let started = model.jobs.filter { !before.contains($0.id) }
         guard !started.isEmpty else {
-            let reason = model.lastSetupError ?? model.toolbarStartBlockedReason
+            let reason = refusal ?? model.lastSetupError ?? model.toolbarStartBlockedReason
                 ?? "Start did not begin a transfer."
             // A card read settles by itself in a few seconds; the CLI's
             // --wait retries on this flag and on nothing else.
-            return refused(reason, ["retryable": reason == AppModel.readingCardReason,
-                                    "bench": bench(model)])
+            return refused(reason, ["retryable": reason == AppModel.readingCardReason
+                                        || reason.hasPrefix(AppModel.batchWaitingPrefix),
+                                    "bench": bench(model), "pins": mounted(model)])
         }
-        var reply: [String: Any] = ["jobs": started.map { job(model, $0) }]
-        if let note = model.lastSetupError { reply["note"] = note }
-        let names = started.map(\.label).joined(separator: ", ")
-        return ok("Started \(names).", reply)
+        return launched(model, started)
+    }
+
+    /// The jobs one press added. A job that failed at once did not start.
+    func launched(_ model: AppModel, _ added: [Job], into place: String = "") -> [String: Any] {
+        let failed = added.filter { $0.phase == .failed }, running = added.filter { $0.phase != .failed }
+        let why = failed.map { job in
+            "\(job.label) did not start. \(job.messages.last { $0.severity == .error }?.text ?? "")"
+                .trimmingCharacters(in: .whitespaces)
+        }
+        var reply: [String: Any] = ["jobs": added.map { job(model, $0) }]
+        guard !running.isEmpty else { return refused(why.joined(separator: " "), reply) }
+        let notes = why + [model.lastSetupError].compactMap { $0 }
+        if !notes.isEmpty { reply["note"] = notes.joined(separator: " ") }
+        return ok("Started \(running.map(\.label).joined(separator: ", "))\(place).", reply)
+    }
+
+    /// Which card or drive is at each staged path now. A path alone cannot
+    /// tell two volumes with the same name apart. Picked files are staged as
+    /// a list on this Mac, so the drive that holds them counts too.
+    private func mounted(_ model: AppModel) -> [String: String] {
+        let sources = model.batchStagingModel.candidates.map(\.path) + [model.sourcePath].compactMap { $0 }
+        let paths = Set(sources + sources.map { LooseSourceStaging.sourceLocation(of: $0) } + model.destinationPaths)
+        return Dictionary(uniqueKeysWithValues: paths.map { path in
+            let file = AppModel.fileID(path) ?? ""
+            // The device number changes on every mount, so it counts only
+            // where the volume has no ID of its own.
+            let mark = AppModel.volumeUUID(path).map { "\($0):\(file.split(separator: ":").last ?? "")" }
+            return (path, mark ?? file)
+        })
     }
 
     private func pause(_ model: AppModel, _ request: [String: Any]) -> [String: Any] {
+        if flag(request, "all") {
+            let jobs = model.pausableJobs
+            guard !jobs.isEmpty else { return refused("No transfer can be paused now.") }
+            for job in jobs { model.pause(job: job) }
+            let held = jobs.filter { !$0.isPaused }
+            let extra = ["jobs": jobs.map { job(model, $0) }]
+            guard held.isEmpty else {
+                return refused(model.lastSetupError
+                    ?? "Did not pause \(held.map(\.label).joined(separator: ", ")).", extra)
+            }
+            return ok("Paused \(jobs.map(\.label).joined(separator: ", ")). Keep the cards and drives connected.", extra)
+        }
         let job: Job
         switch resolveJob(model, request) {
         case .failure(let refusal): return refused(refusal.reason)
@@ -443,6 +569,12 @@ final class AppControl {
     }
 
     private func resume(_ model: AppModel, _ request: [String: Any]) -> [String: Any] {
+        if flag(request, "all") {
+            let jobs = model.pausedJobs
+            guard !jobs.isEmpty else { return refused("No transfer is paused.") }
+            for job in jobs { model.resume(job: job) }
+            return ok("Resumed \(jobs.map(\.label).joined(separator: ", ")).", ["jobs": jobs.map { job(model, $0) }])
+        }
         let job: Job
         switch resolveJob(model, request) {
         case .failure(let refusal): return refused(refusal.reason)
@@ -687,6 +819,9 @@ final class AppControl {
         if let notice = model.destinationsRemovedNotice { app["destinationsRemovedNotice"] = notice }
         if let error = model.lastEjectError { app["lastEjectError"] = error }
         if let error = model.engineConfigurationError { app["engineError"] = error }
+        if let reason = model.orphanRecoveryBlockedReason { app["recoveryBlocked"] = reason }
+        if let warning = model.shootBook.storageWarning { app["shootDayError"] = warning }
+        if let update = model.availableUpdate { app["updateAvailable"] = update.version }
         return [
             "app": app,
             "volumes": model.volumes.map { volume(model, $0) },
@@ -729,6 +864,12 @@ final class AppControl {
             out["stagedRetry"] = retry
             out["retrySettings"] = model.retryUsesCurrentSettings ? "current" : "saved"
         }
+        out["batch"] = batchCards(model)
+        if let reason = model.batchStagingModel.generalError { out["batchError"] = reason }
+        if let notice = model.batchStagingModel.notice { out["batchNotice"] = notice }
+        if let proposal = model.continuationProposal {
+            out["continues"] = ["folders": proposal.cardRoots, "missing": proposal.unreachablePriors] as [String: Any]
+        }
         if landing { out.merge(cardFolders(model)) { _, new in new } }
         if let i = model.inspection {
             out["inspection"] = [
@@ -740,7 +881,9 @@ final class AppControl {
         return out
     }
 
-    func job(_ model: AppModel, _ job: Job) -> [String: Any] {
+    /// `full` adds what one job's window shows: its receipt, and whether a
+    /// paused review can be checked, which looks at the drives.
+    func job(_ model: AppModel, _ job: Job, full: Bool = false, messages every: Bool = false) -> [String: Any] {
         let lanes = job.laneRoots.isEmpty ? job.destinations : job.laneRoots
         var out: [String: Any] = [
             "id": job.id.uuidString,
@@ -793,7 +936,24 @@ final class AppControl {
         if let report = job.reportPath { out["reportPath"] = report }
         if let refusal = model.retryRefusals[job.id] { out["retryRefusal"] = refusal }
         if let withdrawn = job.destinationAuthorityWithdrawn { out["verdictWithdrawn"] = withdrawn }
-        let messages = job.messages.suffix(20).map {
+        if let shoot = job.launchPlanSnapshot?.shoot {
+            out["project"] = shoot.project
+            out["day"] = shoot.day
+            out["rules"] = shoot.rules.summary
+            if shoot.parentRun != nil { out["archiveCopy"] = true }
+        }
+        if !job.approvals.isEmpty { out["approvals"] = job.approvals.map(Self.approval) }
+        if !job.pendingApprovals.isEmpty {
+            out["pendingApprovals"] = job.pendingApprovals.map(\.rawValue)
+            if let reason = model.approvalRefusal(job) {
+                out["approvalRefusal"] = reason
+                if full, let why = model.reviewRefusal(job) { out["reviewRefusal"] = why }
+            }
+        }
+        if full, !job.isRunning, let receipt = JobEvidenceParser.findReceiptURL(for: job) {
+            out["receiptPath"] = receipt.path
+        }
+        let messages = (every ? job.messages[...] : job.messages.suffix(20)).map {
             ["severity": $0.severity == .error ? "error" : "warning", "text": $0.text]
         }
         if !messages.isEmpty { out["messages"] = messages }
@@ -912,7 +1072,7 @@ final class AppControl {
         }
     }
 
-    private static func iso(_ date: Date) -> String {
+    static func iso(_ date: Date) -> String {
         ISO8601DateFormatter().string(from: date)
     }
 }

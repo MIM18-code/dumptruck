@@ -6,7 +6,7 @@ Requires a candidate built with DUMPTRUCK_CAMERA_HELPERS=1.
 executables, a stapled notarization ticket, and Gatekeeper acceptance.
 """
 from pathlib import Path
-import hashlib,json,os,plistlib,shutil,subprocess,tempfile,sys
+import hashlib,json,os,plistlib,shutil,subprocess,tempfile,sys,time
 root=Path(__file__).resolve().parent.parent
 args=sys.argv[1:];release='--release' in args;args=[a for a in args if a!='--release']
 if len(args) != 1:
@@ -95,8 +95,9 @@ try:
  channel=subprocess.check_output(['defaults','read',str(app/'Contents/Info.plist'),'DumptruckChannel'],text=True).strip()
  assert channel=='public',('Info.plist DumptruckChannel',channel)
  # The agent CLI ships in the engine and runs on the bundled Python. With no
- # app answering on the socket it must say so and exit 3.
- ctl=subprocess.run([str(bin/'python'),str(engine/'dumptruck/ctl.py'),'--socket',str(work/'none.sock'),'status'],env=env,capture_output=True,text=True)
+ # app answering on the socket it must say so and exit 3. The path is short
+ # because macOS caps socket paths at 103 bytes, which a deep checkout exceeds.
+ ctl=subprocess.run([str(bin/'python'),str(engine/'dumptruck/ctl.py'),'--socket',f'/tmp/dumptruck-smoke-{os.getpid()}.sock','status'],env=env,capture_output=True,text=True)
  assert ctl.returncode==3 and 'not answering' in ctl.stderr,('dumptruck-ctl',ctl.returncode,ctl.stderr)
  # A bundled-only regression check. A Reference Tool fallback would hide
  # a broken display transform on older ALEXA Mini clips.
@@ -116,6 +117,9 @@ try:
  print('Mounted DMG passed signatures, vendor hashes, artwork/sounds, offline notices, bundled Python, FFmpeg metadata and JPEG checks.')
  print('No real RED or BRAW clip was tested in this run.' if sample else 'No real RED/ARRI/BRAW clip decode was tested in this run.')
 finally:
- subprocess.run(['hdiutil','detach',str(mount)],check=True,stdout=subprocess.DEVNULL)
+ # macOS can hold a new volume for a few seconds after the last file closes.
+ for attempt in range(15):
+  if subprocess.run(['hdiutil','detach',str(mount)],capture_output=attempt<14,check=attempt==14).returncode==0: break
+  time.sleep(2)
  mount.rmdir()
  shutil.rmtree(work,ignore_errors=True)

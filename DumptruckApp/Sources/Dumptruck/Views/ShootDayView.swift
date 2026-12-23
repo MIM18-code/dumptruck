@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-private func displayProject(_ name: String) -> String {
+func displayProject(_ name: String) -> String {
     name.isEmpty ? "Untitled" : name
 }
 
@@ -78,14 +78,11 @@ private struct RollCallView: View {
         }
     }
 
-    private func isIssue(_ roll: DayRoll) -> Bool {
-        roll.missing || roll.stage == .attention || (roll.hasCopy && !roll.wholeCardVerified)
-    }
-
     var body: some View {
         let all = rows
         let selected = all.first { $0.id == book.selectedRoll }
-        let hasIssues = all.contains(where: isIssue)
+        let hasIssues = all.contains(where: book.isIssue)
+        let archives = all.flatMap(book.unfinishedBackups)
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Picker("Shoot day", selection: Binding(get: { group }, set: { value in
@@ -106,6 +103,7 @@ private struct RollCallView: View {
             HStack(spacing: 24) {
                 total("Rolls", all.count)
                 total("Missing", all.filter(\.missing).count, warning: true)
+                total("Archives left", archives.count, warning: true)
                 total("Whole cards", all.filter(\.wholeCardVerified).count)
                 total("Partial", all.filter { $0.hasCopy && !$0.wholeCardVerified }.count, warning: true)
                 total("Check copy", all.filter { $0.stage == .attention }.count, warning: true)
@@ -114,6 +112,13 @@ private struct RollCallView: View {
                 Toggle("Only issues", isOn: $unresolvedOnly)
                     .toggleStyle(.button)
                     .disabled(!hasIssues && !unresolvedOnly)
+            }
+            if !archives.isEmpty {
+                HStack {
+                    Label(archiveSummary(archives), systemImage: "externaldrive.badge.exclamationmark")
+                        .foregroundStyle(Semantics.warningText)
+                    Button("Open Backup Queue") { book.section = .backups }
+                }
             }
             Divider()
             if all.isEmpty {
@@ -157,7 +162,7 @@ private struct RollCallView: View {
         List(selection: $book.selectedRoll) {
             ForEach(departments(all), id: \.self) { dept in
                 let items = all.filter { $0.department == dept }
-                let visible = unresolvedOnly ? items.filter(isIssue) : items
+                let visible = unresolvedOnly ? items.filter(book.isIssue) : items
                 if !visible.isEmpty {
                     Section("\(dept): \(items.filter(\.wholeCardVerified).count) of \(items.count) whole cards verified") {
                         ForEach(visible) { roll in rollRow(roll) }
@@ -168,23 +173,38 @@ private struct RollCallView: View {
         .listStyle(.inset)
         .overlay {
             if unresolvedOnly && !hasIssues {
-                Text("No missing, partial or damaged rolls.").foregroundStyle(.secondary)
+                Text("No missing, partial or damaged rolls, and no archive copies left.").foregroundStyle(.secondary)
             }
         }
         .frame(minWidth: 270, idealWidth: 350, maxWidth: 550, maxHeight: .infinity)
     }
 
+    private func archiveSummary(_ items: [BackupRequest]) -> String {
+        let failed = items.filter { $0.state == .failed }.count
+        let left = items.count - failed
+        let parts = (failed > 0 ? ["\(failed) \(failed == 1 ? "needs" : "need") attention"] : [])
+            + (left > 0 ? ["\(left) not finished"] : [])
+        return "Archive copies: " + parts.joined(separator: ", ")
+    }
+
     private func rollRow(_ roll: DayRoll) -> some View {
-        HStack {
+        let archives = book.unfinishedBackups(roll)
+        return HStack {
             RollTape(name: roll.label, size: .small)
             Spacer()
-            Text(roll.status).font(.callout)
-                .foregroundStyle(isIssue(roll) ? AnyShapeStyle(Semantics.warningText)
-                                 : roll.wholeCardVerified ? AnyShapeStyle(Semantics.successText)
-                                 : AnyShapeStyle(.secondary))
-            Image(systemName: isIssue(roll) ? "exclamationmark.triangle.fill"
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(roll.status)
+                    .foregroundStyle(roll.needsAttention ? AnyShapeStyle(Semantics.warningText)
+                                     : roll.wholeCardVerified ? AnyShapeStyle(Semantics.successText)
+                                     : AnyShapeStyle(.secondary))
+                // The worst one speaks for the rest.
+                if let item = archives.first(where: { $0.state == .failed }) ?? archives.first {
+                    Text(item.archiveStatus).foregroundStyle(Semantics.warningText)
+                }
+            }.font(.callout)
+            Image(systemName: book.isIssue(roll) ? "exclamationmark.triangle.fill"
                   : roll.wholeCardVerified ? "checkmark.circle" : "circle.dotted")
-                .foregroundStyle(isIssue(roll) ? AnyShapeStyle(Semantics.warningText)
+                .foregroundStyle(book.isIssue(roll) ? AnyShapeStyle(Semantics.warningText)
                                  : roll.wholeCardVerified ? AnyShapeStyle(Semantics.successText)
                                  : AnyShapeStyle(.secondary))
                 .accessibilityHidden(true)
@@ -197,7 +217,7 @@ private struct RollCallView: View {
         guard let roll = book.data.rolls.first(where: { $0.id == book.selectedRoll }) else { return }
         let value = RollGroup(day: roll.day, project: roll.project)
         if value != group { filter = value == currentGroup ? nil : value }
-        if roll.hasCopy { unresolvedOnly = false }
+        if !book.isIssue(roll) { unresolvedOnly = false }
     }
 
     private func departments(_ rows: [DayRoll]) -> [String] { Set(rows.map(\.department)).sorted() }
@@ -270,12 +290,6 @@ private struct RollDetail: View {
     @State private var notes = ""
     @State private var recipient = ""
 
-    private var canReturn: Bool {
-        guard let job, !job.restoredFromJournal, !job.destinationCheckPending,
-              job.verdict == .safeToWipe, roll.releaseRecorded else { return false }
-        return model.isCurrentSourceVerdict(job)
-    }
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -287,7 +301,7 @@ private struct RollDetail: View {
                 if let job {
                     RollDecision(job: job)
                 } else if roll.runID != nil {
-                    Text("Historical record. Recheck the mounted source before releasing a card.")
+                    Text("This offload is no longer in the job history. Offload the card again before you reuse it.")
                         .foregroundStyle(.secondary)
                 }
                 if !roll.destinations.isEmpty {
@@ -305,39 +319,46 @@ private struct RollDetail: View {
                     }
                     Button("Browse Clips and Run QC…") { book.showClips(roll) }
                 }
+                ForEach(book.unfinishedBackups(roll)) { item in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.archiveStatus).font(.headline).foregroundStyle(Semantics.warningText)
+                        if item.state == .waiting { Text(item.waitReason) }
+                        if item.state == .failed { Text(item.message).fixedSize(horizontal: false, vertical: true) }
+                        Text("To \(item.roll)").lineLimit(1).truncationMode(.middle).help(item.roll)
+                            .foregroundStyle(.secondary)
+                        Button("Open Backup Queue") { book.section = .backups }
+                    }
+                }
                 Divider()
                 if roll.stage == .expected {
-                    Button("Mark Received") { advance(.received, "Received on set") }
+                    Button("Mark Received") { _ = book.markReceived(roll.id) }
                         .buttonStyle(.borderedProminent)
                     Button("Remove from Expected List") {
-                        book.save { $0.rolls.removeAll { $0.id == roll.id && $0.stage == .expected } }
+                        _ = book.removeExpected(roll.id)
                         book.selectedRoll = nil
                     }
                 }
                 if roll.stage == .verified || roll.stage == .handedOff {
-                    let recipientName = trimmed(recipient)
                     TextField("Name of recipient", text: $recipient)
                     HStack {
                         if roll.stage == .verified {
                             Button(roll.wholeCardVerified ? "Log Drive Handoff" : "Log Partial Handoff") {
-                                advance(.handedOff, "\(roll.scope?.title ?? "Copy") handed off to \(recipientName)")
+                                if book.handOff(roll.id, to: recipient) == nil { recipient = "" }
                             }
                         }
                         Button("Log Card Return") {
-                            if canReturn { advance(.returned, "Card returned to \(recipientName)") }
+                            if model.cardReturnRefusal(roll) == nil,
+                               book.returnCard(roll.id, to: recipient) == nil { recipient = "" }
                         }
-                            .disabled(!canReturn)
+                            .disabled(model.cardReturnRefusal(roll) != nil)
                             .help("Records a physical return after clearance. Never grants release.")
-                    }.disabled(recipientName.isEmpty)
+                    }.disabled(trimmed(recipient).isEmpty)
                 }
                 TextField("Unit", text: $department)
                 TextField("Roll notes", text: $notes, axis: .vertical).lineLimit(2...6)
                 Button("Save Details") {
-                    book.editRoll(roll.id) {
-                        $0.department = department
-                        $0.notes = notes
-                        $0.log.append(.init(text: "Updated roll details"))
-                    }
+                    _ = book.saveDetails(roll.id, department: department == roll.department ? nil : department,
+                                         notes: notes == roll.notes ? nil : notes)
                 }.disabled(department.isEmpty || (notes == roll.notes && department == roll.department))
                 Divider()
                 Text("Activity").font(.headline)
@@ -352,14 +373,9 @@ private struct RollDetail: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 18).padding(.bottom, 12)
         }.onAppear { department = roll.department; notes = roll.notes }
-    }
-
-    private func advance(_ stage: DayRoll.Stage, _ text: String) {
-        book.editRoll(roll.id) {
-            $0.stage = stage
-            $0.log.append(.init(text: text))
-        }
-        recipient = ""
+        // Details saved from the command line replace text nobody has edited here.
+        .onChange(of: roll.department) { old, new in if department == old { department = new } }
+        .onChange(of: roll.notes) { old, new in if notes == old { notes = new } }
     }
 }
 
@@ -369,6 +385,7 @@ private struct RollDecision: View {
     @State private var reviewer = ""
     @State private var reason: String?
     @State private var pending: ApprovalKind?
+    @State private var recording = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -380,7 +397,7 @@ private struct RollDecision: View {
                 Label("Cleared for reuse", systemImage: "checkmark.shield.fill")
                     .foregroundStyle(Semantics.successText).font(.headline)
             } else {
-                Label(job.restoredFromJournal ? "Historical check" : "Keep the card",
+                Label(job.restoredFromJournal && !job.onlyApprovalsPending ? "Past offload check" : "Keep the card",
                       systemImage: "lock.fill").foregroundStyle(Semantics.warningText).font(.headline)
                 if let why = job.destinationAuthorityWithdrawn { Text(why) }
                 ForEach(job.wipeBlockers.filter { reason in
@@ -402,28 +419,40 @@ private struct RollDecision: View {
             if job.launchPlanSnapshot?.shoot?.rulesUnavailable == true {
                 Text("Project rules were unavailable at launch. Offload the card again after restoring Shoot Day.")
                     .foregroundStyle(Semantics.warningText)
-            } else if job.restoredFromJournal && !job.pendingApprovals.isEmpty {
-                Text("This transfer ended with approvals pending. Run the offload again to check the card and copies before signing off.")
-                    .foregroundStyle(Semantics.warningText)
-            } else if job.awaitingApproval {
-                if let message = model.approvalRefusal(job) {
-                    Text(message).foregroundStyle(Semantics.warningText)
-                } else {
+            } else if job.onlyApprovalsPending {
+                if job.awaitingApproval && job.destinationCheckPending {
+                    Text("Wait for the copy check to finish.").foregroundStyle(.secondary)
+                } else if model.approvalRefusal(job) == nil {
                     TextField("Approved by", text: $reviewer)
                     ForEach(job.pendingApprovals, id: \.self) { kind in
                         Button("Record \(kind.title)…") { pending = kind }
-                            .disabled(trimmed(reviewer).isEmpty)
+                            .disabled(trimmed(reviewer).isEmpty || recording)
                     }
                 }
+                if recording {
+                    ProgressView("Checking for changes").controlSize(.small)
+                }
+            } else if job.restoredFromJournal && !job.pendingApprovals.isEmpty {
+                Text("This transfer ended with approvals pending. Offload the card again before signing off.")
+                    .foregroundStyle(Semantics.warningText)
             }
+            ReviewResumeView(review: model.shootBook.review, job: job,
+                             offered: job.onlyApprovalsPending && !job.destinationCheckPending
+                                 && model.approvalRefusal(job) != nil)
             if let reason { Text(reason).foregroundStyle(Semantics.dangerText) }
         }
         .alert("Record approval for \(job.label)?", isPresented: Binding(
             get: { pending != nil }, set: { if !$0 { pending = nil } }), presenting: pending
         ) { kind in
             Button("Record Approval") {
-                reason = model.approve(kind, for: job, reviewer: reviewer)
+                let name = reviewer
                 reviewer = ""
+                reason = nil
+                recording = true
+                Task {
+                    reason = await model.approve(kind, for: job, reviewer: name)
+                    recording = false
+                }
             }
             Button("Cancel", role: .cancel) {}
         } message: { kind in
@@ -487,7 +516,7 @@ private struct ShootSettingsView: View {
             Section("Clip QC") {
                 Picker("Expected frame rate", selection: binding(\.expectedFPS)) {
                     Text("Use each clip’s rate").tag(Double?.none)
-                    ForEach([23.976, 24, 25, 29.97, 30, 47.952, 48, 50, 59.94, 60, 120], id: \.self) { rate in
+                    ForEach(ProjectSettings.frameRates, id: \.self) { rate in
                         Text("\(rate.formatted()) fps").tag(Optional(rate))
                     }
                 }

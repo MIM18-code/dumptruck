@@ -2469,7 +2469,8 @@ def scenario_ctl_client(base):
         # start --wait pins the card and its destinations from the first reply.
         reading = (json.dumps({"ok": False, "retryable": True, "error": "Reading card…",
                                "bench": {"session": "S1", "destinations": ["/Volumes/D1"],
-                                         "mirrorFolder": "Raws", "extraFolders": ["/Volumes/D1/X"]}})
+                                         "mirrorFolder": "Raws", "extraFolders": ["/Volumes/D1/X"]},
+                               "pins": {"/Volumes/D1": "UUID:2"}})
                    + "\n").encode()
         started = (json.dumps({"ok": True, "message": "Started A001.", "jobs": []}) + "\n").encode()
         seen = _ctl_listener("start.sock", [reading, started])
@@ -2479,6 +2480,7 @@ def scenario_ctl_client(base):
               code == ctl.EXIT_OK and retried.get("expectSession") == "S1"
               and retried.get("expectDestinations") == ["/Volumes/D1"]
               and retried.get("expectMirrorFolder") == "Raws"
+              and retried.get("expectPins") == {"/Volumes/D1": "UUID:2"}
               and retried.get("expectExtraFolders") == ["/Volumes/D1/X"], f"{code} {err} {seen}")
 
         # Error cases end in exit 3 with a reason, never a traceback.
@@ -2509,6 +2511,141 @@ def scenario_ctl_client(base):
               code == ctl.EXIT_UNREACHABLE and "did not answer within" in err, err)
     finally:
         ctl.os.getuid = real_getuid
+        os.chdir(cwd)
+
+
+# One real command line for every dumptruck-ctl command.
+CTL_SAMPLES = """
+status --all | stage A001 --label A001 | stage A001 B001 | add-dest X9 X8 | messages A001 --out m.txt | stage-files a.mov b.mov --add | label A001 | reread | unstage
+add-dest X9 | add-folder X9/Extra | remove-dest X9 | clear-dests | last-dests | mirror X9/Raws | clear-mirror
+batch | batch list | batch add A001 B001 | batch label A001 A002 | batch remove A001 | batch clear --confirm | batch recheck
+batch start --verify fast | preset | preset list | preset apply Day | preset save Day --replace | preset delete Day --confirm
+start --verify fast | continue | job A001 --messages | pause A001 | pause --all | resume A001 | resume --all
+stop A001 --confirm | retry A001 --settings saved | queue | queue list | queue hold | queue release
+queue earlier A001 | queue later A001 | queue remove A001 | eject-check A001 | eject A001 --confirm | eject-dumped
+approve A001 qc --by Ann --confirm | review A001
+project --name Show --day today --copies 3 --qc on --editorial off --fps 23.976 --archive off
+rolls --day all --issues --csv out.csv | roll A001 | expect A001 A002 --unit Sound | unexpect A001 | received A001
+handoff A001 --to Ann | card-return A001 --to Ann | roll-note A001 --unit Sound --notes Hiss
+backup | backup list | backup add A001 | backup retry A001 | backup cancel A001 --confirm | backup check
+clips day --roll A001 --flagged --page 2 | clip C1.mov --roll A001 | clip-note C1.mov --flag on --notes Best
+check-clip C1.mov --copy X9/C1.mov | check-roll A001 --quick --copy X9/A001 | reread-clip C1.mov | reread-roll A001
+check-drive X9 | repair X9/A001 --from X8/A001 --confirm | verify-copy X9/A001 | task | task drive | stop-task drive
+history --search A --status attention --when 7d --from 2026-01-01 --to 2026-01-02 --sort size --csv out.csv
+wrap-report A001 B001 --out reports | settings | settings verify fast | test-webhook | test-engine
+update | update status | update check | update download --image d.dmg | update cancel | update hide
+update install --confirm | recovery-check | new-history --confirm
+"""
+
+
+def scenario_ctl_covers_the_app(base):
+    """[ctl] Every command the app answers can be sent with dumptruck-ctl, and
+    every dumptruck-ctl command names one the app answers."""
+    print("[ctl] dumptruck-ctl covers every command the app answers")
+    import argparse
+    import contextlib
+    import io
+    from dumptruck import ctl
+    tables = {"ControlInterface": "transferCommands", "ControlSetup": "setupCommands",
+              "ControlShootDay": "shootDayCommands"}
+    app = set()
+    for name, table in tables.items():
+        with open(os.path.join(HERE, "DumptruckApp/Sources/Dumptruck", name + ".swift"), encoding="utf-8") as f:
+            body = f.read().split(f" let {table}: [String: Handler] = [", 1)[1].split("\n    ]", 1)[0]
+        app.update(re.findall(r'^ {8}"([a-z-]+)": ', body, re.M))
+    parser = ctl.build_parser()
+    argvs = [line.split() for line in CTL_SAMPLES.replace("\n", "|").split("|") if line.strip()]
+    sent = {}
+    for argv in argvs:
+        args = parser.parse_args(argv)
+        payload = json.loads(json.dumps(args.make(args)))
+        sent.setdefault(payload["command"], []).append(payload)
+    check("every app command can be sent with dumptruck-ctl", app and app == set(sent),
+          f"app only {sorted(app - set(sent))}, ctl only {sorted(set(sent) - app)}")
+
+    def names(node, prefix=()):
+        for action in node._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                for name, child in action.choices.items():
+                    yield prefix + (name,)
+                    yield from names(child, prefix + (name,))
+    known = set(names(parser)) - {("wait",), ("raw",)}
+    tried = {tuple(argv[:n]) for argv in argvs for n in (1, 2)}
+    check("every dumptruck-ctl command has a sample here", known <= tried, str(sorted(known - tried)))
+    listed = ctl.__doc__
+    check("the help text lists every command",
+          all(re.search(rf"(?<![\w-]){re.escape(path[0])}(?![\w-])", listed) for path in known),
+          str([p[0] for p in known if not re.search(rf"(?<![\w-]){re.escape(p[0])}(?![\w-])", listed)]))
+
+    # What a person confirmed reaches the app, and only when they said so.
+    needs = {"approve A001 qc --by Ann": "approve", "preset delete Day": "delete-preset",
+             "backup cancel A001": "cancel-backup", "repair X9/A --from X8/A": "repair-roll",
+             "update install": "update", "batch clear": "batch", "new-history": "new-history", "stop A001": "stop"}
+    for line, name in needs.items():
+        without, given = (a.make(a) for a in map(parser.parse_args, (line.split(), line.split() + ["--confirm"])))
+        check(f"{name} is confirmed only by --confirm",
+              without["confirm"] is False and given["confirm"] is True, f"{without} {given}")
+    check("approve sends the person's name", sent["approve"][0]["reviewer"] == "Ann", str(sent["approve"]))
+    with contextlib.redirect_stderr(io.StringIO()):
+        try:
+            parser.parse_args(["approve", "A001", "qc", "--confirm"])
+            named = False
+        except SystemExit:
+            named = True
+    check("approve needs the reviewer's name", named)
+    # An unset shell variable must not turn into "the default copy" or "today".
+    def blank(*argv):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            try:
+                return ctl.main(["--socket", "/nonexistent/dumptruck.sock", *argv]), err.getvalue()
+            except SystemExit as exc:
+                return exc.code, err.getvalue()
+    for argv in (["check-roll", "A001", "--copy", ""], ["check-clip", "C1", "--copy", " "], ["rolls", "--csv", ""],
+                 ["add-dest", "X9", ""], ["project", "--archive", ""], ["handoff", "A001", "--to", ""]):
+        code, text = blank(*argv)
+        check(f"{argv[0]} refuses an empty argument", code == ctl.EXIT_USAGE and "cannot be empty" in text, f"{code} {text}")
+    for argv in (["label", ""], ["roll-note", "A001", "--notes", ""], ["settings", "project", ""], ["clips", ""]):
+        check(f"{argv[0]} can take an empty value", blank(*argv)[0] == ctl.EXIT_UNREACHABLE, str(blank(*argv)))
+    one, two = (a.make(a) for a in map(parser.parse_args, (["add-dest", "X9"], ["add-dest", "X9", "X8"])))
+    check("several places go to the app together", (one.get("path"), two.get("paths")) == ("X9", ["X9", "X8"]), f"{one} {two}")
+    note = parser.parse_args(["clip-note", "C1.mov", "--flag", "off"])
+    check("clip-note leaves out what the caller did not set",
+          note.make(note) == {"command": "clip-note", "clip": "C1.mov", "flag": False}, str(note.make(note)))
+
+    # A check is followed by its id, and its exit code says what it found.
+    work = os.path.join(base, "CTLCHECKS")
+    os.makedirs(work)
+    cwd = os.getcwd()
+    os.chdir(work)
+    try:
+        def line(**task):
+            return (json.dumps({"ok": True, "message": "Checking.",
+                                "task": dict({"name": "drive", "id": "T1"}, **task)}) + "\n").encode()
+        for clean, code in ((True, ctl.EXIT_OK), (False, ctl.EXIT_REFUSED), (None, ctl.EXIT_REFUSED)):
+            path = f"check{clean}.sock"
+            last = dict({"running": False, "result": "Done."}, **({} if clean is None else {"clean": clean}))
+            seen = _ctl_listener(path, [line(running=True), line(running=True, detail="1 of 2"), line(**last)])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                got = ctl.main(["--socket", path, "check-drive", "X9"])
+            check(f"a check that ends clean={clean} exits {code}",
+                  got == code and "1 of 2" in out.getvalue()
+                  and seen[1:] == [{"command": "task", "name": "drive", "id": "T1"}] * 2,
+                  f"{got} {out.getvalue()} {seen}")
+        # A download that was cancelled is not a finished one.
+        for phase, code in (("ready", ctl.EXIT_OK), ("idle", ctl.EXIT_REFUSED)):
+            state = {"phase": phase, "current": "0.8.1"}
+            _ctl_listener(f"down{phase}.sock", [
+                (json.dumps({"ok": True, "message": "", "update": update}) + "\n").encode()
+                for update in (dict(state, phase="verifying"), state)])
+            with contextlib.redirect_stdout(io.StringIO()):
+                got = ctl.main(["--socket", f"down{phase}.sock", "update", "download"])
+            check(f"an update download that ends {phase} exits {code}", got == code, str(got))
+        seen = _ctl_listener("nowait.sock", [line(running=True)])
+        with contextlib.redirect_stdout(io.StringIO()):
+            got = ctl.main(["--socket", "nowait.sock", "check-drive", "X9", "--no-wait"])
+        check("--no-wait returns once the check starts", got == ctl.EXIT_OK and len(seen) == 1, f"{got} {seen}")
+    finally:
         os.chdir(cwd)
 
 
@@ -6464,6 +6601,7 @@ else:
     scenario_final_verify_lifecycle(base)
     scenario_final_verify_topology()
     scenario_ctl_client(base)
+    scenario_ctl_covers_the_app(base)
 
     print(f"\n{'='*50}\n{len(PASS)} passed, {len(FAIL)} failed")
     if FAIL:

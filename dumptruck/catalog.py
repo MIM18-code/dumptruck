@@ -15,6 +15,20 @@ _IMAGE_EXTS = {".dng", ".exr", ".dpx", ".tif", ".tiff", ".jpg", ".jpeg", ".png"}
 MEDIA = media.MEDIA_EXTS | _IMAGE_EXTS
 PAGE_SIZE = 60
 
+# Phrases in clip check findings.
+DIFFERS = "This file differs from its original receipt. Recheck the drive before handoff."
+CHANGED = "File changed during the check. Scan it again."
+BAD_ON_CARD = ("This copy matches its offload checksum, so the frames were already bad when "
+               "the card was read. Keep the card and check the original clip.")
+# What a second look at the card found. It replaces BAD_ON_CARD.
+RECORDED = ("The card returned the same data, so the frames were recorded damaged. "
+            "Another offload will not fix them.")
+READ_ONCE_WRONG = ("The frames were recorded damaged. One of two card reads returned bad data, "
+                   "so try another reader or cable before the next offload.")
+READ_ERROR = ("Read error. Two card reads did not match this copy. Keep the card, try another "
+              "reader or cable, and offload the card again under a new name.")
+NOT_COMPARED = "Not compared. "
+
 
 def connect():
     root = receipts.home()
@@ -226,20 +240,59 @@ def copies(db, row, *, path=None):
         yield {**dict(loc), "online": connected, "secondary": bool(loc["secondary"])}
 
 
+def _suspect(row):
+    """Damaged frames in a copy that was found to match its offload checksum."""
+    findings = json.loads(row["findings"])
+    return (not row["secondary"] and DIFFERS not in findings and CHANGED not in findings
+            and (BAD_ON_CARD in findings or reread_answer(row) is not None))
+
+
+def suspects(db, run):
+    rows = db.execute(_SELECT + " WHERE c.run=? AND r.status='Check' ORDER BY c.relative", (run.lower(),))
+    return [row for row in rows if _suspect(row)]
+
+
+def reread_answer(row):
+    """What the last reread of the card said about this clip, or None."""
+    known = (RECORDED, READ_ONCE_WRONG, READ_ERROR)
+    return next((line for line in json.loads(row["findings"]) if line in known), None)
+
+
+def runs_with(db, row):
+    """Every offload that recorded the same data. A folder of the card names it differently."""
+    refresh(db)
+    return [r["run"] for r in db.execute(
+        "SELECT DISTINCT run FROM clips WHERE digest=? AND bytes=?", (row["digest"], row["bytes"]))]
+
+
+def save_reread(db, uid, finding):
+    with db:
+        # Read again here: notes may have been saved during a long read.
+        findings = [line for line in json.loads(find(db, uid)["findings"]) if not line.startswith(NOT_COMPARED)]
+        if not finding.startswith(NOT_COMPARED):
+            findings = [line for line in findings
+                        if line not in (BAD_ON_CARD, RECORDED, READ_ONCE_WRONG, READ_ERROR)]
+        db.execute("UPDATE reviews SET findings=? WHERE id=?", (json.dumps([*findings, finding]), uid))
+
+
 def detail(db, uid):
     row = find(db, uid)
+    damaged = [r["id"] for r in suspects(db, row["run"])]
     return dict(clip=summary(row), notes=row["notes"], findings=json.loads(row["findings"]),
+                suspect=uid in damaged, suspects=len(damaged),
                 checked=row["checked"], checkedPath=row["checkedPath"], copies=list(copies(db, row)))
 
 
-def annotate(db, uid, flag, notes):
+def annotate(db, uid, flag=None, notes=None):
+    """Save a flag, notes or both. None leaves what is saved."""
     find(db, uid)
-    if len(notes.encode("utf-8")) > 8192:
+    if notes is not None and len(notes.encode("utf-8")) > 8192:
         raise ValueError("Notes are limited to 8 KB.")
+    flag = None if flag is None else int(flag)
     with db:
-        db.execute("""INSERT INTO reviews (id,flagged,notes) VALUES (?,?,?)
-            ON CONFLICT(id) DO UPDATE SET flagged=excluded.flagged, notes=excluded.notes""",
-                   (uid, int(flag), notes))
+        db.execute("""INSERT INTO reviews (id,flagged,notes) VALUES (:id,coalesce(:flag,0),coalesce(:notes,''))
+            ON CONFLICT(id) DO UPDATE SET flagged=coalesce(:flag,flagged), notes=coalesce(:notes,notes)""",
+                   {"id": uid, "flag": flag, "notes": notes})
 
 
 def main():
@@ -254,8 +307,8 @@ def main():
     actions.add_parser("show").add_argument("id")
     save = actions.add_parser("note")
     save.add_argument("id")
-    save.add_argument("--flag", action="store_true")
-    save.add_argument("--notes", default="")
+    save.add_argument("--flag", choices=["on", "off"])
+    save.add_argument("--notes")
     args = parser.parse_args()
     try:
         with closing(connect()) as db:
@@ -265,7 +318,7 @@ def main():
                 result["skipped"] = skipped
             else:
                 if args.action == "note":
-                    annotate(db, args.id, args.flag, args.notes)
+                    annotate(db, args.id, args.flag and args.flag == "on", args.notes)
                 result = detail(db, args.id)
             print(json.dumps(result, allow_nan=False), flush=True)
         return 0

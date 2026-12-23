@@ -131,8 +131,8 @@ struct JournalLaunchPlan: Codable, Hashable {
     let engineRoot: String
     let sourceVolumeUUID: String?
     let rootVolumeUUIDs: [String?]
-    let sourceFileID: String?
-    let rootFileIDs: [String?]
+    var sourceFileID: String?
+    var rootFileIDs: [String?]
     let mirroredFolder: String
     let organizationFolder: String
     let cardLabel: String
@@ -307,6 +307,33 @@ extension JobPhase {
 
 /// Severity-typed message with a stable identity — duplicate strings must
 /// never collide (a failure list that can eat entries defeats the app).
+extension JobMessage {
+    /// Writes every message to a text file. Returns why it could not. Without
+    /// overwrite, a file that appears before the final rename is kept.
+    static func export(_ messages: [JobMessage], to url: URL, overwrite: Bool) async -> String? {
+        await Task.detached(priority: .utility) { () -> String? in
+            do {
+                // Stream to a sibling temporary file, then replace atomically.
+                let temp = url.deletingLastPathComponent().appendingPathComponent(".dumptruck-\(UUID().uuidString).txt")
+                defer { try? FileManager.default.removeItem(at: temp) }
+                guard FileManager.default.createFile(atPath: temp.path, contents: nil) else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                let file = try FileHandle(forWritingTo: temp)
+                defer { try? file.close() }
+                for message in messages {
+                    try file.write(contentsOf: Data("[\(message.severity)] \(message.text)\n".utf8))
+                }
+                try file.synchronize()
+                if overwrite, FileManager.default.fileExists(atPath: url.path) {
+                    _ = try FileManager.default.replaceItemAt(url, withItemAt: temp)
+                } else { try FileManager.default.moveItem(at: temp, to: url) }
+                return nil
+            } catch { return "Message export failed: \(error.localizedDescription)" }
+        }.value
+    }
+}
+
 struct JobMessage: Identifiable, Hashable {
     enum Severity { case warning, error }
     let id = UUID()
@@ -444,15 +471,25 @@ final class Job: ObservableObject, Identifiable {
         }
     }
     var transferScope: TransferScope?
-    var awaitingApproval: Bool {
-        guard eligibleForApproval, !restoredFromJournal,
-              fullyVerified, phase == .done, filesFailed == 0,
+    /// The offload proved everything and only sign-offs are missing. This
+    /// describes the record. It says nothing about the card or drives now.
+    var onlyApprovalsPending: Bool {
+        guard fullyVerified, phase == .done, filesFailed == 0, !restoredInterrupted,
               !hasCustodyFailure, !sourceMutatedAfterStart, !stopRequested, !safeToWipe,
               let shoot = launchPlanSnapshot?.shoot, shoot.parentRun == nil,
               transferScope == .wholeCard, shoot.rulesUnavailable != true,
               physicalDevices >= shoot.rules.copies, !pendingApprovals.isEmpty else { return false }
         return Set(wipeBlockers) == Set(pendingApprovals.map(\.blocker))
     }
+    var awaitingApproval: Bool {
+        eligibleForApproval && !restoredFromJournal && onlyApprovalsPending
+    }
+    /// The card's files when this run was proven, kept only while the app is
+    /// open and only for a run that waits for approval.
+    var cardListing: CardListing?
+    /// When the card and copies were read again to resume a review. The
+    /// original finish time stays what it was.
+    var recheckedAt: Date?
     var needsReleaseWatch: Bool { verdict == .safeToWipe || awaitingApproval }
     @Published var physicalDevices = 0
     @Published var copiesOnSourceDisk = 0
@@ -1117,6 +1154,7 @@ final class Job: ObservableObject, Identifiable {
     /// R3-01). Save it independently of the bounded list of warnings.
     @Published private(set) var destinationWithdrawal: DestinationWithdrawal?
     var destinationAuthorityWithdrawn: String? { destinationWithdrawal?.reason }
+    static let readErrorPrefix = "the card returned different data for "
     /// The lane root the withdrawal named, so that lane can render the
     /// failure instead of a green summary (desktop QA round 5, R5-01).
     var destinationAuthorityWithdrawnRoot: String? { destinationWithdrawal?.root }
@@ -1138,10 +1176,12 @@ final class Job: ObservableObject, Identifiable {
     @discardableResult
     func withdrawDestinationAuthority(_ reason: String, root: String? = nil,
                                       ejected: Bool = false) -> Bool {
-        guard destinationAuthorityWithdrawn == nil else { return false }
+        // An ejected backup drive is routine. A real problem found later replaces it.
+        guard destinationAuthorityWithdrawn == nil
+                || (destinationAuthorityWithdrawnByEjection && !ejected) else { return false }
         destinationWithdrawal = DestinationWithdrawal(reason: reason, root: root,
                                                        ejected: ejected && root != nil)
-        warn("current clearing permission withdrawn: \(reason). The verdict above "
+        warn(JobJournalRecord.withdrawalPrefix + "\(reason). The verdict above "
              + "records what this run proved; verify the copies again before clearing.")
         return true
     }

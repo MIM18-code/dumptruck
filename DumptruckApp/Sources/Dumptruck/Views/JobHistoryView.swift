@@ -408,41 +408,12 @@ struct JobHistoryView: View {
             targetJobs = filteredJobs
         }
 
-        guard !targetJobs.isEmpty else {
-            refuse("No cards selected for the Wrap Report.")
-            return
+        let plan: WrapReportPlan
+        switch WrapReportPlan.make(targetJobs) {
+        case .failure(let error): refuse(error.message); return
+        case .success(let made): plan = made
         }
-
-        // A wrap report protects no footage, so cards without a receipt are
-        // left out and named in the notice instead of refusing the whole day.
-        var skipped: [String] = []
-        var receiptPaths: [String] = []
-        var includedJobs: [Job] = []
-        for job in targetJobs {
-            if let url = JobEvidenceParser.findReceiptURL(for: job) {
-                receiptPaths.append(url.path)
-                includedJobs.append(job)
-            } else {
-                let reason = job.isRunning ? "still copying"
-                    : (job.verdict == .failed ? "stopped or failed before a receipt"
-                       : "receipt not found, is its drive connected?")
-                skipped.append("\(job.label) (\(reason))")
-            }
-        }
-        let skippedList = skipped.prefix(3).joined(separator: ", ")
-            + (skipped.count > 3 ? " (and \(skipped.count - 3) more)" : "")
-
-        guard !receiptPaths.isEmpty else {
-            refuse("Can't create Wrap Report. No receipt on record for \(skippedList).")
-            return
-        }
-        let skippedNote = skipped.isEmpty ? "" : ". Not included (no receipt): \(skippedList)"
-
-        let uniqueReceipts = Array(Set(receiptPaths))
-        guard uniqueReceipts.count == receiptPaths.count else {
-            refuse("Two selected cards point to the same receipt. Deselect the duplicate and try again.")
-            return
-        }
+        let skippedNote = plan.skippedNote
 
         let panel = NSOpenPanel()
         panel.title = "Select Output Folder for Shoot Day Wrap Report"
@@ -452,22 +423,17 @@ struct JobHistoryView: View {
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
 
-        let count = includedJobs.count
+        let count = plan.labels.count
         let handleResponse: (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK, let selectedURL = panel.url else { return }
             isGeneratingWrapReport = true
             exportError = nil
             exportNotification = "Creating Wrap Report for \(count) \(count == 1 ? "card" : "cards")\(skippedNote)…"
 
-            let title = (count == 1
-                ? "Shoot Day Wrap Report: \(includedJobs[0].label)"
-                : "Shoot Day Wrap Report: \(count) Cards")
-                + (skipped.isEmpty ? "" : " (Partial)")
-
             WrapReportRunner.generate(
-                receiptPaths: receiptPaths,
+                receiptPaths: plan.receiptPaths,
                 outputDirectory: selectedURL,
-                title: title,
+                title: plan.title,
                 enginePython: model.enginePython,
                 engineRoot: model.engineRoot
             ) { result in
@@ -475,17 +441,9 @@ struct JobHistoryView: View {
                     self.isGeneratingWrapReport = false
                     switch result {
                     case .success(let wrapRes):
-                        if wrapRes.pdfGenerated, let pdf = wrapRes.pdfPath {
-                            self.exportNotification = "Generated Wrap Report PDF & HTML (\(URL(fileURLWithPath: pdf).lastPathComponent))"
-                                + skippedNote
-                            self.quickLookURL = URL(fileURLWithPath: pdf)
-                        } else {
-                            let name = URL(fileURLWithPath: wrapRes.htmlPath).lastPathComponent
-                            self.exportNotification = "Generated Wrap Report HTML (\(name))"
-                                + (wrapRes.pdfNotice.map { ". No PDF: \($0)" } ?? "")
-                                + skippedNote
-                            self.quickLookURL = URL(fileURLWithPath: wrapRes.htmlPath)
-                        }
+                        self.exportNotification = wrapRes.summary(skippedNote: skippedNote)
+                        self.quickLookURL = URL(fileURLWithPath: wrapRes.pdfGenerated
+                            ? wrapRes.pdfPath ?? wrapRes.htmlPath : wrapRes.htmlPath)
                     case .failure(let error):
                         self.exportNotification = nil
                         if let singleJob {

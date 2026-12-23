@@ -24,8 +24,11 @@ overnight shoot.
   copies, picture and sound QC, and editorial sign-off. Each job keeps the
   rules it started with. Record each reviewer's name while the original
   card and backups are still connected. Approvals are manual
-  entries saved on this Mac. They cannot override a failed check or release a historical job.
-  If you quit before sign-off, offload the card again to start a fresh review.
+  entries saved on this Mac. They cannot override a failed check.
+  If you quit or eject before sign-off, connect the card and its drives and
+  press **Check Card and Resume Review** in the roll's details. Dumptruck reads
+  the card and every copy again. The review resumes only if they match the
+  original offload. Otherwise the card stays held and Dumptruck shows why.
 - **Roll call** groups expected rolls by camera or sound unit. Enter the
   labels you expect, mark arrivals, and use the same labels for offloads.
   Track missing cards, record who received each drive and log the return
@@ -50,7 +53,9 @@ overnight shoot.
   open. Automatic backups turn on rechecking of existing files for new
   offloads. The archive job checks the source against the original local
   receipt and ASC MHL, then verifies the archive. This later transfer cannot
-  release a card.
+  release a card. **Archives left** sits beside the missing rolls in Roll
+  call and counts archive copies that are waiting, copying or failed. The CSV
+  lists them too.
 
 For technical QC, choose **Check Clip** or **Check Roll** in Clips. Dumptruck
 compares recorded checksums, decodes supported picture and audio, and flags
@@ -78,6 +83,17 @@ check runs during an offload. Run one before you erase a card that matters or
 came from a camera that has been acting up. If a step cannot run, the result
 says so. A pass means the picture data is intact. It cannot tell you that the
 shot looks right.
+
+If a check finds damaged frames and the copy still matches its checksum, press
+**Reread Clip from Card** while the card is connected. Dumptruck reads only the
+damaged clips from the card, up to twice, and compares them with the original
+checksum:
+
+- **Recorded damaged:** the card returned the same data. Another offload will
+  not fix it, and the card's clearance does not change.
+- **Read error:** two reads did not match the copy. The card is held. Try
+  another reader or cable and offload the card again under a new name. Reusing
+  the old name keeps the bad copy.
 
 Dumptruck compares incoming ASC MHL records with the source, including
 nested rolls and selected clips. A mismatch on a shuttle or folder prevents
@@ -152,14 +168,20 @@ The public DMG bundles ARRI's runtime when it is built with
 
 ## Scripting the running app
 
-`dumptruck-ctl` drives the open app the way its buttons do: stage a card and
-name it, add destinations, start, pause, resume, stop, Stage Retry and eject.
-Jobs started this way show in the window, Job History and the verdicts. A
-refused command prints the reason the window would show and exits 1. Stop
-needs `--confirm`. An eject the app would warn about needs `--confirm`, or
-`--force` while a transfer is reading or writing that volume, where ejecting
-can damage the copy in progress. A finished Fast-mode or failed run is not in
-progress, so its card ejects with `--confirm`.
+`dumptruck-ctl` does what the open app's buttons do, from a shell or an
+agent. It covers offloads, batches, presets, the queue, sign-off, Shoot Day,
+the clip list, media and drive checks, repairs, history, reports, settings and
+updates. Work started this way shows in the window, Job History and the
+verdicts, and follows the same rules. A refused command prints the reason the
+window would show and exits 1. `dumptruck-ctl --help` lists every command.
+
+Commands need `--confirm` to stop a transfer, empty the batch, delete a preset,
+cancel an archive copy, repair a roll, install an update, replace the job
+history or record a sign-off. Saving over a preset needs `--replace`. Saving
+over a file needs `--overwrite`. An eject the app would warn about needs `--confirm`, or `--force` while a transfer is
+reading or writing that volume, where ejecting can damage the copy in
+progress. A finished Fast-mode or failed run is not in progress, so its card
+ejects with `--confirm`.
 
 ```sh
 dumptruck-ctl status
@@ -170,6 +192,27 @@ dumptruck-ctl start --wait 30             # retries while the card is still bein
 dumptruck-ctl wait A001                   # exits 0 only when verified
 dumptruck-ctl eject A001
 ```
+
+Sign-off, Shoot Day and checks work the same way:
+
+```sh
+dumptruck-ctl project --copies 3 --qc on --archive /Volumes/Archive/Show
+dumptruck-ctl expect A001 A002 --unit "Camera A"
+dumptruck-ctl approve A001 qc --by "Ann Lee" --confirm
+dumptruck-ctl rolls --issues
+dumptruck-ctl check-roll A001             # exits 0 only when nothing is wrong
+dumptruck-ctl check-drive "Crucial X10 Pro"
+dumptruck-ctl repair "/Volumes/Crucial X10 Pro/A001" --from /Volumes/Archive/Show/A001 --confirm
+```
+
+`approve` signs for the person named with `--by`. Run it only after that
+person has said they approve that card. The last sign-off looks for changes on
+the card and copies first, like the button. The roll's log records that the
+sign-off came from the command line. Checks print their progress and end with the result;
+`--no-wait` returns at once and `dumptruck-ctl task` reads the result later.
+
+Three things stay in the window: typing the webhook secret, accepting the
+camera makers' terms and playing clips.
 
 `status`, `add-dest`, `stage` and `mirror` print where the card will land,
 for example `card lands in: /Volumes/X9/Show/11232026/Raws/A001`. The
@@ -192,7 +235,7 @@ The source Homebrew formula installs `dumptruck-ctl`; the cask and the DMG
 install only the app. From an app bundle, run
 `/Applications/Dumptruck.app/Contents/Resources/engine/.venv/bin/python /Applications/Dumptruck.app/Contents/Resources/engine/dumptruck/ctl.py`,
 and from a checkout, `python3 dumptruck/ctl.py`. `--json` prints the app's
-reply as is; `dumptruck-ctl --help` lists every command.
+reply as is.
 
 The app listens on a Unix socket at
 `~/Library/Application Support/Dumptruck/control.sock` (mode 0600, current user

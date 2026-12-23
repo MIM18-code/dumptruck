@@ -127,7 +127,7 @@ def _check_binding(pins, leaf_parent_fd, leaf_name, post):
 
 
 def _hash_open_fd(fd, formats, chunk_size=CHUNK_SIZE, fd_setup=None,
-                  pins=(), leaf_parent_fd=None, leaf_name=None):
+                  pins=(), leaf_parent_fd=None, leaf_name=None, progress=None):
     """Hash an already pinned descriptor and prove its names stayed bound."""
     try:
         hashers = make_hashers(formats)
@@ -161,6 +161,8 @@ def _hash_open_fd(fd, formats, chunk_size=CHUNK_SIZE, fd_setup=None,
                 break
             for h in hashers.values():
                 h.update(chunk)
+            if progress is not None:
+                progress(len(chunk))
         # Capture this while fdopen still owns a live descriptor; the
         # context manager closes it immediately after leaving the block.
         post = os.fstat(f.fileno())
@@ -232,18 +234,20 @@ def file_identity_at(root_fd, rel_path):
 
 
 def hash_file_at(root_fd, rel_path, formats, chunk_size=CHUNK_SIZE,
-                 fd_setup=None, *, with_identity=False):
+                 fd_setup=None, *, with_identity=False, progress=None):
     """Hash a regular file relative to a pinned directory descriptor.
 
     No intermediate component follows a symlink, and identity is checked
     before/after the streaming read. Returns ``(hashes, fd_setup_succeeded)``.
     With ``with_identity``, also return the verified descriptor's identity.
+    ``progress`` is called with each chunk's byte count; raising stops the read.
     """
     leaf, owned, pins, parent_fd, leaf_name = _open_relative_regular(root_fd, rel_path)
     try:
         result = _hash_open_fd(leaf, formats, chunk_size=chunk_size,
                                fd_setup=fd_setup, pins=pins,
-                               leaf_parent_fd=parent_fd, leaf_name=leaf_name)
+                               leaf_parent_fd=parent_fd, leaf_name=leaf_name,
+                               progress=progress)
         return result if with_identity else result[:2]
     finally:
         # _hash_open_fd's fdopen closes leaf on normal/error paths. The

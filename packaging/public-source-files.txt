@@ -27,6 +27,7 @@ DumptruckApp/Sources/Dumptruck/Checks/ArcadeRulesCheck.swift
 DumptruckApp/Sources/Dumptruck/Checks/BatchSourceStagingCheck.swift
 DumptruckApp/Sources/Dumptruck/Checks/CameraTermsCheck.swift
 DumptruckApp/Sources/Dumptruck/Checks/CheckSupport.swift
+DumptruckApp/Sources/Dumptruck/Checks/ControlCommandsCheck.swift
 DumptruckApp/Sources/Dumptruck/Checks/ControlInterfaceCheck.swift
 DumptruckApp/Sources/Dumptruck/Checks/DesktopQACheck.swift
 DumptruckApp/Sources/Dumptruck/Checks/DumptruckChecks.swift
@@ -48,6 +49,8 @@ DumptruckApp/Sources/Dumptruck/Checks/ThroughputCheck.swift
 DumptruckApp/Sources/Dumptruck/Checks/WebhookNotificationCheck.swift
 DumptruckApp/Sources/Dumptruck/ContentView.swift
 DumptruckApp/Sources/Dumptruck/ControlInterface.swift
+DumptruckApp/Sources/Dumptruck/ControlSetup.swift
+DumptruckApp/Sources/Dumptruck/ControlShootDay.swift
 DumptruckApp/Sources/Dumptruck/ControlSocketServer.swift
 DumptruckApp/Sources/Dumptruck/DumptruckCoreApplication.swift
 DumptruckApp/Sources/Dumptruck/ExistingVerificationModel.swift
@@ -62,6 +65,7 @@ DumptruckApp/Sources/Dumptruck/Models.swift
 DumptruckApp/Sources/Dumptruck/OrphanEngineRecovery.swift
 DumptruckApp/Sources/Dumptruck/ProductionTask.swift
 DumptruckApp/Sources/Dumptruck/RemoteWebhookNotification.swift
+DumptruckApp/Sources/Dumptruck/ReviewResume.swift
 DumptruckApp/Sources/Dumptruck/SecondaryBackup.swift
 DumptruckApp/Sources/Dumptruck/SettingsView.swift
 DumptruckApp/Sources/Dumptruck/ShootDay.swift
@@ -141,6 +145,8 @@ dumptruck/mhl.py
 dumptruck/qc.py
 dumptruck/receipts.py
 dumptruck/report.py
+dumptruck/reread.py
+dumptruck/review.py
 legal/CAMERA_COMPONENT_TERMS.txt
 legal/PUBLIC_RELEASE.md
 packaging/PUBLIC_RELEASE.md

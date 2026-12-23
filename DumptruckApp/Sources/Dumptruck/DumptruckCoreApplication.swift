@@ -133,6 +133,10 @@ struct DumptruckCoreApplication: App {
                 .onAppear {
                     AppDelegate.model = model
                     AppDelegate.verification = existingVerificationModel
+                    // A check can start from the command line with the window closed.
+                    existingVerificationModel.onSettled = { [weak model = model] folder, summary in
+                        model?.recordLaterVerification(folder: folder, summary: summary)
+                    }
                     ControlChannel.start(model: model)
                     model.checkForUpdatesIfDue()
                     if CameraComponentTerms.shouldAskAtLaunch(
@@ -215,14 +219,7 @@ struct DumptruckCoreApplication: App {
         Window("Verify Old Copies", id: "verify") {
             ExistingVerificationView(model: existingVerificationModel)
                 .environmentObject(model)
-                .onAppear {
-                    // Every run starts from this window, so wiring here always
-                    // precedes the first result.
-                    AppDelegate.verification = existingVerificationModel
-                    existingVerificationModel.onSettled = { [weak model = model] folder, summary in
-                        model?.recordLaterVerification(folder: folder, summary: summary)
-                    }
-                }
+                .onAppear { AppDelegate.verification = existingVerificationModel }
                 .textScaled()
         }
         .defaultSize(width: 760, height: 620)
