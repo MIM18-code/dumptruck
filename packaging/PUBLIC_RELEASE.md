@@ -14,7 +14,7 @@ later for the packaging scripts:
 
 ```sh
 python3 packaging/prepare_runtime.py
-DUMPTRUCK_CAMERA_HELPERS=1 DUMPTRUCK_ARRI_APPROVED=1 packaging/make_public_dmg.sh
+DUMPTRUCK_NOTARIZE=0 DUMPTRUCK_CAMERA_HELPERS=1 DUMPTRUCK_ARRI_APPROVED=1 packaging/make_public_dmg.sh
 ```
 
 The first command downloads only pinned upstream inputs and checks SHA-256
@@ -28,15 +28,30 @@ requires the RED R3D SDK (private checkout only), the Blackmagic RAW SDK
 installed under Applications, and the ARRI runtime in `tools/vendor/arri`
 (private checkout only). `DUMPTRUCK_ARRI_APPROVED=1` bundles the ARRI runtime
 under ARRI's Partner Program permission recorded on 2026-10-12. Without it the build leaves ARRI out. `DUMPTRUCK_ARRI_TEST=1` builds a labelled
-arri-test bundle for ARRI's review only, never for a public channel. Omit
-`DUMPTRUCK_CAMERA_HELPERS=1` to build the open core without proprietary
+arri-test bundle for ARRI's review only, never for a public channel. Omit both
+`DUMPTRUCK_CAMERA_HELPERS=1` and `DUMPTRUCK_ARRI_APPROVED=1` to build the open core without proprietary
 helpers. Download recipients never compile those helpers.
 
 The output is a new, timestamped DMG in `packaging/dist/`. Previous candidates
-are not overwritten. The builder validates the runtime inventory, signs our
-executables, and preserves the original vendor runtime bytes. It copies artwork
+are not overwritten. The builder validates the runtime inventory and signs our
+executables. It preserves vendor signatures and signs the ad hoc JPEG XS plug-in
+when the ARRI runtime is present. It copies artwork
 and sounds into the app. FFmpeg source and dependency notices are accessible
 inside `Contents/Resources/engine/legal/`.
+
+The local command skips notarization. Check that build with
+`DUMPTRUCK_ARRI_APPROVED=1 python3 tests/bundle_smoke.py --match-source <dmg>`.
+For a build without the proprietary helpers, leave the ARRI flags unset and
+run `python3 tests/bundle_smoke.py --without-camera-helpers --match-source <dmg>`.
+This also checks that the bundle contains no camera helper or vendor runtime.
+Both DMG recipes copy the engine modules listed in `public-source-files.txt`
+and refuse unlisted modules or symlinks. A prepared runtime must match this
+checkout's dependency pins and FFmpeg build script.
+
+## Signed release
+
+For release, run the build again with `DUMPTRUCK_NOTARIZE=1`. This submits
+the app and disk image to Apple. Test the resulting file before publication.
 
 Signing uses `packaging/release_signing.sh`. With a "Developer ID
 Application" identity in the keychain, every executable gets the hardened
@@ -52,17 +67,20 @@ xcrun notarytool store-credentials dumptruck-notary \
     --apple-id <developer account> --team-id <TEAMID>
 ```
 
-Without a Developer ID identity the builder falls back to local signing and
-skips notarization. Check a notarized candidate with
-`DUMPTRUCK_ARRI_APPROVED=1 python3 tests/bundle_smoke.py --release <dmg>`. The
+An explicit `DUMPTRUCK_NOTARIZE=1` requires a Developer ID Application
+identity. Without one, set `DUMPTRUCK_NOTARIZE=0` for a local test.
+Check a notarized candidate with
+`DUMPTRUCK_ARRI_APPROVED=1 python3 tests/bundle_smoke.py --release --match-source <dmg>`. The
 smoke test checks the ARRI parts only when that flag matches the build, so set
 it for a build made with it.
 
 Public releases since v0.5.7-beta bundle ARRI's runtime, built with
 `DUMPTRUCK_ARRI_APPROVED=1` under the permission recorded on 2026-10-12.
-Camera-component terms still need review before each release. Existing installations of ARRI
-Reference Tool and REDline remain usable. The original full FFmpeg ZIP inputs
-are no longer used by this recipe.
+Review camera terms before each release. The smoke test compares the terms
+inside the app and on the image, checks the notices and compares the version
+in About with the packaged ARRI helper. It also checks that a direct engine
+launch leaves the bundled helpers off. Existing installations of ARRI
+Reference Tool and REDline remain usable.
 
 ## In-app updates
 
@@ -73,9 +91,11 @@ digest, the original signed image identifier, the Developer ID, notarization,
 app identifier, channel and version. Keep the timestamped candidate naming
 in the build script. Test the actual download before announcing the release.
 
-Set `DUMPTRUCK_ARRI_SAMPLE` to the path of a local ARRIRAW MXF to include a
-direct native thumbnail test in the public bundle checks. No sample footage
-belongs in the export.
+The smoke test runs a two-folder transfer, compares the receipts, checks the
+copies and verifies that a same-size edit fails verification. Set
+`DUMPTRUCK_ARRI_SAMPLE`, `DUMPTRUCK_R3D_SAMPLE` and `DUMPTRUCK_BRAW_SAMPLE`
+to local clip paths to check each native helper and decode the resulting
+JPEG. The test reports skipped formats. Keep sample footage out of the export.
 
 ## Source installation through Homebrew
 

@@ -777,6 +777,13 @@ enum DesktopQACheck {
                 "the card recorded the shortened list instead of the true missing total")
         model.recordLaterVerification(folder: secondLane, summary: summary(failed: ["x"], missing: [], new: []))
         require(good.custodyFailures.count == 2, "a second damaged lane must not erase the first")
+        for (passed, cold) in [(0, true), (64, false)] {
+            model.recordLaterVerification(folder: secondLane, summary: ExistingVerificationSummary(
+                passed: passed, failed: [], missing: [], new: [], unverifiable: [], chainProblems: [],
+                seconds: 1, fNocache: cold))
+            require(good.custodyFailures.count == 2 && good.laterVerification?.failed == 1,
+                    "an empty or cached recheck must not retire a damage warning")
+        }
         model.recordLaterVerification(folder: secondLane, summary: summary(failed: [], missing: [], new: []))
         require(good.custodyFailures.count == 1 && good.custodyFailure(for: lane) != nil,
                 "a clean unrelated lane must not clear known damage")

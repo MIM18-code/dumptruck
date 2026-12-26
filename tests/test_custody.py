@@ -1,6 +1,8 @@
 """Card clearance and re-copy checks. Only drive identities are simulated."""
 
 import contextlib
+import ctypes
+import errno
 import fcntl
 import io
 import json
@@ -80,6 +82,359 @@ class Cards(unittest.TestCase):
         att = next(e for e in events if e["event"] == "attestation")
         self.assertEqual(att["source_scope"], "folder")
         self.assertEqual(att["safe_to_wipe_source"], events[-1]["safe_to_wipe_source"])
+
+    def test_card_changes_while_last_manifest_is_written(self):
+        write = mhl.write_mhl_v11
+        clip = self.card / "FIRST/take.wav"
+        history = self.card / "ascmhl"
+        late = self.card / "last.wav"
+
+        def during_last_write(root, *args, **kwargs):
+            if Path(root).parent == self.b:
+                if change == "add":
+                    late.write_bytes(b"last take")
+                elif change == "history":
+                    history.mkdir()
+                    (history / "new.xml").write_bytes(b"new")
+                elif change == "replace":
+                    before = clip.stat()
+                    other = clip.with_suffix(".new")
+                    other.write_bytes(b"X" * before.st_size)
+                    os.utime(other, ns=(before.st_atime_ns, before.st_mtime_ns))
+                    other.replace(clip)
+                else:
+                    self.change(clip)
+            return write(root, *args, **kwargs)
+
+        with patch.object(engine, "_is_volume_root", return_value=True), \
+                patch.object(mhl, "write_mhl_v11", side_effect=during_last_write):
+            for change in ("add", "rewrite", "replace", "history"):
+                with self.subTest(change=change):
+                    result = self.copy(label=change, source_reread=False)
+                    att = result.attestation()
+                    self.assertTrue(result.fully_verified, result.errors)
+                    self.assertTrue(att["source_grew_after_scan"], att)
+                    self.assertFalse(att["eligible_for_approval"])
+                    self.assertFalse(att["safe_to_wipe_source"])
+                    self.assertIn("source tree changed after the initial scan", att["safe_to_wipe_blockers"])
+                late.unlink(missing_ok=True)
+
+    def test_unknown_card_disk_cannot_earn_clearance_or_sign_off(self):
+        known = macio.physical_stores
+        with patch.object(engine, "_is_volume_root", return_value=True), \
+                patch.object(macio, "physical_stores",
+                             lambda p: macio.UNKNOWN_DEVICE if p == str(self.card) else known(p)):
+            att = self.copy().attestation()
+            self.assertEqual(att["distinct_physical_devices"], 2)
+            self.assertFalse(att["safe_to_wipe_source"])
+            self.assertFalse(att["eligible_for_approval"])
+            self.assertIn("source disk", " ".join(att["safe_to_wipe_blockers"]))
+
+    def test_local_share_cannot_hide_an_unknown_source_disk(self):
+        known = macio.physical_stores
+        describe = macio.describe_volume
+        card = self.card.stat()
+
+        def volume(fd):
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) == (card.st_dev, card.st_ino):
+                return str(self.card), "nfs", False, "127.0.0.1:/sources"
+            return describe(fd)
+
+        with patch.object(engine, "_is_volume_root", return_value=True), \
+                patch.object(macio, "physical_stores",
+                             lambda p: macio.UNKNOWN_DEVICE if p == str(self.card) else known(p)), \
+                patch.object(macio, "describe_volume", side_effect=volume):
+            proof = self.copy().attestation()
+            self.assertFalse(proof["source_disk_identified"])
+            self.assertFalse(proof["eligible_for_approval"])
+            with patch.object(macio, "share_on_this_mac", return_value=False):
+                self.assertTrue(self.copy(label="REMOTE").attestation()["eligible_for_approval"])
+
+    def test_history_files_must_survive_the_last_manifest_write(self):
+        write = mhl.write_mhl_v11
+
+        def finish(root, *args, **kwargs):
+            path = write(root, *args, **kwargs)
+            if Path(root).parent == self.b:
+                first = self.a / victim
+                history = first / "ascmhl"
+                if victim == "generation":
+                    next(history.glob("*.mhl")).unlink()
+                elif victim == "chain":
+                    self.change(history / "ascmhl_chain.xml")
+                else:
+                    next(first.glob("*.mhl")).unlink()
+            return path
+
+        with patch.object(engine, "_is_volume_root", return_value=True), \
+                patch.object(mhl, "write_mhl_v11", side_effect=finish):
+            for victim in ("generation", "chain", "legacy"):
+                with self.subTest(victim=victim):
+                    result = self.copy(label=victim)
+                    self.assertFalse(result.ok)
+                    self.assertFalse(result.attestation()["safe_to_wipe_source"])
+                    self.assertIn("checksum", " ".join(result.errors))
+                    self.assertEqual(len(result.manifests), 2)
+                    self.assertTrue(all(Path(p).is_relative_to(self.b) for p in result.manifests))
+
+    def test_verify_must_finish_with_the_same_checksum_history(self):
+        read = cli.hasher.hash_file_at
+
+        def after_first_file(*args, **kwargs):
+            digest = read(*args, **kwargs)
+            if generation.exists():
+                generation.unlink()
+            return digest
+
+        self.copy()
+        roll = self.a / "A001"
+        generation = next((roll / "ascmhl").glob("*.mhl"))
+        with patch.object(cli.hasher, "hash_file_at", side_effect=after_first_file):
+            result, status = cli.verify_folder(roll)
+        self.assertEqual(status, 1, result)
+        self.assertIn("changed", " ".join(result["chain_problems"]))
+
+    def test_lost_copy_of_camera_history_blocks_clearance(self):
+        self.command("offload", self.card, self.c, "--label", "CAM", "--no-report")
+        shutil.copytree(self.c / "CAM/ascmhl", self.card / "ascmhl")
+        write = mhl.write_mhl_v11
+
+        def remove_camera_record(root, *args, **kwargs):
+            if Path(root).parent == self.b:
+                next((self.a / "A001/ascmhl_camera").glob("*.mhl")).unlink()
+            return write(root, *args, **kwargs)
+
+        with patch.object(engine, "_is_volume_root", return_value=True), \
+                patch.object(mhl, "write_mhl_v11", side_effect=remove_camera_record):
+            result = self.copy()
+        self.assertTrue(result.camera_history_failed)
+        self.assertFalse(result.attestation()["eligible_for_approval"])
+        self.assertTrue(any("Camera checksum records" in message for message in result.warnings))
+
+    def test_file_on_another_volume_cannot_count_for_the_destination(self):
+        identify = engine._stat_identity
+
+        def on_other_volume(name, leaf):
+            info = identify(name, leaf)
+            if name == "take.wav" and info:
+                info["dev"] += 1
+            return info
+
+        with patch.object(engine, "_is_volume_root", return_value=True), \
+                patch.object(engine, "_stat_identity", side_effect=on_other_volume):
+            result = self.copy()
+        self.assertFalse(result.attestation()["safe_to_wipe_source"])
+        self.assertFalse(result.fully_verified)
+        self.assertEqual(result.attestation()["distinct_physical_devices"], 0)
+
+    @unittest.skipUnless(macio.IS_MACOS, "macOS cache")
+    def test_cache_failure_holds_card_even_with_matching_checksums(self):
+        with patch.object(engine, "_is_volume_root", return_value=True):
+            for second in (False, True):
+                with self.subTest(second=second), patch.object(macio, "setup_source_fd", return_value=False):
+                    result = self.copy(label=f"cold{second}", source_reread=second)
+                    self.assertTrue(result.fully_verified, result.errors)
+                    att = result.attestation()
+                    self.assertFalse(att["source_fd_nocache"])
+                    self.assertTrue(att["verify_fd_nocache"])
+                    self.assertFalse(att["eligible_for_approval"])
+                    self.assertFalse(att["safe_to_wipe_source"])
+                    self.assertIn("source read", " ".join(att["safe_to_wipe_blockers"]))
+            with patch.object(macio, "_drop_cached", return_value=False):
+                events = self.command("offload", self.card, self.a, self.b, "--label", "A001",
+                                      "--no-report", "--gui-run-id", self.RUN)
+                att = next(e for e in events if e["event"] == "attestation")
+                self.assertFalse(att["source_fd_nocache"])
+                self.assertFalse(att["verify_fd_nocache"])
+                self.assertFalse(events[-1]["safe_to_wipe_source"])
+                self.assertFalse(receipts.transfer("A001", self.RUN)["attestation"]["safe_to_wipe_source"])
+                checked, = self.command("verify", self.a / "A001", success=False)
+                self.assertEqual((checked["passed"], checked["unverifiable_count"]), (0, 2))
+                self.assertFalse(checked["f_nocache"])
+            self.command("verify", self.a / "A001")
+
+    @unittest.skipUnless(macio.IS_MACOS, "macOS cache")
+    def test_cold_reads_cover_top_ups_and_the_second_card_pass(self):
+        self.held()
+        real = macio.setup_source_fd
+        seen = {}
+
+        def second_read_fails(fd):
+            ino = os.fstat(fd).st_ino
+            seen[ino] = seen.get(ino, 0) + 1
+            return real(fd) and seen[ino] == 1
+
+        for overlap in ("0", "1"):
+            seen.clear()
+            with self.subTest(overlap=overlap), patch.dict(os.environ, DUMPTRUCK_OVERLAP_REREAD=overlap), \
+                    patch.object(macio, "setup_source_fd", side_effect=second_read_fails):
+                att = self.copy(reverify_existing=True).attestation()
+                self.assertEqual(sorted(seen.values()), [2, 2])
+                self.assertTrue(att["source_reread_consistent"])
+                self.assertFalse(att["source_fd_nocache"])
+                self.assertFalse(att["eligible_for_approval"])
+        with patch.object(macio, "setup_source_fd", return_value=False):
+            self.refuses("source read")
+
+    def test_report_phase_can_withdraw_but_never_grant_clearance(self):
+        deliver = cli.report.write_receipts_and_report
+
+        def while_delivering(*args, **kwargs):
+            paths = deliver(*args, **kwargs)
+            if victim == "card":
+                self.change(self.card / "FIRST/take.wav")
+            else:
+                (self.a / victim / "SECOND/take.wav").unlink()
+            return paths
+
+        with patch.object(engine, "_is_volume_root", return_value=True), \
+                patch.object(cli.report, "write_receipts_and_report", side_effect=while_delivering):
+            for victim in ("card", "backup"):
+                with self.subTest(victim=victim):
+                    events = self.command("offload", self.card, self.a, self.b, "--no-report",
+                                          "--label", victim, success=victim == "card")
+                    proofs = [e for e in events if e["event"] == "attestation"]
+                    self.assertEqual([p["safe_to_wipe_source"] for p in proofs], [True, False])
+                    self.assertFalse(proofs[-1]["eligible_for_approval"])
+                    self.assertEqual(events[-1]["event"], "offload_complete")
+                    self.assertFalse(events[-1]["safe_to_wipe_source"])
+                    self.assertEqual(events[-1]["fully_verified"], victim == "card")
+
+    @unittest.skipUnless(macio.IS_MACOS, "macOS file notifications")
+    def test_coarse_clock_watch_ignores_reads_and_catches_restored_times(self):
+        path = self.card / "FIRST/take.wav"
+        with patch.object(macio, "needs_write_watch", return_value=True), macio.WriteWatch() as watch:
+            with path.open("rb") as f:
+                watch.include(f.fileno())
+                watch.track(f.fileno(), source=True)
+                watch.track(f.fileno(), source=True)
+                f.read()
+            st = path.stat()
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+            self.assertIsNone(watch.issue())
+            self.change(path)
+            self.assertEqual(watch.issue(), watch.SOURCE)
+            self.assertEqual(watch.issue(), watch.SOURCE)
+
+    @unittest.skipUnless(macio.IS_MACOS, "macOS file notifications")
+    def test_coarse_clock_watch_survives_sealing_and_reporting(self):
+        self.enterContext(patch.object(macio, "needs_write_watch", return_value=True))
+        self.enterContext(patch.object(engine, "_is_volume_root", return_value=True))
+        deliver = cli.report.write_receipts_and_report
+
+        def during_report(*args, **kwargs):
+            paths = deliver(*args, **kwargs)
+            self.change(victim)
+            if label == "BOTH":
+                self.change(self.card / "SECOND/take.wav")
+            return paths
+
+        # Leave the metadata check blind to the edit, as on exFAT.
+        with patch.object(cli.report, "write_receipts_and_report", side_effect=during_report), \
+                patch.object(engine, "_recheck_source"), patch.object(engine, "_drop_vanished_copies",
+                                                                      return_value=False):
+            for label, victim in (("SOURCE", self.card / "FIRST/take.wav"),
+                                  ("COPY", self.a / "COPY/SECOND/take.wav"),
+                                  ("BOTH", self.b / "BOTH/FIRST/take.wav")):
+                with self.subTest(label=label):
+                    rows = self.command("offload", self.card, self.a, self.b, "--label", label,
+                                        "--no-report", success=label == "SOURCE")
+                    self.assertEqual([e["safe_to_wipe_source"] for e in rows
+                                      if e["event"] == "attestation"], [True, False])
+                    self.assertFalse(rows[-1]["safe_to_wipe_source"])
+                    self.assertEqual(rows[-1]["fully_verified"], label == "SOURCE")
+                    final = [e for e in rows if e["event"] == "attestation"][-1]
+                    self.assertEqual(final["source_grew_after_scan"], label != "COPY")
+                    if label != "SOURCE":
+                        # Both scratch destinations are on this one filesystem.
+                        self.assertEqual(final["independently_verified_destinations"], 0)
+
+    @unittest.skipUnless(macio.IS_MACOS, "macOS file notifications")
+    def test_watch_limit_keeps_copies_but_withholds_clearance(self):
+        self.enterContext(patch.object(macio, "needs_write_watch", return_value=True))
+        with patch.object(engine, "_is_volume_root", return_value=True), \
+                patch.object(macio, "_watch_fd_limit", return_value=0):
+            before = len(os.listdir("/dev/fd"))
+            result = self.copy()
+            self.assertTrue(result.fully_verified, result.errors)
+            self.assertFalse(result.attestation()["eligible_for_approval"])
+            self.assertIn(macio.WriteWatch.UNAVAILABLE, result.attestation()["safe_to_wipe_blockers"])
+            summary, status = cli.verify_folder(self.a / "A001")
+            self.assertEqual(status, 1)
+            self.assertIn(macio.WriteWatch.UNAVAILABLE, summary["unverifiable"])
+            self.assertLessEqual(len(os.listdir("/dev/fd")), before)
+        self.command("verify", self.a / "A001")
+
+    @unittest.skipUnless(macio.IS_MACOS, "macOS file notifications")
+    def test_coarse_clock_watch_covers_review_and_verify(self):
+        self.enterContext(patch.object(macio, "needs_write_watch", return_value=True))
+        self.held()
+        self.assertTrue(self.resume()[-1]["attestation"]["eligible_for_approval"])
+        with patch.object(review, "_still_the_same", return_value=True):
+            self.refuses("backup file changed", during=lambda: self.change(self.b / "A001/FIRST/take.wav"))
+        read = cli.hasher.hash_file_at
+
+        def after_read(fd, name, *args, **kwargs):
+            out = read(fd, name, *args, **kwargs)
+            self.change(self.a / "A001" / name)
+            return out
+
+        with patch.object(cli.hasher, "hash_file_at", side_effect=after_read):
+            info, status = cli.verify_folder(self.a / "A001")
+        self.assertEqual(status, 1)
+        self.assertIn(macio.WriteWatch.COPY, info["unverifiable"])
+
+    def test_failed_media_probe_still_delivers_current_receipt(self):
+        def during_probe(*args, **kwargs):
+            (self.card / "late.wav").write_bytes(b"last take")
+            raise OSError("probe stopped")
+
+        with patch.object(engine, "_is_volume_root", return_value=True), \
+                patch.object(cli.media, "analyze_card", side_effect=during_probe), \
+                patch.object(cli.report, "_write_pdfs", return_value=None):
+            events = self.command("offload", self.card, self.a, self.b, "--label", "A001",
+                                  "--gui-run-id", self.RUN, "--hold-for-qc")
+        self.assertTrue(any("probe stopped" in e.get("message", "") for e in events))
+        report = next(e for e in events if e["event"] == "report_written")
+        self.assertEqual(len(report["receipt_paths"]), 3)
+        att = receipts.transfer("A001", self.RUN)["attestation"]
+        self.assertTrue(att["source_grew_after_scan"])
+        self.assertFalse(att["eligible_for_approval"])
+        self.refuses("only approvals pending")
+
+    def test_bad_report_metadata_still_returns_receipts_to_the_app(self):
+        incomplete = {"FIRST/take.wav": {"probe": {"video": {"width": 1280}}}}
+        with patch.object(cli.media, "analyze_card", return_value=incomplete):
+            events = self.command("offload", self.card, self.a, self.b, "--label", "A001",
+                                  "--gui-run-id", self.RUN)
+        saved, = [e for e in events if e["event"] == "report_written"]
+        self.assertEqual(saved["paths"], [])
+        self.assertEqual(len(saved["receipt_paths"]), 3)
+        self.assertIn("report_failed", [e["event"] for e in events])
+        self.assertEqual(receipts.transfer("A001", self.RUN)["files_total"], 2)
+        self.assertTrue(events[-1]["fully_verified"])
+
+    def test_interrupted_receipt_is_never_published_or_left_as_a_partial(self):
+        copy = shutil.copyfileobj
+        interrupted = False
+
+        def short_write(source, target, *args, **kwargs):
+            nonlocal interrupted
+            if not interrupted:
+                interrupted = True
+                target.write(source.read(12))
+                raise OSError("disk full")
+            return copy(source, target, *args, **kwargs)
+
+        with patch.object(shutil, "copyfileobj", side_effect=short_write):
+            events = self.command("offload", self.card, self.a, self.b, "--label", "A001",
+                                  "--gui-run-id", self.RUN, "--no-report")
+        saved, = [e for e in events if e["event"] == "report_written"]
+        self.assertEqual(len(saved["receipt_paths"]), 2)
+        self.assertEqual(list((self.a / "Reports/A001").iterdir()), [])
+        self.assertIn("disk full", str(events))
+        self.assertEqual(receipts.transfer("A001", self.RUN)["files_total"], 2)
 
     @staticmethod
     def change(path):
@@ -284,6 +639,31 @@ class Cards(unittest.TestCase):
     def repair(self, target, source, token):
         return maintenance.repair(target, source, lambda *a, **kw: None, confirmed=token)
 
+    @unittest.skipUnless(macio.IS_MACOS, "macOS system directory aliases")
+    def test_repair_accepts_mac_tmp_alias_but_refuses_nested_links(self):
+        self.copy()
+        target = self.a / "A001"
+        broken = target / "FIRST/take.wav"
+        self.change(broken)
+        token = self.audit(target)[0]["confirmation"]
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            root = Path(folder)
+            donor = root / "Backup" / "A001"
+            shutil.copytree(self.b / "A001", donor)
+            (root / "Link").symlink_to(donor.parent, target_is_directory=True)
+            with self.assertRaises(OSError):
+                self.repair(target, root / "Link" / donor.name, token)
+            checked = []
+
+            def record(event, **fields):
+                if event == "roll":
+                    checked.append(fields["path"])
+
+            maintenance.repair(target, donor, record, confirmed=token)
+            self.assertEqual(checked, list(map(str, (target, donor, target))))
+            self.assertEqual(broken.read_bytes(), (self.card / "FIRST/take.wav").read_bytes())
+            self.assertTrue(self.audit(root / "Backup", success=True))
+
     def test_whole_drive_and_atomic_repair(self):
         self.assertFalse(self.audit(self.c))
         self.copy()
@@ -305,6 +685,93 @@ class Cards(unittest.TestCase):
         self.assertEqual(chain.read_bytes(), chain_bytes)
         self.assertEqual(broken.read_bytes(), (self.card / "FIRST/take.wav").read_bytes())
         self.assertEqual(len(self.audit(self.a, success=True)), 2)
+
+    @unittest.skipUnless(macio.IS_MACOS, "macOS file replacement")
+    def test_exclusive_repair_preserves_the_original_without_swap(self):
+        self.copy()
+        roll = self.a / "A001"
+        broken = roll / "FIRST/take.wav"
+        self.change(broken)
+        damaged = broken.read_bytes()
+        token = self.audit(roll)[0]["confirmation"]
+        rename = engine._libc.renameatx_np
+
+        def no_swap(src, old, dst, new, flags):
+            if flags == 0x2:
+                ctypes.set_errno(errno.ENOTSUP)
+                return -1
+            self.assertEqual(flags, engine._RENAME_EXCL)
+            return rename(src, old, dst, new, flags)
+
+        with patch.object(engine._libc, "renameatx_np", side_effect=no_swap):
+            saved = self.repair(roll, self.b / "A001", token)
+        self.assertEqual((Path(saved) / "FIRST/take.wav").read_bytes(), damaged)
+        self.assertEqual(broken.read_bytes(), (self.card / "FIRST/take.wav").read_bytes())
+
+    @unittest.skipUnless(macio.IS_MACOS, "macOS file replacement")
+    def test_exclusive_repair_rolls_back_without_clobbering_a_late_file(self):
+        move = maintenance._move_exclusive
+        for collision in (False, True):
+            with self.subTest(collision=collision), maintenance.directory(self.a) as src, \
+                    maintenance.directory(self.b) as dst:
+                name = f"take-{collision}.wav"
+                backup, target = self.a / name, self.b / name
+                backup.write_bytes(b"good")
+                target.write_bytes(b"damaged")
+
+                def interrupt(s, old, d, new):
+                    if old.startswith("Verified replacement "):
+                        if collision:
+                            target.write_bytes(b"late")
+                        else:
+                            raise OSError(errno.EIO, "interrupted")
+                    move(s, old, d, new)
+
+                with patch.object(maintenance, "_move_exclusive", side_effect=interrupt), \
+                        self.assertRaises(RuntimeError if collision else OSError):
+                    maintenance._restore_without_swap(
+                        src, dst, name, name, cli.hasher.file_identity(target.stat()),
+                        cli.hasher.file_identity(backup.stat()))
+                self.assertEqual(target.read_bytes(), b"late" if collision else b"damaged")
+                if collision:
+                    self.assertEqual(backup.read_bytes(), b"damaged")
+                self.assertTrue(any(p.read_bytes() == b"good"
+                                    for p in self.a.glob("Verified replacement *")))
+
+    @unittest.skipUnless(macio.IS_MACOS, "macOS FAT drivers")
+    def test_fat_audit_explains_fresh_copy_before_any_repair_writes(self):
+        self.copy()
+        roll = self.a / "A001"
+        self.change(roll / "FIRST/take.wav")
+        before = self.tree(self.a)
+        token = self.audit(roll)[0]["confirmation"]
+        with patch.object(macio, "describe_volume", return_value=("/Volumes/D", "exfat", True, "")):
+            row, = self.audit(roll)
+            self.assertIsNone(row["confirmation"])
+            self.assertIn("fresh copy", row["repair_unavailable"])
+            with self.assertRaisesRegex(RuntimeError, "fresh copy"):
+                self.repair(roll, self.b / "A001", token)
+        self.assertEqual(self.tree(self.a), before)
+
+    @unittest.skipUnless(macio.IS_MACOS, "macOS cache")
+    def test_repair_requires_an_uncached_replacement_before_swapping(self):
+        self.copy()
+        roll = self.a / "A001"
+        broken = roll / "FIRST/take.wav"
+        self.change(broken)
+        original = broken.read_bytes()
+        data, = self.audit(roll)
+        stage = maintenance._stage
+
+        def cached_replacement(*args):
+            with patch.object(macio, "setup_copy_read_fd", return_value=False):
+                return stage(*args)
+
+        with patch.object(maintenance, "_stage", side_effect=cached_replacement), \
+                self.assertRaisesRegex(RuntimeError, "read the replacement"):
+            self.repair(roll, self.b / "A001", data["confirmation"])
+        self.assertEqual(broken.read_bytes(), original)
+        self.command("verify", self.b / "A001")
 
     def test_audit_repair_handles_numbered_rescue_copy(self):
         self.copy()
@@ -488,6 +955,12 @@ class Cards(unittest.TestCase):
                 self.refuses("2 separate drives|2\\+ required")
         with patch.object(engine, "_is_volume_root", return_value=False), read:
             self.refuses("selected folder")
+
+    def test_resume_requires_intact_checksum_files_through_the_last_read(self):
+        self.held()
+        generation = next((self.a / "A001/ascmhl").glob("*.mhl"))
+        self.refuses("checksum history changed", during=generation.unlink)
+        self.refuses("Cannot confirm the checksum history")
 
     def test_resume_refuses_footage_from_another_drive_or_a_shared_name(self):
         self.held()

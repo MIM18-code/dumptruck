@@ -57,7 +57,8 @@ _HASH_LENGTHS = {
 }
 _HASH_ALGORITHMS = set(_HASH_LENGTHS) | {"c4"}
 _ATTESTATION_BOOL_FIELDS = {
-    "destination_readback", "write_fd_nocache", "verify_fd_nocache",
+    "destination_readback", "source_disk_identified", "source_fd_nocache",
+    "write_fd_nocache", "verify_fd_nocache",
     "full_flush_before_close", "source_grew_after_scan", "safe_to_wipe_source",
     "camera_history_failed", "source_reread_requested",
     "incoming_failed", "eligible_for_approval", "requires_qc",
@@ -330,6 +331,9 @@ def _plain_blocker(b):
                 f"{count} items on the card weren't copied. The notes below say which.")
     if b.startswith("full flush-to-media failed"):
         return "A drive didn't confirm everything reached the disk. Keep the card, or try another drive."
+    if b == "cache bypass failed on at least one source read":
+        return ("The Mac may have read a file from memory. Keep the card, "
+                "reconnect it and offload again.")
     if b.startswith("cache bypass failed"):
         return ("A drive couldn't be read back directly, so its check is weaker. "
                 "Keep the card, or try another drive.")
@@ -592,6 +596,8 @@ def build_report(result, att, card_info, media_info, dataset=None, *, html=True)
  <span class="badge {vclass}">{verdict}</span></h1>
 <div class="sub">{sub_kind} · {now.strftime('%Y-%m-%d %H:%M %Z')}
  · {TOOL_NAME} {__version__}{seen}</div>
+<p>This report records the check at the time shown. Before clearing a card,
+wait for the job to finish and check its current status in Dumptruck.</p>
 
 <h2>Summary</h2>
 <table class="kv">
@@ -614,9 +620,9 @@ def build_report(result, att, card_info, media_info, dataset=None, *, html=True)
    ('<span class="bad">(second read did not match the first; the card or reader may be failing)</span>'
     if att['source_reread_consistent'] is False else
     ('(second read of the card turned off in Settings)' if att.get('source_reread_requested') is False else ''))}</td></tr>
-<tr><td>Cache-bypass policy</td><td>{'F_NOCACHE succeeded on all destination writes and verify reads (data never entered the buffer cache)'
- if att['write_fd_nocache'] and att['verify_fd_nocache']
- else '<span class="warn">DEGRADED: F_NOCACHE failed on at least one file; some verify reads may have come from macOS disk cache</span>'}</td></tr>
+<tr><td>Cache-bypass policy</td><td>{'Cache bypass confirmed for the source reads, destination writes and verification reads performed on this Mac.'
+ if att.get('source_fd_nocache') and att['write_fd_nocache'] and att['verify_fd_nocache']
+ else '<span class="warn">Cache bypass was not confirmed for every file. Some data may have come from memory.</span>'}</td></tr>
 <tr><td>Durability</td><td>{_durability_html(result, att)}</td></tr>
 <tr><td>Verified copies / physical devices</td><td>{_copies_devices_text(att)}{_share_note(result)}</td></tr>
 {'' if att['safe_to_wipe_source'] else '<tr><td>Why not safe to clear</td><td>' + '<br>'.join(_blocker_html(b.replace('SAFE TO WIPE needs', 'Clearing a card needs')) for b in att.get('safe_to_wipe_blockers', [])) + '</td></tr>'}
@@ -781,21 +787,30 @@ def _report_directory(folder, destination, result, protected):
 
 
 def _write_artifact(directory, name, content):
-    """Create a fresh file relative to the held folder. All three formats
-    use the same exclusive, no-follow open, including copies of the PDF."""
+    """Only publish complete receipts, HTML and PDF files to the held folder."""
+    from .engine import _commit_noreplace
     folder, real, fd = directory
     _check_report_directory(folder, real, fd)
-
-    def create(leaf, flags):
-        return os.open(leaf, flags | os.O_NOFOLLOW, dir_fd=fd)
-
-    if isinstance(content, str):
-        with open(name, "x", encoding="utf-8", opener=create) as out:
-            out.write(content)
-    else:
-        content.seek(0)
-        with open(name, "xb", opener=create) as out:
-            shutil.copyfileobj(content, out, length=1024 * 1024)
+    temporary = f".dumptruck-{uuid_mod.uuid4().hex}.tmp"
+    handle = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                     0o666, dir_fd=fd)
+    try:
+        with os.fdopen(handle, "wb") as out:
+            if isinstance(content, str):
+                out.write(content.encode("utf-8"))
+            else:
+                content.seek(0)
+                shutil.copyfileobj(content, out, length=1024 * 1024)
+            out.flush()
+            os.fsync(out.fileno())
+        _check_report_directory(folder, real, fd)
+        _commit_noreplace(fd, temporary, name)
+    except BaseException:
+        try:
+            os.unlink(temporary, dir_fd=fd)
+        except OSError:
+            pass
+        raise
     _check_report_directory(folder, real, fd)
     return os.path.join(folder, name)
 
@@ -839,7 +854,16 @@ def write_receipts_and_report(result, att, card_info, media_info, dataset=None,
     even with HTML and PDF off. Each destination can fail independently."""
     if result.label != os.path.basename(result.label) or result.label in ("", ".", ".."):
         raise ValueError("Report name must be a single folder name")
-    doc, receipt = build_report(result, att, card_info, media_info, dataset, html=html)
+    try:
+        doc, receipt = build_report(result, att, card_info, media_info, dataset, html=html)
+    except Exception as exc:
+        # Some clips supply incomplete metadata. Keep the transfer record
+        # even when its optional report cannot be rendered.
+        if not html:
+            raise
+        doc, receipt = build_report(result, att, card_info, {}, dataset, html=False)
+        result.warnings.append(f"Report not written ({exc}). The checksum receipt is still available.")
+        html = False
     stamp = (datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
              + "_" + receipt["job_id"][:8])
     stem = f"{result.label}_offload_{stamp}"
@@ -1230,8 +1254,9 @@ def build_wrap_report(receipts, title=None):
         att = r.get("attestation", {})
         vmode = _recorded(att, "destination_readback", "Full destination readback",
                           "Fast: size check only, destination not verified")
-        nocache = ("write: " + _recorded(att, "write_fd_nocache", "bypassed cache", "cached")
-                   + ", verify: " + _recorded(att, "verify_fd_nocache", "bypassed cache", "cached"))
+        nocache = ("source: " + _recorded(att, "source_fd_nocache", "bypassed cache", "unconfirmed")
+                   + ", write: " + _recorded(att, "write_fd_nocache", "bypassed cache", "unconfirmed")
+                   + ", verify: " + _recorded(att, "verify_fd_nocache", "bypassed cache", "unconfirmed"))
         flush = _recorded(att, "full_flush_before_close", "Flushed to media per file",
                           "Flush not confirmed")
         if att.get("full_flush_before_close") is False and r.get("durability_notes"):

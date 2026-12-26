@@ -71,6 +71,11 @@ require(shortened.missing.count == 2 && shortened.missingCount == 30000,
         "missing total was not kept")
 require(!shortened.isClean && shortened.issueCount == 30000,
         "a shortened list with a large total read as clean or undercounted")
+let blocked = AuditRow(path: "/Volumes/Backup/Roll", summary: shortened, confirmation: nil,
+                       repairUnavailable: "Make a fresh copy in another folder.")
+require(blocked.details.first == blocked.repairUnavailable
+        && blocked.details.contains("Missing: A.dng"),
+        "a drive without safe replacement lost its recovery advice or the missing filename")
 let countOnly = ExistingVerificationSummary(
     passed: 0, failed: [], missing: [], new: [], unverifiable: [],
     chainProblems: [], seconds: 0, failedCount: 7)
@@ -111,6 +116,15 @@ switch ExistingVerificationEvaluator.settle(exitStatus: 0, cancelled: false,
                                              summary: clean, stderr: "") {
 case .verified: break
 case .failed: fatalError("clean zero-exit verification was not verified")
+}
+for (count, cold) in [(0, true), (3, false)] {
+    let unproven = ExistingVerificationSummary(
+        passed: count, failed: [], missing: [], new: [], unverifiable: [],
+        chainProblems: [], seconds: 0, fNocache: cold)
+    let result = ExistingVerificationEvaluator.settle(
+        exitStatus: 0, cancelled: false, protocolError: nil, summary: unproven, stderr: "")
+    require(!result.isVerified && result.cardSummary == nil,
+            "a possibly cached or empty check could erase a previous damage warning")
 }
 switch ExistingVerificationEvaluator.settle(exitStatus: 0, cancelled: false,
                                              protocolError: nil,

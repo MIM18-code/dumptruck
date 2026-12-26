@@ -19,9 +19,8 @@ enum CameraComponentTerms {
     static let fileName = "CAMERA_COMPONENT_TERMS.txt"
 
     enum Status: Equatable {
-        /// No bundled helpers, or no terms text to show (a private checkout
-        /// or Homebrew engine). Nothing to agree to.
         case notApplicable
+        case unavailable
         case accepted
         case declined
         case pending(text: String, digest: String)
@@ -76,9 +75,9 @@ enum CameraComponentTerms {
                        defaults: UserDefaults = .standard,
                        bundleResources: URL? = Bundle.main.resourceURL,
                        fileManager: FileManager = .default) -> Status {
-        guard helpersPresent(engineRoot: engineRoot, fileManager: fileManager),
-              let text = termsText(engineRoot: engineRoot, bundleResources: bundleResources)
-        else { return .notApplicable }
+        guard helpersPresent(engineRoot: engineRoot, fileManager: fileManager) else { return .notApplicable }
+        guard let text = termsText(engineRoot: engineRoot, bundleResources: bundleResources)
+        else { return .unavailable }
         let current = digest(text)
         if defaults.string(forKey: acceptedKey) == current { return .accepted }
         if defaults.string(forKey: declinedKey) == current { return .declined }
@@ -129,7 +128,7 @@ struct CameraComponentTermsSheet: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             ScrollView {
-                Text(text.map(CameraComponentTerms.reflowed) ?? "The terms file is missing from this copy of Dumptruck.")
+                Text(text.map(CameraComponentTerms.reflowed) ?? "Dumptruck can’t read the terms. Camera helpers are off. Reinstall Dumptruck to restore the terms.")
                     .font(.callout)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)

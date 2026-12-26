@@ -8,8 +8,10 @@ extension. Ordinary media stays on ffprobe/ffmpeg.
 
 import base64
 import glob
+import hashlib
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import tempfile
@@ -32,14 +34,20 @@ ARRI_PROBE = os.path.abspath(os.path.join(
 
 
 def camera_helpers_enabled():
-    """False when the operator declined the camera component terms.
-
-    The app sets DUMPTRUCK_CAMERA_HELPERS=0 until those terms are accepted.
-    That switches off only the bundled RED, Blackmagic and ARRI helpers;
-    REDline and the ARRI Reference Tool are the operator's own licensed
-    installs and stay usable.
-    """
-    return os.environ.get("DUMPTRUCK_CAMERA_HELPERS", "1") != "0"
+    """Bundled probes need the app's answer for the terms in this bundle."""
+    if os.environ.get("DUMPTRUCK_CAMERA_HELPERS") == "0":
+        return False
+    root = Path(__file__).resolve().parents[1]
+    if root.parts[-3:] != ("Contents", "Resources", "engine"):
+        # Standalone source builds use the operator's own locally built tools.
+        return True
+    try:
+        terms = (root.parent / "legal/cameras/CAMERA_COMPONENT_TERMS.txt").read_bytes()
+    except OSError:
+        return False
+    return bool(terms.strip()) and (
+        hashlib.sha256(terms).hexdigest() == os.environ.get("DUMPTRUCK_CAMERA_TERMS_SHA256")
+    )
 
 
 REDLINE_PROBE = ("/Applications/REDCINE-X Professional/REDCINE-X PRO.app/"

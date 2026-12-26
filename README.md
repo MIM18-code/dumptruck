@@ -14,6 +14,17 @@ invalidate that result. Check the current card status, your copies and your
 backup requirements before erasing any original media. The software is
 provided without warranty under the terms of [Apache-2.0](LICENSE).
 
+Wait until the job finishes, including its reports. Dumptruck checks the
+card and the copies again before it gives clearance. It holds the card if
+it cannot identify the source disk, confirm that the backups are separate,
+or confirm that a local read bypassed the Mac's cache. A server or drive
+can still use its own cache.
+
+The receipt records the checks when Dumptruck wrote it. If the card or a
+backup changed during report delivery, the final job status takes precedence.
+For scripts using `--json`, wait for `offload_complete` and a successful
+process exit. An earlier `attestation` can be withdrawn before the job ends.
+
 ## Shoot Day
 
 Open **Shoot Day** with **Shift-Command-D**. Set the project name in
@@ -44,9 +55,11 @@ overnight shoot.
   folder. Select a damaged roll, choose a verified donor and confirm the
   repair. Dumptruck checks each replacement against the original record,
   preserves displaced files outside the outermost roll and verifies the
-  repaired roll again. Allow free space for all replacements. Interrupted repairs
-  can leave a partially restored roll. Recheck it before use. Filesystems
-  without atomic replacement support may require a fresh copy instead.
+  repaired roll again. Allow free space for all replacements. An interruption
+  can leave a partially restored roll. Check the roll and the **Recovered
+  originals** folder before use. On exFAT and FAT, keep the damaged roll and
+  make a fresh copy in another folder. These drives lack the file operations
+  Dumptruck needs to prevent accidental overwrites during a repair.
 - **Backup queue** can copy newly verified rolls to a separate drive or
   mounted network share. Choose an archive folder to opt in. Dumptruck
   waits for the saved folders and an idle transfer queue while the app is
@@ -81,8 +94,8 @@ ways and lists the timecode of each bad frame:
 timecode and checksums and takes far less time than **Check Roll**. Neither
 check runs during an offload. Run one before you erase a card that matters or
 came from a camera that has been acting up. If a step cannot run, the result
-says so. A pass means the picture data is intact. It cannot tell you that the
-shot looks right.
+says so. A pass means the checks that ran found no errors. Watch the footage
+to judge the picture and listen to the sound.
 
 If a check finds damaged frames and the copy still matches its checksum, press
 **Reread Clip from Card** while the card is connected. Dumptruck reads only the
@@ -114,7 +127,7 @@ copying so both versions can verify independently.
 
 ## Install
 
-Download `Dumptruck-<version>-arm64.dmg` from the
+Download `Dumptruck-<version>-beta-arm64.dmg` from the
 [GitHub releases](https://github.com/MIM18-code/dumptruck/releases) page and
 drag the app to Applications, or run
 `brew install --cask mim18-code/dumptruck/dumptruck`. To update a cask
@@ -163,6 +176,10 @@ ad-hoc signature, and is not notarized. The [public packaging recipe](packaging/
 builds a self-contained DMG with Python, FFmpeg, and optional native camera
 helpers, and signs and notarizes it when a Developer ID identity is installed.
 Bundled camera helpers stay off until the user agrees to their terms in the app.
+To review or change that choice, open **Dumptruck > Camera Component Terms**.
+If the terms change, Dumptruck asks again. If the file is missing, you can
+still copy and verify footage. Launching the embedded engine directly leaves
+the helpers off. Use `dumptruck-ctl` to run an offload through the app.
 The public DMG bundles ARRI's runtime when it is built with
 `DUMPTRUCK_ARRI_APPROVED=1`; see the [release procedure](legal/PUBLIC_RELEASE.md).
 

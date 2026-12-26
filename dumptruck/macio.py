@@ -1,16 +1,20 @@
 """macOS-specific fd flags for cache-honest I/O + physical device topology.
 
-The load-bearing rule (measured): F_NOCACHE does NOT purge pages already in the
-unified buffer cache, so it must be set on the DESTINATION WRITE fd before the
-first byte is written. Then the verify re-read is a guaranteed device read.
-Plain fsync() on macOS only reaches the drive cache; F_FULLFSYNC reaches media.
+F_NOCACHE does not evict pages already in the unified buffer cache. Set it
+before writing, and evict and check resident pages before reading. These
+checks cover the Mac's cache. A drive or network server has its own cache.
 
 Every setter returns whether the syscall actually succeeded — the attestation
 must reflect reality, never assumption (bug-hunt finding: hard-coded flags).
 """
 
 import fcntl
+import functools
+import os
+import resource
+import select
 import sys
+import threading
 
 IS_MACOS = sys.platform == "darwin"
 
@@ -20,6 +24,131 @@ F_NOCACHE_EXT = 112
 # Shared fail-closed sentinel: unresolvable topology must NEVER count as an
 # independent device (bug-hunt finding: fail-open st_dev fallback).
 UNKNOWN_DEVICE = "unknown"
+FAT_FILESYSTEMS = frozenset({"exfat", "msdos", "msdosfs", "fat32"})
+
+
+def needs_write_watch(fd):
+    """On FAT and HFS+ even ctime can stay identical across a data write."""
+    if not IS_MACOS:
+        return False
+    volume = describe_volume(fd)
+    if volume and volume[1].lower() not in FAT_FILESYSTEMS | {"hfs", "hfs+"}:
+        return False
+    return not (os.fstatvfs(fd).f_flag & os.ST_RDONLY)
+
+
+def _watch_fd_limit():
+    # Finder-launched engines can inherit a 256-file soft limit. Leave room
+    # for workers, directory walks and receipts even when a hard limit applies.
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = min(65536, hard)
+    if soft < target:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+            soft = target
+        except (OSError, ValueError):
+            pass
+    return soft - 64
+
+
+class WriteWatch:
+    """Catch writes hidden by coarse timestamps, from the first read to the verdict.
+
+    Each watched file needs a descriptor. Keep one per inode, including
+    across a second read. If registration fails, give the descriptors back
+    so the transfer can finish, but never certify an unobserved interval.
+    """
+    SOURCE = "A file on the card changed during the check. Keep the card and offload again."
+    COPY = "A backup file changed during the check. Keep the card and verify the copies again."
+    UNAVAILABLE = ("Dumptruck could not watch every file for changes. Keep the card. "
+                   "Close other apps or write-protect the card and try again.")
+
+    def __init__(self):
+        self._devices = set()
+        self._queue = None
+        self._held = {}
+        self._lock = threading.Lock()
+        self._issue = None
+        self.source_changed = False
+        self.changed_devices = set()
+
+    def include(self, fd):
+        try:
+            if needs_write_watch(fd):
+                self._devices.add(os.fstat(fd).st_dev)
+        except OSError:
+            self._issue = self.UNAVAILABLE
+
+    def track(self, fd, *, source=False):
+        if not self._devices:
+            return
+        with self._lock:
+            if self._issue:
+                return
+            try:
+                st = os.fstat(fd)
+                key = (st.st_dev, st.st_ino)
+                if st.st_dev not in self._devices or key in self._held:
+                    return
+                if self._queue is None:
+                    self._limit = _watch_fd_limit()
+                    self._queue = select.kqueue()
+                held = self._held[key] = os.dup(fd)
+                if held >= self._limit:
+                    self._issue = self.UNAVAILABLE
+                    self.close()
+                    return
+                # Destination files are read under temporary names before
+                # the engine commits them. The commit itself is a rename.
+                flags = select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND | select.KQ_NOTE_REVOKE
+                if source:
+                    flags |= select.KQ_NOTE_RENAME | select.KQ_NOTE_DELETE
+                # Reserve zero for card events. Keep the backup device in
+                # the event even if the drive disappears before we poll it.
+                tag = 0 if source else (st.st_dev & 0xFFFFFFFF) + 1
+                event = select.kevent(held, filter=select.KQ_FILTER_VNODE,
+                                      flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                      fflags=flags, udata=tag)
+                self._queue.control([event], 0, 0)
+            except OSError:
+                self._issue = self.UNAVAILABLE
+                self.close()
+
+    def issue(self):
+        if self._queue is not None and not self._issue:
+            try:
+                # One event per file bounds this loop even on a busy drive.
+                # A card edit must not mask damage to a backup (or vice versa).
+                while events := self._queue.control(None, 64, 0):
+                    for event in events:
+                        if event.udata:
+                            self.changed_devices.add(event.udata - 1)
+                        else:
+                            self.source_changed = True
+                if self.changed_devices:
+                    self._issue = self.COPY
+                elif self.source_changed:
+                    self._issue = self.SOURCE
+            except OSError:
+                self._issue = self.UNAVAILABLE
+        return self._issue
+
+    def close(self):
+        if self._queue is not None:
+            self._queue.close()
+            self._queue = None
+        for fd in self._held.values():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._held.clear()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
 
 
 def _set(fd, cmd, arg=1) -> bool:
@@ -31,11 +160,8 @@ def _set(fd, cmd, arg=1) -> bool:
 
 
 def setup_source_fd(fd) -> bool:
-    if not IS_MACOS:
-        return False
-    ok = _set(fd, fcntl.F_NOCACHE)
-    _set(fd, fcntl.F_RDAHEAD)
-    return ok
+    # Finder or an editing app may have read a clip before the offload.
+    return setup_fresh_fd(fd)
 
 
 def setup_dest_write_fd(fd) -> bool:
@@ -60,7 +186,33 @@ def setup_fresh_fd(fd) -> bool:
     F_NOCACHE still returns pages that are in memory. This drops them first
     and reports True only when macOS says none are left.
     """
-    return _drop_cached(fd) and setup_verify_fd(fd)
+    cold = _drop_cached(fd)
+    # Even when eviction couldn't be confirmed, don't fill the cache with
+    # the rest of a large transfer. Never promote that fallback to success.
+    return setup_verify_fd(fd) and cold
+
+
+def setup_copy_read_fd(fd) -> bool:
+    """Read back a local copy cold. A share can only promise client-side I/O."""
+    if setup_fresh_fd(fd):
+        return True
+    volume = describe_volume(fd)
+    return volume is not None and not volume[2] and setup_verify_fd(fd)
+
+
+@functools.cache
+def _mapping_libc():
+    """Bind once per process, not once per file on a card."""
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                          ctypes.c_int, ctypes.c_int, ctypes.c_longlong]
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    libc.msync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+    return libc
 
 
 def _drop_cached(fd, window=1 << 30):
@@ -70,13 +222,7 @@ def _drop_cached(fd, window=1 << 30):
     import mmap
     import os
 
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.mmap.restype = ctypes.c_void_p
-    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
-                          ctypes.c_int, ctypes.c_int, ctypes.c_longlong]
-    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-    libc.msync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
-    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+    libc = _mapping_libc()
     MS_INVALIDATE = 2  # sys/mman.h
     size = os.fstat(fd).st_size
     for start in range(0, size, window):

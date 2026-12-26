@@ -100,6 +100,10 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
                           destinations: ["/tmp/reads-a", "/tmp/reads-b"])
             var event: [String: Any] = ["event": "attestation", "safe_to_wipe_source": true,
                                         "source_scope": "whole_volume",
+                                        "eligible_for_approval": true,
+                                        "source_disk_identified": true, "source_fd_nocache": true,
+                                        "write_fd_nocache": true, "verify_fd_nocache": true,
+                                        "destination_readback": true,
                                         "safe_to_wipe_blockers": [] as [String],
                                         "distinct_physical_devices": 2]
             if let count { event["source_read_count"] = count }
@@ -123,13 +127,43 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
     @MainActor
     static func checkSourceScope() {
         let job = Job(label: "DCIM", sourcePath: "/tmp/CARD/DCIM", destinations: ["/tmp/A", "/tmp/B"])
+        let proof: [String: Any] = [
+            "event": "attestation", "safe_to_wipe_source": true,
+            "source_scope": "whole_volume", "eligible_for_approval": true,
+            "source_disk_identified": true, "source_fd_nocache": true,
+            "write_fd_nocache": true, "verify_fd_nocache": true, "destination_readback": true,
+            "safe_to_wipe_blockers": [] as [String], "distinct_physical_devices": 2,
+        ]
         for scope in [nil, "folder", "picked_files", "unknown"] as [String?] {
-            var event: [String: Any] = ["event": "attestation", "safe_to_wipe_source": true,
-                                        "safe_to_wipe_blockers": [] as [String],
-                                        "distinct_physical_devices": 2]
-            if let scope { event["source_scope"] = scope }
+            var event = proof
+            event["source_scope"] = scope
             require(!AppModel.apply(event: event, to: job), "a partial or unknown scope granted clearance")
         }
+        for key in ["source_fd_nocache", "source_disk_identified", "write_fd_nocache",
+                    "verify_fd_nocache", "destination_readback", "eligible_for_approval"] {
+            for invalid in [nil, false, 1] as [Any?] {
+                var event = proof
+                event[key] = invalid
+                require(!AppModel.apply(event: event, to: job) && !job.sawAttestation,
+                        "a missing or invalid proof field granted clearance: \(key)")
+            }
+        }
+        require(Job.plainWipeBlocker("cache bypass failed on at least one source read")
+                    .contains("reconnect it"), "the source read failure was blamed on a backup drive")
+        let card = Job(label: "CARD", sourcePath: "/tmp/CARD", destinations: ["/tmp/A", "/tmp/B"])
+        require(AppModel.apply(event: proof, to: card) && !card.safeToWipe,
+                "an attestation must wait for the transfer to finish")
+        var withdrawn = proof
+        withdrawn["safe_to_wipe_source"] = false
+        withdrawn["eligible_for_approval"] = false
+        withdrawn["safe_to_wipe_blockers"] = ["source tree changed after the initial scan"]
+        require(AppModel.apply(event: withdrawn, to: card)
+                && !AppModel.apply(event: proof, to: card)
+                && AppModel.apply(event: ["event": "offload_complete", "ok": true,
+                                          "fully_verified": true, "safe_to_wipe_source": false,
+                                          "protocol": 3], to: card)
+                && card.pendingSafeToWipe == false,
+                "the last manifest or report check must be able to withdraw clearance permanently")
         let blocker = "selected folder: this run copied a folder, not a whole card"
         require(AppModel.apply(event: ["event": "attestation", "safe_to_wipe_source": false,
                                        "source_scope": "folder", "safe_to_wipe_blockers": [blocker],
@@ -240,6 +274,10 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
                 "job_done was rejected")
         require(AppModel.apply(event: ["event": "attestation", "safe_to_wipe_source": true,
                                        "source_scope": "whole_volume",
+                                       "eligible_for_approval": true,
+                                       "source_disk_identified": true, "source_fd_nocache": true,
+                                       "write_fd_nocache": true, "verify_fd_nocache": true,
+                                       "destination_readback": true,
                                        "safe_to_wipe_blockers": [],
                                        "distinct_physical_devices": 2,
                                        "files_trusted_from_prior_generations": 0], to: job),

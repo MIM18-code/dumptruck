@@ -458,6 +458,7 @@ def verification_identity_tests(base):
 
 def source_release_tests(base):
     """The public source export refuses a file list that forgets a source file."""
+    from pathlib import Path
     print("\n== public source list completeness ==")
     sys.path.insert(0, os.path.join(HERE, "packaging"))
     import make_source_release as msr
@@ -484,6 +485,48 @@ def source_release_tests(base):
     except ValueError:
         ok = False
     check("source export accepts a complete list", ok)
+    listed = Path(repo) / "public-source-files.txt"
+    listed.write_text("dumptruck/a.py\nDumptruckApp/Sources/X.swift\n")
+    stage = Path(base) / "bundled-engine"
+    msr.stage_engine(stage, Path(repo), listed)
+    check("DMG staging uses only the reviewed engine modules",
+          list(stage.iterdir()) == [stage / "a.py"]
+          and (stage / "a.py").read_bytes() == (Path(repo) / "dumptruck/a.py").read_bytes())
+    for name, linked in (("local_only.py", False), ("a.py", True)):
+        path = Path(repo) / "dumptruck" / name
+        if linked:
+            path.unlink()
+            path.symlink_to(listed)
+        else:
+            path.write_text("local work in progress")
+        dest = Path(base) / ("refuse-" + name)
+        try:
+            msr.stage_engine(dest, Path(repo), listed)
+            refused = False
+        except ValueError:
+            refused = True
+        check("DMG staging refuses " + ("a linked module" if linked else "an unlisted module"),
+              refused and not dest.exists())
+        path.unlink()
+
+
+def signing_tests():
+    print("\n== release signing ==")
+    # No keychain or network access. Exercise the same preflight both
+    # recipes run before a developer can mistake a local build for a release.
+    script = '''
+        set -euo pipefail
+        security() { return 0; }
+        source packaging/release_signing.sh
+        pick_signing_identity
+    '''
+    for mode, identity, ok in [("0", "-", True), ("1", "-", False),
+                               ("1", "Developer ID Application: Example", True),
+                               ("yes", "Developer ID Application: Example", False)]:
+        test = subprocess.run(["/bin/bash", "-c", script], cwd=HERE, capture_output=True,
+                              env=dict(os.environ, DUMPTRUCK_NOTARIZE=mode,
+                                       DUMPTRUCK_SIGN_IDENTITY=identity))
+        check(f"notarize={mode}, identity={identity}, allowed={ok}", (test.returncode == 0) == ok)
 
 
 def formula_version_tests():
@@ -513,6 +556,7 @@ def main():
     corrupt_registry_tests(base)
     verification_identity_tests(base)
     source_release_tests(base)
+    signing_tests()
     formula_version_tests()
     print(f"\n{'='*50}\n{len(PASS)} passed, {len(FAIL)} failed")
     if FAIL:

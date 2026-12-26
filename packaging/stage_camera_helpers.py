@@ -5,6 +5,7 @@ import hashlib
 import os
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -83,7 +84,10 @@ def main():
     for name in helpers:
         subprocess.run([str(tools / f'{name}-probe'), '--help'], check=True)
     if include_arri:
-        subprocess.run([str(tools / 'arri-probe'), '--version'], check=True)
+        version = subprocess.check_output([tools / 'arri-probe', '--version'], text=True).strip()
+        if not re.fullmatch(r'ARRI Image SDK Version [0-9.]+ / ARRI MXF Library Version [0-9.]+', version):
+            raise SystemExit(f'Unexpected ARRI version line: {version!r}')
+        (args.legal / 'ARRI_VERSION.txt').write_text(version + '\n', encoding='utf-8')
     print('Native helpers staged; vendor runtime bytes preserved.')
 
 

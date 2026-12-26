@@ -81,6 +81,13 @@ class FileEntry:
     rel_path: str
     size: int
     mtime_ns: int
+    # Scan-time file identity catches replacements and same-size rewrites
+    # even when the camera's modification date was restored.
+    identity: tuple | None = None
+
+    @classmethod
+    def from_stat(cls, path, st):
+        return cls(path, st.st_size, st.st_mtime_ns, hasher.file_identity(st))
 
 
 @dataclass
@@ -201,6 +208,7 @@ class OffloadResult:
     errors: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
     trusted_prior_files: int = 0
+    io_source_nocache_all: bool = True
     io_nocache_all: bool = True   # every write fd got F_NOCACHE(_EXT)
     io_flush_all: bool = True     # every write fd got F_FULLFSYNC
     # {card_root: why it could not flush to media}, for the operator only.
@@ -240,6 +248,7 @@ class OffloadResult:
     # (round-14 finding 1 — the in-call binding checks did not span the
     # engine's consumption of what they validated).
     history_binding_by_root: dict = field(default_factory=dict)
+    camera_file_identities: dict = field(default_factory=dict, repr=False)
     # Loose files staged by the GUI as a folder of clones. The originals are
     # not a card and stay where they are, so the wipe verdict is never
     # authorized no matter how clean the copy was.
@@ -249,6 +258,11 @@ class OffloadResult:
     whole_volume: bool = False
     # Keep the identities, not open descriptors, for the report writer.
     source_identity: tuple[int, int] | None = None
+    # Temporary metadata for rechecking an otherwise releasable card after
+    # media analysis and report delivery. Never saved as part of a receipt.
+    clearance_check: "_ClearanceCheck | None" = field(default=None, repr=False)
+    write_watch: macio.WriteWatch | None = field(default=None, repr=False)
+    watch_blocker: str = ""
     destination_identities: dict = field(default_factory=dict)
     incoming: custody.SourceProof = field(default_factory=custody.SourceProof, repr=False)
     incoming_unusable: bool = False
@@ -328,8 +342,8 @@ class OffloadResult:
             if stores == macio.UNKNOWN_DEVICE or not stores:
                 continue  # unverifiable topology earns zero independence
             # A copy on the card's own disk goes with it, and so does a copy
-            # on a share when the source is on a share. An unknown source disk
-            # changes nothing.
+            # on a share when the source is on a share. An unknown source
+            # still permits a count of the backup disks, but never clearance.
             if (src_stores != macio.UNKNOWN_DEVICE and src_stores
                     and set(stores) & set(src_stores)):
                 on_source.append(cr)
@@ -362,13 +376,17 @@ class OffloadResult:
         reread_ok = (self.source_reread_ok is True
                      or (self.source_reread_ok is None
                          and not self.source_reread_requested))
+        known_source = bool(src_stores) and src_stores != macio.UNKNOWN_DEVICE
         eligible = (
             self.fully_verified
             and len(devices) >= self.required_copies
+            and known_source
             and reread_ok
+            and self.io_source_nocache_all
             and self.io_nocache_all
             and flush_ok
             and self.io_verify_nocache_all
+            and not self.watch_blocker
             and not self.source_grew_after_scan
             and self.uncopied_source_objects == 0
             and not self.camera_history_failed
@@ -446,8 +464,13 @@ class OffloadResult:
             else:
                 blockers.append(
                     f"copies span only {len(devices)} known physical device(s); 2+ required")
+        if self.whole_volume and not known_source:
+            blockers.append("Dumptruck couldn't identify the source disk to confirm the backups "
+                            "are separate from it. Keep the card and reconnect it.")
         if not reread_ok:
             blockers.append("no consistent second source read this run")
+        if not self.io_source_nocache_all:
+            blockers.append("cache bypass failed on at least one source read")
         if not self.io_nocache_all:
             blockers.append("cache bypass failed on at least one destination write")
         if not self.io_verify_nocache_all:
@@ -458,6 +481,8 @@ class OffloadResult:
                             + (f" ({reasons})" if reasons else ""))
         if self.source_grew_after_scan:
             blockers.append("source tree changed after the initial scan")
+        if self.watch_blocker:
+            blockers.append(self.watch_blocker)
         if self.uncopied_source_objects:
             blockers.append(
                 f"{self.uncopied_source_objects} source object(s) were not copied")
@@ -482,10 +507,12 @@ class OffloadResult:
         return {
             "source_scope": ("picked_files" if self.loose_files else
                              "whole_volume" if self.whole_volume else "folder"),
+            "source_disk_identified": known_source,
             "source_read_count": (2 if self.source_reread_ok is not None
                                   else (1 if hashed_any else 0)),
             "destination_readback": self.verify_mode == "full",
             "verify_schedule": self.verify_schedule,
+            "source_fd_nocache": self.io_source_nocache_all,
             "write_fd_nocache": self.io_nocache_all,
             "verify_fd_nocache": self.io_verify_nocache_all,
             "full_flush_before_close": self.io_flush_all,
@@ -589,7 +616,7 @@ def scan_selected(source_root, rel_paths, strict=True):
             if strict:
                 raise RuntimeError(f"Picked file {rel} {problem}. Pick it again.")
             continue
-        entries.append(FileEntry(rel_path=rel, size=st.st_size, mtime_ns=st.st_mtime_ns))
+        entries.append(FileEntry.from_stat(rel, st))
         for i in range(1, len(parts)):
             dirs.add(os.sep.join(parts[:i]))
     return entries, sorted(dirs), []
@@ -660,7 +687,7 @@ def scan_source(source_root):
                                 f"or a backslash, which checksum manifests can't "
                                 f"record: {rel!r}")
                 continue
-            entries.append(FileEntry(rel_path=rel, size=st.st_size, mtime_ns=st.st_mtime_ns))
+            entries.append(FileEntry.from_stat(rel, st))
     return entries, dirs, warnings
 
 
@@ -830,6 +857,7 @@ def _assert_no_symlinks_fd(root_fd, rel="", subtree=None):
     stat is skipped — a gone entry cannot be a symlink, and third-party churn
     (Spotlight, Finder dotfiles) must not abort a job (round-9 finding 5).
     subtree, if given, restricts the audit to that top-level directory."""
+    device = os.fstat(root_fd).st_dev
     for name in sorted(os.listdir(root_fd)):
         if subtree is not None and not rel and name != subtree:
             continue
@@ -838,6 +866,9 @@ def _assert_no_symlinks_fd(root_fd, rel="", subtree=None):
         except FileNotFoundError:
             continue
         child = os.path.join(rel, name) if rel else name
+        if st.st_dev != device:
+            raise RuntimeError(f"{child} is on a different volume inside the destination. "
+                               "Choose a folder on one drive.")
         if stat_mod.S_ISLNK(st.st_mode):
             raise RuntimeError(
                 f"symlink inside the card folder: {child}. A link here can "
@@ -1084,7 +1115,7 @@ def _defer_sigint():
 
 
 def _copy_one(source_file, entry, dest_specs, hash_formats, progress,
-              source_fd=None, src_rel=None, staged_out=None):
+              source_fd=None, src_rel=None, staged_out=None, write_watch=None):
     """Read source once; hash + fan out. dest_specs = [(dest_file, root_fd)],
     or (dest_file, root_fd, rel) to stage under a path other than the
     source's own. Commits writers only when the byte count matches the scan snapshot and the
@@ -1103,6 +1134,7 @@ def _copy_one(source_file, entry, dest_specs, hash_formats, progress,
     source_error = None
     reraise = None
     clean_read = False  # commit only after EVERY source invariant passed
+    source_nocache = False
     try:
         with _defer_sigint():
             for w in writers:
@@ -1122,7 +1154,9 @@ def _copy_one(source_file, entry, dest_specs, hash_formats, progress,
             os.close(_sfd)
             raise
         with _f_ctx as f:
-            macio.setup_source_fd(f.fileno())
+            if write_watch is not None:
+                write_watch.track(f.fileno(), source=True)
+            source_nocache = macio.setup_source_fd(f.fileno())
             pre = os.fstat(f.fileno())
             if pre.st_size != entry.size or abs(pre.st_mtime_ns - entry.mtime_ns) >= 10_000_000:
                 raise SourceChangedError(
@@ -1194,6 +1228,7 @@ def _copy_one(source_file, entry, dest_specs, hash_formats, progress,
     # durability summary must still say the flush failed.
     flushed = live + [w for w in writers if w.error is not None and w.flush_hard]
     flags = {
+        "source_nocache": source_nocache,
         "writers_nocache": all(w.nocache_ok for w in live) if live else True,
         "writers_flush": all(w.flush_ok for w in flushed) if flushed else True,
         "flush_failures": {w.dest_file: w.flush_failure for w in flushed if not w.flush_ok},
@@ -1221,8 +1256,8 @@ def _open_reg_nofollow(path, dir_fd=None):
     return fd
 
 
-def _cold_hash(path, result=None, progress=None, dir_fd=None):
-    """Cold xxh64 of a file; tracks whether F_NOCACHE actually took on EVERY
+def _cold_hash(path, result=None, progress=None, dir_fd=None, *, source=False):
+    """Cold xxh64 of a file; tracks whether cache bypass succeeded on EVERY
     verification read (conflict adjudication and source re-reads included —
     the attestation must never overstate the cache-bypass guarantee).
     progress, if given, is called with the byte count of each chunk read.
@@ -1235,11 +1270,17 @@ def _cold_hash(path, result=None, progress=None, dir_fd=None):
         os.close(fd)
         raise
     with f_ctx as f:
-        flag = macio.setup_verify_fd(f.fileno())
+        if result is not None and result.write_watch is not None:
+            result.write_watch.track(f.fileno(), source=source)
+        setup = macio.setup_source_fd if source else macio.setup_copy_read_fd
+        flag = setup(f.fileno())
         # Monotonic write-only-on-failure: concurrent verify workers share this
         # flag, and a read-modify-write (&=) can resurrect True over a False.
         if result is not None and macio.IS_MACOS and not flag:
-            result.io_verify_nocache_all = False
+            if source:
+                result.io_source_nocache_all = False
+            else:
+                result.io_verify_nocache_all = False
         h = hasher.make_hashers(["xxh64"])["xxh64"]
         while True:
             chunk = f.read(hasher.CHUNK_SIZE)
@@ -1294,6 +1335,7 @@ def _preserve_camera_history(src_history, card_root, root_fd, result,
     divergent files are evidence of a custody conflict and fail closed."""
     initial_files, dirs = _camera_history_inventory(src_history)
     hist_hashes = {}  # rel -> verified source content hash (round-13 finding 2)
+    identities = result.camera_file_identities.setdefault(card_root, {})
     qfd = _ensure_dir_tree(root_fd, archive)
     os.close(qfd)
     for rel_dir in dirs:
@@ -1305,10 +1347,10 @@ def _preserve_camera_history(src_history, card_root, root_fd, result,
         descriptor (round-12: path-based source reads are gone)."""
         hist_rel = os.path.join(ASCMHL_DIRNAME, rel)
         if source_fd is None:
-            return _cold_hash(os.path.join(src_history, rel), result)
+            return _cold_hash(os.path.join(src_history, rel), result, source=True)
         leaf = _secure_leaf_fd(source_fd, os.path.dirname(hist_rel))
         try:
-            return _cold_hash(os.path.basename(hist_rel), result, dir_fd=leaf)
+            return _cold_hash(os.path.basename(hist_rel), result, dir_fd=leaf, source=True)
         finally:
             os.close(leaf)
 
@@ -1331,6 +1373,7 @@ def _preserve_camera_history(src_history, card_root, root_fd, result,
                     raise RuntimeError(
                         f"camera history differs from the preserved copy at "
                         f"{card_root}/{dest_rel}; existing evidence was not overwritten")
+                identities[dest_rel] = hasher.file_identity(st)
                 if _hist_hash(rel) != source_hash:
                     raise RuntimeError(
                         f"camera history changed while verifying: {rel}")
@@ -1345,8 +1388,11 @@ def _preserve_camera_history(src_history, card_root, root_fd, result,
             hashes, staged, source_error, flags = _copy_one(
                 source_file, entry, [(os.path.join(card_root, dest_rel), root_fd)],
                 ("xxh64",), None, source_fd=source_fd,
-                src_rel=os.path.join(ASCMHL_DIRNAME, rel), staged_out=staged)
+                src_rel=os.path.join(ASCMHL_DIRNAME, rel), staged_out=staged,
+                write_watch=result.write_watch)
             if macio.IS_MACOS:
+                if not flags.get("source_nocache"):
+                    result.io_source_nocache_all = False
                 result.io_nocache_all &= flags["writers_nocache"]
                 result.io_flush_all &= flags["writers_flush"]
                 reason = flags.get("flush_failures", {}).get(os.path.join(card_root, dest_rel))
@@ -1360,6 +1406,7 @@ def _preserve_camera_history(src_history, card_root, root_fd, result,
             if _cold_hash(tmp, result, dir_fd=staged_leaf) != hashes["xxh64"]:
                 raise RuntimeError(f"camera history verify mismatch for {rel}")
             _commit_noreplace(staged_leaf, tmp, os.path.basename(dest_rel))
+            identities[dest_rel] = hasher.file_identity_at(root_fd, dest_rel)
             full_err, sync_err = macio.flush_to_media(staged_leaf)
             if full_err is not None:
                 # The committed name is not provably on media either.
@@ -1483,6 +1530,27 @@ class _SealBindingError(RuntimeError):
     manifest path reported for that root is unreliable."""
 
 
+@dataclass
+class _SealBinding:
+    directory: tuple
+    history: dict
+    legacy: tuple | None
+
+    def intact(self, root_fd):
+        from . import mhl
+        if _ascmhl_ident(root_fd) != self.directory:
+            return False
+        if self.history and not mhl.history_matches(root_fd, self.history):
+            return False
+        if self.legacy:
+            name, identity = self.legacy
+            try:
+                return mhl.manifest_identity(root_fd, name) == identity
+            except OSError:
+                return False
+        return True
+
+
 def _drop_vanished_copies(result, cr, root_fd, ev):
     """Check copies through the pinned root before and after sealing.
 
@@ -1491,6 +1559,7 @@ def _drop_vanished_copies(result, cr, root_fd, ev):
     accepting an identity change. The ordinary path is metadata only.
     """
     dropped = False
+    device = result.destination_identities[cr][0] & 0xFFFFFFFF
     for fr in result.files:
         status = fr.dest_status.get(cr)
         if status not in ("verified", "skipped", "trusted", "size-only"):
@@ -1502,7 +1571,8 @@ def _drop_vanished_copies(result, cr, root_fd, ev):
             name = os.path.basename(rel)
             current = _stat_identity(name, leaf)
             expected = fr.seal_identity.get(cr) or fr.dest_identity.get(cr)
-            ok = current is not None and current["size"] == fr.size
+            ok = (current is not None and current["size"] == fr.size
+                  and current["dev"] == device)
             if ok and status != "size-only" and current != expected:
                 # A trusted skip alone carries no hash from this run.
                 ok = (status != "trusted"
@@ -1563,9 +1633,10 @@ def _seal_manifests(result, card_roots, root_fds, root_pins, ev):
             # path from the result (round-13 finding 5 — the report and
             # receipt enumerate what actually exists on the card).
             del mhl.flush_degraded()[:]
+            history = {}
             gen, gen_ident = mhl.write_ascmhl_bound(
                 cr, result.files, warnings=result.warnings,
-                root_fd=root_fds[cr])
+                root_fd=root_fds[cr], snapshot=history)
             if gen:
                 result.manifests.append(gen)
                 # gen_ident was captured UNDER the chain lock — sampling the
@@ -1579,7 +1650,10 @@ def _seal_manifests(result, card_roots, root_fds, root_pins, ev):
                 expected = gen_ident
             legacy = mhl.write_mhl_v11(cr, result.files, result.started_at,
                                        result.finished_at, root_fd=root_fds[cr])
+            legacy_file = None
             if legacy:
+                name = os.path.basename(legacy)
+                legacy_file = (name, mhl.manifest_identity(root_fds[cr], name))
                 result.manifests.append(legacy)
             # End-of-sealing recheck closes the whole span: history load ->
             # trusted-skip consumption -> both writers. A pure continuation
@@ -1591,7 +1665,7 @@ def _seal_manifests(result, card_roots, root_fds, root_pins, ev):
                     "writing checksums, so what is there now is not what this run "
                     "verified")
             if expected is not None:
-                bindings[cr] = expected
+                bindings[cr] = _SealBinding(expected, history, legacy_file)
         except _SealBindingError as e:
             # Nothing reported for this root can be trusted to exist at its
             # canonical path — retract, fail, never attest.
@@ -1635,6 +1709,18 @@ def _check_sealed_copies(result, root_fds, held_locks, bindings, ev):
         if not _still_pinned(cr, result.destination_identities[cr]):
             lost.add(cr)
             continue
+        for name, identity in result.camera_file_identities.get(cr, {}).items():
+            try:
+                if (identity[0] == result.destination_identities[cr][0]
+                        and hasher.file_identity_at(fd, name) == identity):
+                    continue
+            except OSError:
+                pass
+            result.camera_history_failed = True
+            msg = f"Camera checksum records changed or disappeared at {cr}/{name}. Keep the card."
+            result.warnings.append(msg)
+            ev({"event": "source_warning", "message": msg})
+            break
         if _drop_vanished_copies(result, cr, fd, ev):
             # That drive's checksum lists were sealed before the loss. Keep
             # the actual history for diagnosis and Verify Old Copies, but
@@ -1654,14 +1740,199 @@ def _check_sealed_copies(result, root_fds, held_locks, bindings, ev):
                 continue  # The engine already reported this failure before sealing.
             result.identity_failed_roots.append(cr)
             reason = "the destination changed or disconnected"
-        elif cr in bindings and _ascmhl_ident(fd) != bindings[cr]:
-            reason = f"the {ASCMHL_DIRNAME}/ checksum folder was moved or replaced"
+        elif cr in bindings and not bindings[cr].intact(fd):
+            reason = "a checksum file or folder changed, went missing or was replaced"
         else:
             continue
         result.manifests = [path for path in result.manifests if not path.startswith(cr + os.sep)]
         msg = f"{cr}: {reason} while finishing the job. Keep the card and offload again."
         result.errors.append(msg)
         ev({"event": "file_failed", "path": "(manifest)", "error": msg})
+
+
+def _recheck_source(result, source_fd, entries, initial_dirs, initial_warnings,
+                    early_camera_inventory, selection, ev):
+    source_root = result.source
+    src_history = os.path.join(source_root, ASCMHL_DIRNAME)
+    warning_count = len(result.warnings)
+    # Final source-tree rescan: a clip recorded OR APPENDED-TO mid-job must
+    # never be silently absent from a card that then gets wipe authorization.
+    # Compare metadata, not just path sets (round-3: a grown clip slipped by).
+    try:
+        if not _still_pinned(source_root, result.source_identity):
+            raise RuntimeError("source identity lost before the final rescan")
+        if selection is not None:
+            final_entries, final_dirs, final_warnings = scan_selected(
+                source_root, selection, strict=False)
+        else:
+            final_entries, final_dirs, final_warnings = scan_source(source_root)
+        if not _still_pinned(source_root, result.source_identity):
+            raise RuntimeError("source identity lost during the final rescan")
+        if result.incoming.scopes:
+            try:
+                again = custody.source_proof(
+                    source_fd, final_entries, final_dirs, early_camera_inventory is not None,
+                    _secure_leaf_fd, source_root, partial=selection is not None)
+                if again != result.incoming:
+                    raise RuntimeError("incoming checksums changed during transfer")
+            except (OSError, RuntimeError) as e:
+                result.incoming_unusable = True
+                result.errors.append(f"Incoming ASC MHL recheck failed: {e}")
+        initial = {e.rel_path: e for e in entries}
+        changed, appeared = [], []
+        final_map = {e.rel_path: e for e in final_entries}
+        for rel, meta in final_map.items():
+            if rel not in initial:
+                appeared.append(rel)
+            elif meta != initial[rel]:
+                changed.append(rel)
+        removed = sorted(set(initial) - set(final_map))
+        # Warnings and directories are source inventory too: an uncopyable
+        # object (bad name, symlink, FIFO) that appears mid-job carries bytes
+        # the destinations do NOT have — it must block wipe authorization just
+        # as a new regular file would (round-7 reproduced). New empty dirs
+        # likewise falsify the "tree unchanged" claim.
+        new_warnings = sorted(set(final_warnings) - set(initial_warnings))
+        dir_changes = sorted(set(final_dirs) ^ set(initial_dirs))
+        if new_warnings:
+            result.source_grew_after_scan = True
+            result.uncopied_source_objects += len(new_warnings)
+            result.warnings.append(
+                f"{len(new_warnings)} uncopyable {'item' if len(new_warnings) == 1 else 'items'} appeared on the card "
+                f"DURING the offload (for example {new_warnings[0]}). Their content is "
+                "NOT at the destinations. Check the card and run the offload again.")
+        if dir_changes:
+            result.source_grew_after_scan = True
+            result.warnings.append(
+                f"folders on the card changed during the offload "
+                f"(for example {dir_changes[0]}). Run the offload again.")
+        if appeared or changed:
+            result.source_grew_after_scan = True
+            examples = (appeared + changed)[0]
+            msg = (f"{len(appeared)} file(s) appeared and {len(changed)} changed on the "
+                   f"card DURING the offload (for example {examples}). Those bytes were NOT "
+                   "copied. Run the offload again.")
+            result.warnings.append(msg)
+            ev({"event": "source_changed_after_scan",
+                "appeared": sorted(appeared)[:20], "changed": sorted(changed)[:20]})
+        if removed:
+            # "Tree unchanged" is load-bearing. A deletion is still a source
+            # mutation during the proof window, even when the already-verified
+            # destination bytes remain useful; never authorize wiping on it.
+            result.source_grew_after_scan = True
+            result.warnings.append(
+                f"{len(removed)} file(s) were deleted from the source during the offload "
+                f"(e.g. {removed[0]}); destination copies are preserved, but this run "
+                "cannot prove an unchanged source tree. Run the offload again.")
+            ev({"event": "source_changed_after_scan", "appeared": [],
+                "changed": [], "removed": removed[:20]})
+        # The scanner deliberately skips the camera's root ascmhl folder.
+        # Check for one appearing after the copy, even on a previously bare card.
+        if selection is None and early_camera_inventory is None and os.path.isdir(src_history):
+            result.source_grew_after_scan = True
+            result.camera_history_failed = True
+            result.warnings.append("The camera added checksum records during the offload. "
+                                   "Keep the card and offload it again.")
+        if early_camera_inventory is not None:
+            # Rehash through the pinned source descriptor: the final rescan
+            # must prove the preserved BYTES are still on the card, not just
+            # matching sizes and timestamps (round-13 finding 2).
+            def _final_hist_hash(rel):
+                hist_rel = os.path.join(ASCMHL_DIRNAME, rel)
+                leaf = _secure_leaf_fd(source_fd, os.path.dirname(hist_rel))
+                try:
+                    return _cold_hash(os.path.basename(hist_rel), result,
+                                      dir_fd=leaf, source=True)
+                finally:
+                    os.close(leaf)
+            try:
+                camera_history_final = _camera_history_inventory(
+                    src_history, hash_fn=_final_hist_hash)
+            except (RuntimeError, OSError) as e:
+                camera_history_final = None
+                result.warnings.append(f"final camera-history rescan failed: {e}")
+            if camera_history_final != early_camera_inventory:
+                result.source_grew_after_scan = True
+                result.camera_history_failed = True
+                result.warnings.append(
+                    "camera-written ascmhl/ changed after it was copied. "
+                    "Run the offload again before clearing the card")
+    except (OSError, RuntimeError) as e:
+        if result.incoming.scopes:
+            result.incoming_unusable = True
+            result.errors.append(f"Could not recheck incoming ASC MHL: {e}")
+        result.source_grew_after_scan = True
+        result.warnings.append(f"final source rescan failed: {e}")
+    for message in result.warnings[warning_count:]:
+        ev({"event": "source_warning", "message": message})
+
+
+def _check_writes(result, ev):
+    watch = result.write_watch
+    issue = watch.issue()
+    if not issue:
+        return
+    if watch.source_changed and not result.source_grew_after_scan:
+        result.source_grew_after_scan = True
+        result.warnings.append(watch.SOURCE)
+        ev({"event": "source_warning", "message": watch.SOURCE})
+    if watch.changed_devices:
+        for root, (device, _) in result.destination_identities.items():
+            if device & 0xFFFFFFFF in watch.changed_devices:
+                if root not in result.identity_failed_roots:
+                    result.identity_failed_roots.append(root)
+                result.manifests = [p for p in result.manifests if not p.startswith(root + os.sep)]
+        result.errors.append(watch.COPY)
+        ev({"event": "file_failed", "path": "(backup)", "error": watch.COPY})
+    if issue == watch.UNAVAILABLE:
+        result.watch_blocker = issue
+        result.warnings.append(issue)
+        ev({"event": "source_warning", "message": issue})
+
+
+@dataclass
+class _ClearanceCheck:
+    """Reopen the same folders after reporting. This can only revoke a verdict."""
+
+    entries: list
+    dirs: list
+    camera_history: tuple | None
+    bindings: dict
+    shares: dict
+
+    def confirm(self, result, ev):
+        def reopen(path, pin):
+            fd = _open_dir_nofollow(path)
+            stack.callback(os.close, fd)
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) != pin or not _still_pinned(path, pin):
+                raise RuntimeError(f"{path} changed or disconnected")
+            return fd
+
+        with contextlib.ExitStack() as stack:
+            try:
+                source_fd = reopen(result.source, result.source_identity)
+                roots, locks = {}, {}
+                for path, pin in result.destination_identities.items():
+                    roots[path] = reopen(path, pin)
+                    lock = os.open(JOB_LOCK_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                   dir_fd=roots[path])
+                    stack.callback(os.close, lock)
+                    fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    locks[path] = lock
+                _recheck_source(result, source_fd, self.entries, self.dirs, [],
+                                self.camera_history, None, ev)
+                _check_sealed_copies(result, roots, locks, self.bindings, ev)
+                for cr in _ShareWatch(self.shares).finish(roots):
+                    result.counted_shares.discard(cr)
+                    result.revoked_shares.add(cr)
+                _check_writes(result, ev)
+                if not _still_pinned(result.source, result.source_identity):
+                    raise RuntimeError("the card changed or disconnected")
+            except (OSError, RuntimeError) as exc:
+                msg = f"Could not confirm the card and backups after reporting ({exc}). Keep the card."
+                result.errors.append(msg)
+                ev({"event": "file_failed", "path": "(final check)", "error": msg})
 
 
 def _snapshot_source_stores(result, source_root, source_fd, source_pin):
@@ -1679,7 +1950,7 @@ def _snapshot_source_stores(result, source_root, source_fd, source_pin):
         # counts as the one store all shares are, so a copy sent back to a
         # share is never a separate copy from it. Local drives still are.
         _src_vol = macio.describe_volume(source_fd)
-        if _src_vol is not None and not _src_vol[2]:
+        if _src_vol is not None and not _src_vol[2] and not macio.share_on_this_mac(_src_vol):
             result.source_stores = NETWORK_SHARE_STORES
 
 
@@ -1732,7 +2003,7 @@ def offload(
     loose_files=False,  # GUI-staged clones of loose files: never wipe-authorized
     selection=None,  # rel paths under source_root: copy only these files
     required_copies=2, require_qc=False, require_editorial=False,
-    project="", shoot_day="", original=None,
+    project="", shoot_day="", original=None, write_watch=None,
 ):
     """Offload source_root into <dest_root>/<label>/ for each destination.
     With `selection`, only those files (and the folders leading to them)
@@ -1844,7 +2115,7 @@ def offload(
         # scan-time evidence at every later comparison.
         early_camera_inventory = _camera_history_inventory(
             _early_hist_dir,
-            hash_fn=lambda rel: _cold_hash(os.path.join(_early_hist_dir, rel)))
+            hash_fn=lambda rel: _cold_hash(os.path.join(_early_hist_dir, rel), result, source=True))
 
     # Distinct source paths that alias one name on a case-insensitive or
     # Unicode-normalizing destination (macOS APFS default, exFAT cards) would
@@ -1940,6 +2211,9 @@ def offload(
         result.source_identity = source_pin
         result.whole_volume = original is None and not result.loose_files and _is_volume_root(
             source_fd, source_root, source_pin)
+        if result.whole_volume and any(e.identity and e.identity[0] != source_pin[0] for e in entries):
+            raise RuntimeError("The card contains a second mounted drive. "
+                               "Disconnect it and offload each volume separately. Nothing was copied.")
         try:
             result.incoming = custody.source_proof(
                 source_fd, entries, source_dirs, early_camera_inventory is not None,
@@ -2042,6 +2316,14 @@ def offload(
 
     share_watch = _ShareWatch(share_volumes)
     try:
+        # A CLI caller keeps the same watch alive through receipt delivery.
+        # Library callers get a watch for the pinned lifetime of this call.
+        result.write_watch = write_watch or macio.WriteWatch()
+        if result.whole_volume:
+            result.write_watch.include(source_fd)
+        if verify_mode == "full":
+            for fd in root_fds.values():
+                result.write_watch.include(fd)
         share_watch.begin()
         result = _offload_locked(source_root, result, card_roots, entries, hash_formats,
                                verify_mode, source_reread, reverify_existing, ev,
@@ -2058,6 +2340,15 @@ def offload(
             result.counted_shares.discard(cr)
             result.revoked_shares.add(cr)
         _check_sealed_copies(result, root_fds, held_locks, bindings, ev)
+        # Sealing and rechecking a large copy can take time. A still-mounted
+        # card alone says nothing about footage recorded during that window.
+        if not result.source_grew_after_scan and not result.incoming_unusable:
+            _recheck_source(result, source_fd, entries, source_dirs, scan_warnings,
+                            early_camera_inventory, selection, ev)
+        _check_writes(result, ev)
+        if write_watch is not None and result.whole_volume and result.attestation()["eligible_for_approval"]:
+            result.clearance_check = _ClearanceCheck(entries, source_dirs, early_camera_inventory,
+                                                     bindings, share_volumes)
         if not _still_pinned(source_root, source_pin) and not result.errors:
             msg = "The source changed or disconnected while finishing the job. Offload again."
             result.errors.append(msg)
@@ -2065,6 +2356,9 @@ def offload(
         return result
     finally:
         share_watch.halt()
+        if write_watch is None and result.write_watch is not None:
+            result.write_watch.close()
+            result.write_watch = None
         if not writing:
             _leave_as_found(result.destinations, card_roots, label, made_roots,
                             held_locks, root_fds, root_pins)
@@ -2185,7 +2479,7 @@ class _SourceRereadWorker(threading.Thread):
                 leaf = _secure_leaf_fd(self.source_fd, os.path.dirname(fr.rel_path))
                 try:
                     got = _cold_hash(os.path.basename(fr.rel_path), self.result,
-                                     progress=self._check, dir_fd=leaf)
+                                     progress=self._check, dir_fd=leaf, source=True)
                 finally:
                     os.close(leaf)
             except _RereadAborted:
@@ -2873,7 +3167,9 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                     source_file, entry,
                     [(df, root_fds[cr]) for cr, df in to_write.items()],
                     hash_formats, _progress, source_fd=source_fd,
-                    staged_out=write_errors)
+                    staged_out=write_errors, write_watch=result.write_watch)
+            if macio.IS_MACOS and not io_flags.get("source_nocache"):
+                result.io_source_nocache_all = False
             if macio.IS_MACOS and to_write:
                 result.io_nocache_all &= io_flags["writers_nocache"]
                 result.io_flush_all &= io_flags["writers_flush"]
@@ -3095,7 +3391,7 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                         # Progress here too: a silent re-read of a 2 GB clip
                         # showed "I/O stalled, check cables" on a healthy card.
                         hash_formats, _progress, source_fd=source_fd,
-                        staged_out=beside_staged)
+                        staged_out=beside_staged, write_watch=result.write_watch)
                 if again_error is None and again.get("xxh64") != fr.hashes.get("xxh64"):
                     again_error = OSError(5, "the card returned different bytes on a second read")
                 if again_error is not None:
@@ -3120,6 +3416,8 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
                         write_errors.update(beside_staged)
                         beside_staged.clear()
                     if macio.IS_MACOS:
+                        if not again_flags.get("source_nocache"):
+                            result.io_source_nocache_all = False
                         result.io_nocache_all &= again_flags["writers_nocache"]
                         result.io_flush_all &= again_flags["writers_flush"]
                     for cr, (df, rel) in beside.items():
@@ -3553,7 +3851,7 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
                     _rleaf = _secure_leaf_fd(source_fd, os.path.dirname(fr.rel_path))
                     try:
                         again = _cold_hash(os.path.basename(fr.rel_path), result,
-                                           progress=_reread_progress, dir_fd=_rleaf)
+                                           progress=_reread_progress, dir_fd=_rleaf, source=True)
                     finally:
                         os.close(_rleaf)
             except OSError as e:
@@ -3591,109 +3889,11 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
         # re-read: the second-read proof cannot be attributed to the source.
         result.source_reread_ok = False
 
-    # Final source-tree rescan: a clip recorded OR APPENDED-TO mid-job must
-    # never be silently absent from a card that then gets wipe authorization.
-    # Compare metadata, not just path sets (round-3: a grown clip slipped by).
-    try:
-        if not _source_intact("before the final source rescan"):
-            raise RuntimeError("source identity lost before the final rescan")
-        if selection is not None:
-            final_entries, final_dirs, final_warnings = scan_selected(
-                source_root, selection, strict=False)
-        else:
-            final_entries, final_dirs, final_warnings = scan_source(source_root)
-        if not _source_intact("after the final source rescan"):
-            raise RuntimeError("source identity lost during the final rescan")
-        if result.incoming.scopes:
-            try:
-                again = custody.source_proof(
-                    source_fd, final_entries, final_dirs, early_camera_inventory is not None,
-                    _secure_leaf_fd, source_root, partial=selection is not None)
-                if again != result.incoming:
-                    raise RuntimeError("incoming checksums changed during transfer")
-            except (OSError, RuntimeError) as e:
-                result.incoming_unusable = True
-                result.errors.append(f"Incoming ASC MHL recheck failed: {e}")
-        initial = {e.rel_path: (e.size, e.mtime_ns) for e in entries}
-        changed, appeared, removed = [], [], []
-        final_map = {e.rel_path: (e.size, e.mtime_ns) for e in final_entries}
-        for rel, meta in final_map.items():
-            if rel not in initial:
-                appeared.append(rel)
-            elif meta != initial[rel]:
-                changed.append(rel)
-        removed = sorted(set(initial) - set(final_map))
-        # Warnings and directories are source inventory too: an uncopyable
-        # object (bad name, symlink, FIFO) that appears mid-job carries bytes
-        # the destinations do NOT have — it must block wipe authorization just
-        # as a new regular file would (round-7 reproduced). New empty dirs
-        # likewise falsify the "tree unchanged" claim.
-        new_warnings = sorted(set(final_warnings) - set(initial_warnings))
-        dir_changes = sorted(set(final_dirs) ^ set(initial_dirs))
-        if new_warnings:
-            result.source_grew_after_scan = True
-            result.uncopied_source_objects += len(new_warnings)
-            result.warnings.append(
-                f"{len(new_warnings)} uncopyable {'item' if len(new_warnings) == 1 else 'items'} appeared on the card "
-                f"DURING the offload (for example {new_warnings[0]}). Their content is "
-                "NOT at the destinations. Check the card and run the offload again.")
-        if dir_changes:
-            result.source_grew_after_scan = True
-            result.warnings.append(
-                f"folders on the card changed during the offload "
-                f"(for example {dir_changes[0]}). Run the offload again.")
-        if appeared or changed:
-            result.source_grew_after_scan = True
-            examples = (appeared + changed)[0]
-            msg = (f"{len(appeared)} file(s) appeared and {len(changed)} changed on the "
-                   f"card DURING the offload (for example {examples}). Those bytes were NOT "
-                   "copied. Run the offload again.")
-            result.warnings.append(msg)
-            ev({"event": "source_changed_after_scan",
-                "appeared": sorted(appeared)[:20], "changed": sorted(changed)[:20]})
-        if removed:
-            # "Tree unchanged" is load-bearing. A deletion is still a source
-            # mutation during the proof window, even when the already-verified
-            # destination bytes remain useful; never authorize wiping on it.
-            result.source_grew_after_scan = True
-            result.warnings.append(
-                f"{len(removed)} file(s) were deleted from the source during the offload "
-                f"(e.g. {removed[0]}); destination copies are preserved, but this run "
-                "cannot prove an unchanged source tree. Run the offload again.")
-            ev({"event": "source_changed_after_scan", "appeared": [],
-                "changed": [], "removed": removed[:20]})
-        if camera_history_snapshot is not None:
-            # Rehash through the pinned source descriptor: the final rescan
-            # must prove the preserved BYTES are still on the card, not just
-            # matching sizes and timestamps (round-13 finding 2).
-            def _final_hist_hash(rel):
-                if source_fd is None:
-                    return _cold_hash(os.path.join(src_history, rel), result)
-                hist_rel = os.path.join(ASCMHL_DIRNAME, rel)
-                leaf = _secure_leaf_fd(source_fd, os.path.dirname(hist_rel))
-                try:
-                    return _cold_hash(os.path.basename(hist_rel), result,
-                                      dir_fd=leaf)
-                finally:
-                    os.close(leaf)
-            try:
-                camera_history_final = _camera_history_inventory(
-                    src_history, hash_fn=_final_hist_hash)
-            except (RuntimeError, OSError) as e:
-                camera_history_final = None
-                result.warnings.append(f"final camera-history rescan failed: {e}")
-            if camera_history_final != camera_history_snapshot:
-                result.source_grew_after_scan = True
-                result.camera_history_failed = True
-                result.warnings.append(
-                    "camera-written ascmhl/ changed after it was copied. "
-                    "Run the offload again before clearing the card")
-    except (OSError, RuntimeError) as e:
-        if result.incoming.scopes:
-            result.incoming_unusable = True
-            result.errors.append(f"Could not recheck incoming ASC MHL: {e}")
-        result.source_grew_after_scan = True
-        result.warnings.append(f"final source rescan failed: {e}")
+    # Incoming ASC MHL must be checked before sealing anything. An ordinary
+    # card needs only the later scan, after all the manifest writes.
+    if result.incoming.scopes:
+        _recheck_source(result, source_fd, entries, initial_dirs, initial_warnings,
+                        early_camera_inventory, selection, ev)
 
     # A camera index rewritten at wrap can leave both versions in a roll.
     # Keep the older sealed records separate from this run's verified files.

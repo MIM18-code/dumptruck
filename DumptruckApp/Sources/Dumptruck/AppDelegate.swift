@@ -8,15 +8,21 @@ import UserNotifications
 /// helper prints it from the headers it was built against, so the panel can
 /// never drift from the runtime.
 enum CameraComponents {
-    /// Runs `<engineRoot>/tools/arri-probe --version` once and caches it.
-    /// Absent helper (public build before ARRI approval) means no line.
-    nonisolated(unsafe) private static var cachedArriLine: String??
-
-    static func arriLine(engineRoot: String) -> String? {
-        if let cached = cachedArriLine { return cached }
-        let result = probeArriLine(helper: "\(engineRoot)/tools/arri-probe")
-        cachedArriLine = .some(result)
-        return result
+    /// Packaged apps record the version at build time. About must still
+    /// show the credits when the operator declines the camera terms.
+    static func arriLine(engineRoot: String, bundleResources: URL? = Bundle.main.resourceURL,
+                         defaults: UserDefaults = .standard) -> String? {
+        let helper = "\(engineRoot)/tools/arri-probe"
+        guard FileManager.default.isExecutableFile(atPath: helper) else { return nil }
+        if let file = bundleResources?.appendingPathComponent("legal/cameras/ARRI_VERSION.txt"),
+           let text = try? String(contentsOf: file, encoding: .utf8),
+           text.hasPrefix("ARRI Image SDK Version ") {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        // A development checkout can have a locally compiled helper.
+        guard CameraComponentTerms.status(engineRoot: engineRoot, defaults: defaults,
+                                          bundleResources: bundleResources) == .accepted else { return nil }
+        return probeArriLine(helper: helper)
     }
 
     /// Uncached probe. The About panel runs on the main thread, so a hung

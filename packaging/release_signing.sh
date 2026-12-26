@@ -39,6 +39,17 @@ pick_signing_identity() {
             DEVELOPER_ID=0
             SIGN_FLAGS=() ;;
     esac
+    # Preserve the local fallback for developers. An explicit release build
+    # must fail before staging if signing would silently skip notarization.
+    case "${DUMPTRUCK_NOTARIZE:-}" in
+        1)
+            if [ "$DEVELOPER_ID" != 1 ]; then
+                echo "DUMPTRUCK_NOTARIZE=1 requires a Developer ID Application identity." >&2
+                return 1
+            fi ;;
+        0|"") ;;
+        *) echo "Set DUMPTRUCK_NOTARIZE to 0 or 1." >&2; return 1 ;;
+    esac
     printf 'Signing identity: %s\n' "$IDENTITY"
 }
 

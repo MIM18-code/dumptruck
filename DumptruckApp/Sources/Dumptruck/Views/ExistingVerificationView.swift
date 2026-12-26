@@ -152,9 +152,9 @@ struct ExistingVerificationView: View {
                     if let summary = model.summary {
                         Text("\(summary.passed) file\(summary.passed == 1 ? "" : "s") matched on a checksum re-read in \(formatSeconds(summary.seconds)).")
                             .font(Typo.evidence)
-                        Text(summary.fNocache ? "Drive read directly (not from macOS cache)" : "Some reads may have come from macOS disk cache")
+                        Text("Dumptruck bypassed the Mac's file cache.")
                             .font(Typo.evidenceQuiet)
-                            .foregroundStyle(summary.fNocache ? Semantics.successText : Semantics.warningText)
+                            .foregroundStyle(Semantics.successText)
                     }
                 case .failed:
                     Label("FAILED", systemImage: "exclamationmark.octagon.fill")

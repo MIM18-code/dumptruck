@@ -388,6 +388,7 @@ struct DestinationCard: View {
     }
 
     var body: some View {
+        let lock = volume.map { model.ejectState($0) }.flatMap { $0.oneClick ? nil : $0 }
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Image(systemName: volume == nil ? "folder.fill" : "externaldrive.fill")
@@ -398,14 +399,19 @@ struct DestinationCard: View {
                     .lineLimit(1).truncationMode(.middle)
                     .help(path)
                 Spacer()
-                if let vol = volume, case let state = model.ejectState(vol), !state.oneClick {
+                if let lock {
                     Image(systemName: "lock.fill")
                         .foregroundStyle(Semantics.warningText)
-                        .help(state.hold?.summary ?? "Transfer in progress. Do not remove this drive.")
-                        .accessibilityLabel(state.hold?.summary ?? "Transfer in progress. Do not remove this drive.")
+                        .help(lock.hold?.summary ?? "Transfer in progress. Do not remove this drive.")
+                        .accessibilityLabel(lock.hold?.summary ?? "Transfer in progress. Do not remove this drive.")
                 }
                 if let vol = volume, !isExtraFolder {
-                    if path == vol.path {
+                    // The lock takes the folder button's place. With both, the
+                    // smallest window cut BACKUP_2 to "BA…P_2" during a copy.
+                    // The right-click menu and ⇧⌘O still choose the folder.
+                    if lock != nil {
+                        EmptyView()
+                    } else if path == vol.path {
                         // A context menu alone hid the extra-folder item, so
                         // the button opens a menu with both choices.
                         Menu {

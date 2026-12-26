@@ -99,6 +99,8 @@ enum ShootDayCheck {
             "source_scope": "whole_volume", "distinct_physical_devices": 2,
             "required_copies": 2, "requires_qc": true, "requires_editorial": true,
             "eligible_for_approval": true,
+            "source_disk_identified": true, "source_fd_nocache": true,
+            "write_fd_nocache": true, "verify_fd_nocache": true, "destination_readback": true,
         ]
         try require(AppModel.apply(event: attestation, to: held) && held.awaitingApproval, "did not enter review")
         model.jobs = [held]
@@ -489,7 +491,12 @@ extension ShootDayCheck {
         try require(model.reviewRefusal(job) != nil, "recorded damage could be skipped")
         model.recordLaterVerification(folder: drives[0].path + "/R001",
                                       summary: .init(passed: 2, failed: [], missing: [], new: [],
-                                                     unverifiable: [], chainProblems: [], seconds: 1))
+                                                     unverifiable: [], chainProblems: [], seconds: 1, fNocache: false))
+        try require(job.hasCustodyFailure && model.reviewRefusal(job) != nil,
+                    "a cached recheck brought a damaged copy back into review")
+        model.recordLaterVerification(folder: drives[0].path + "/R001",
+                                      summary: .init(passed: 2, failed: [], missing: [], new: [],
+                                                     unverifiable: [], chainProblems: [], seconds: 1, fNocache: true))
 
         // The last check and sign-off, both from the command line.
         model = try relaunch(from: model)

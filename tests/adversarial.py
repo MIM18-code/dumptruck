@@ -4,6 +4,7 @@ Run:  .venv/bin/python tests/adversarial.py
 Each scenario deliberately sabotages an offload and asserts the engine screams.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -4467,7 +4468,7 @@ def main():
     real_copy_one40 = engine._copy_one
     old_cwd40 = os.getcwd()
     def _fail_camera_writer40(source_file, entry, dest_specs, hash_formats, progress,
-                              source_fd=None, src_rel=None, staged_out=None):
+                              source_fd=None, src_rel=None, staged_out=None, write_watch=None):
         if source_file.startswith(os.path.join(src40, "ascmhl") + os.sep):
             staged = {dest_specs[0][0]:
                       (OSError(5, "injected writer failure"),
@@ -4475,7 +4476,8 @@ def main():
             return None, staged, OSError(5, "injected source failure"), {
                 "writers_nocache": True, "writers_flush": True}
         return real_copy_one40(source_file, entry, dest_specs, hash_formats, progress,
-                               source_fd=source_fd, src_rel=src_rel, staged_out=staged_out)
+                               source_fd=source_fd, src_rel=src_rel, staged_out=staged_out,
+                               write_watch=write_watch)
     try:
         engine._copy_one = _fail_camera_writer40
         os.chdir(base)
@@ -5911,6 +5913,25 @@ except OSError:
     check("corrupt BRAW report states thumbnail unavailable",
           "thumbnail unavailable" in doc78
           and not media78["CLIPS/CORRUPT.braw"]["thumbs"])
+
+    # A direct launch of the embedded engine has no agreement from the app.
+    resources = os.path.join(base, "Example.app", "Contents", "Resources")
+    terms = os.path.join(resources, "legal", "cameras", "CAMERA_COMPONENT_TERMS.txt")
+    os.makedirs(os.path.dirname(terms))
+    module = os.path.join(resources, "engine", "dumptruck", "media.py")
+    with patch.object(media, "__file__", module), patch.dict(os.environ):
+        os.environ["DUMPTRUCK_CAMERA_HELPERS"] = "1"
+        os.environ["DUMPTRUCK_CAMERA_TERMS_SHA256"] = hashlib.sha256(b"test terms").hexdigest()
+        check("missing component terms disable bundled helpers", not media.camera_helpers_enabled())
+        with open(terms, "wb") as f:
+            f.write(b"test terms")
+        check("a matching answer enables bundled helpers", media.camera_helpers_enabled())
+        os.environ["DUMPTRUCK_CAMERA_HELPERS"] = "0"
+        check("explicit disable wins over an earlier answer", not media.camera_helpers_enabled())
+        os.environ.pop("DUMPTRUCK_CAMERA_HELPERS")
+        with open(terms, "wb") as f:
+            f.write(b"updated terms")
+        check("changed component terms disable bundled helpers", not media.camera_helpers_enabled())
 
     # K237: thumbnails off still reads BRAW format, TC and duration.
     fake237 = os.path.join(base, "fake-braw-probe")

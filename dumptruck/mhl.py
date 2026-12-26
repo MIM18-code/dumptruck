@@ -313,7 +313,7 @@ class _ChainLock:
 # ---------------------------------------------------------------------------
 # Generations / chain primitives (fd-native; thin path wrappers for tooling)
 
-def _generations_fd(mhl_fd):
+def _generations_fd(mhl_fd, *, identities=None):
     if mhl_fd is None:
         return []
     gens = []
@@ -336,6 +336,8 @@ def _generations_fd(mhl_fd):
                 continue  # a claimed-but-never-written slot is not a generation
         except OSError:
             continue
+        if identities is not None:
+            identities[name] = hasher.file_identity(lst)
         gens.append((int(m.group(1)), name))
     gens = sorted(gens)
     if len(gens) > MAX_GENERATIONS:
@@ -343,6 +345,44 @@ def _generations_fd(mhl_fd):
             f"ascmhl/ contains {len(gens)} generations; safety limit is "
             f"{MAX_GENERATIONS}")
     return gens
+
+
+def _with_checksum(fd, name, identity):
+    # A timestamp-preserving edit can leave even ctime unchanged on a card.
+    digest, signature = _c4_pinned(name, dir_fd=fd)
+    _, inode, size, mtime, ctime = identity
+    if signature != (size, mtime, ctime, inode):
+        raise OSError(f"{name} changed while checking its contents")
+    return (*identity, digest)
+
+
+def manifest_identity(fd, name):
+    identity = hasher.file_identity_at(fd, name)
+    return _with_checksum(fd, name, identity) if macio.needs_write_watch(fd) else identity
+
+
+def _history_files(mhl_fd):
+    """Pin the chain and generation files as well as the directory holding them."""
+    files = {}
+    _generations_fd(mhl_fd, identities=files)
+    st = os.lstat(_CHAIN_NAME, dir_fd=mhl_fd)
+    if not stat_mod.S_ISREG(st.st_mode):
+        raise RuntimeError("The checksum chain is not a regular file")
+    files[_CHAIN_NAME] = hasher.file_identity(st)
+    if macio.needs_write_watch(mhl_fd):
+        for name, identity in files.items():
+            files[name] = _with_checksum(mhl_fd, name, identity)
+    return files
+
+
+def history_matches(root_fd, files):
+    """Detect changes during a long media read without reparsing all the XML."""
+    try:
+        with _mhl_ctx(None, root_fd) as (_, mhl_fd):
+            return (mhl_fd is not None and files == _history_files(mhl_fd)
+                    and _mhl_still_bound(root_fd, mhl_fd))
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def _generations(mhl_dir):
@@ -519,7 +559,7 @@ class _AtDestination:
 
 
 def write_ascmhl_bound(card_root, file_results, action="original", author=None,
-                       warnings=None, root_fd=None):
+                       warnings=None, root_fd=None, *, snapshot=None):
     """Append one ASC MHL generation describing THIS card folder; update the
     chain. Only files with a recordable status at this destination (or with no
     per-destination status recorded, e.g. direct engine results) are included.
@@ -622,6 +662,10 @@ def write_ascmhl_bound(card_root, file_results, action="original", author=None,
             try:
                 _write_generation_locked(mhl_fd, fname, now, recordable,
                                          author, chain_c4s)
+                if snapshot is not None:
+                    snapshot.update(_history_files(mhl_fd))
+                    if fname not in snapshot:
+                        raise RuntimeError("The new checksum record disappeared while being saved")
                 if not _mhl_still_bound(_rfd, mhl_fd):
                     raise RuntimeError(
                         f"{ASCMHL_DIR}/ was renamed or replaced while writing checksums. "
@@ -719,6 +763,8 @@ def _update_chain_locked(mhl_fd, new_generation, precomputed=None):
 
     ET.register_namespace("", ASCMHL_CHAIN_NS)
     root = ET.Element(f"{{{ASCMHL_CHAIN_NS}}}ascmhldirectory")
+    if precomputed and macio.needs_write_watch(mhl_fd):
+        precomputed = None  # Size, inode and timestamps cannot prove unchanged bytes.
     for seq, name in generations:
         # Reuse the C4 verify_chain computed moments ago under the same lock
         # hold — but ONLY if the manifest's stat signature is unchanged. The
@@ -862,7 +908,7 @@ def _read_lock(mhl_fd):
         os.close(lock)
 
 
-def load_validated_history_bound(card_root, root_fd=None):
+def load_validated_history_bound(card_root, root_fd=None, *, snapshot=None):
     """load_validated_history plus the validated ascmhl/ directory's identity.
     Taken separately, a concurrent writer can publish a generation between the
     validation and the read — handing the reader a merged history containing
@@ -879,6 +925,8 @@ def load_validated_history_bound(card_root, root_fd=None):
                 return ([f"no {ASCMHL_DIR}/ generations found"], {}, None)
             with _read_lock(mhl_fd) as locked:
                 before = None if locked else _read_chain_fd(mhl_fd)
+                if snapshot is not None:
+                    snapshot.update(_history_files(mhl_fd))
                 problems = _verify_chain_fd(mhl_fd)
                 if problems:
                     return (problems, {}, None)

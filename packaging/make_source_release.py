@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Export the reviewed public files without private assets or Git history."""
+import argparse
 import gzip
 import hashlib
 import io
@@ -51,7 +52,34 @@ def check_complete(root, names):
         raise ValueError("Listed files not committed to git: " + ', '.join(untracked))
 
 
+def stage_engine(destination, root=ROOT, file_list=FILE_LIST):
+    """Both disk images must contain exactly the engine in the public sources.
+
+    This also runs in an extracted source release, where there is no .git.
+    """
+    expected = {name for name in file_list.read_text().splitlines()
+                if name.startswith("dumptruck/") and name.endswith(".py")}
+    package = root / "dumptruck"
+    actual = {path.relative_to(root).as_posix() for path in package.glob("*.py")}
+    if not expected or expected != actual:
+        raise ValueError("Engine differs from public-source-files.txt: "
+                         + ", ".join(sorted(expected ^ actual)))
+    paths = [root / name for name in sorted(expected)]
+    if package.is_symlink() or any(p.is_symlink() or not p.is_file() for p in paths):
+        raise ValueError("Engine sources must be regular files in dumptruck/")
+    destination.mkdir()
+    for path in paths:
+        (destination / path.name).write_bytes(path.read_bytes())
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage-engine", type=Path, metavar="DIR",
+                        help="copy only reviewed engine modules into a new bundle directory")
+    args = parser.parse_args()
+    if args.stage_engine:
+        stage_engine(args.stage_engine)
+        return
     files = collect()
     names = {name for name, _, _ in files}
     check_complete(ROOT, names)

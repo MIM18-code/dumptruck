@@ -24,7 +24,7 @@ import threading
 import time
 import unicodedata
 
-from . import engine, hasher, macio, receipts
+from . import engine, hasher, macio, mhl, receipts
 from .ignore import is_junk
 from .maintenance import emit
 
@@ -108,17 +108,18 @@ def _check_inventory(source, planned):
         raise Refused(f"Files on the card changed size since the offload: {_some(resized)}.")
     if skipped:
         raise Refused(f"The card has items that cannot be copied: {skipped[0]}.")
-    return {p: (e.size, e.mtime_ns) for p, e in found.items()}
+    return {p: e.identity for p, e in found.items()}
 
 
-def _camera_history(folder):
+def _camera_history(folder, result, *, source=False):
     """The camera's own checksum records in `folder`, or None without any."""
     if not os.path.lexists(folder):
         return None
     if os.path.islink(folder) or not os.path.isdir(folder):
         raise Refused(f"{folder} is not a folder.")
     files, dirs = engine._camera_history_inventory(
-        folder, hash_fn=lambda rel: engine._cold_hash(os.path.join(folder, rel)))
+        folder, hash_fn=lambda rel: engine._cold_hash(os.path.join(folder, rel), result,
+                                                     source=source))
 
     # Opening the folder in Finder leaves files that are no part of the records.
     def ours(rel):
@@ -127,15 +128,29 @@ def _camera_history(folder):
             sorted(rel for rel in dirs if ours(rel)))
 
 
-def _check_camera_history(source, copies, planned):
+def _check_camera_history(source, copies, planned, result):
     if any(p.casefold().startswith(engine.CAMERA_MHL_QUARANTINE + "/") for p in planned):
         raise Refused("This roll has checksum records from an earlier transfer.")
-    card = _camera_history(os.path.join(source, engine.ASCMHL_DIRNAME))
+    card = _camera_history(os.path.join(source, engine.ASCMHL_DIRNAME), result, source=True)
     for root in copies:
-        if _camera_history(os.path.join(root, engine.CAMERA_MHL_QUARANTINE)) != card:
+        if _camera_history(os.path.join(root, engine.CAMERA_MHL_QUARANTINE), result) != card:
             raise Refused("The camera's own checksum records on the card do not match the ones "
                           f"saved in {root}.")
     return card
+
+
+def _copy_history(root, fd, names, planned):
+    """Each backup still needs its own valid record of the offload."""
+    files = {}
+    problems, history, directory = mhl.load_validated_history_bound(root, root_fd=fd, snapshot=files)
+    if problems:
+        raise Refused(f"Cannot confirm the checksum history at {root}: {problems[0]}")
+    for path, name in names.items():
+        recorded = history.get(name)
+        if (not recorded or recorded["size"] != planned[path]["size"]
+                or recorded["hashes"].get("xxh64") != planned[path]["hashes"]["xxh64"]):
+            raise Refused(f"The checksum history for {name} in {root} does not match this offload.")
+    return engine._SealBinding(directory, files, None)
 
 
 def _groups(source, copies, result):
@@ -156,21 +171,15 @@ def _groups(source, copies, result):
     return [roots for _, roots in groups]
 
 
-def _setup_read(fd):
-    """Read from the drive, not from what another app left in memory. A share
-    may not allow that, and its server has a memory of its own anyway."""
-    volume = macio.describe_volume(fd)
-    return macio.setup_fresh_fd(fd) or (volume is not None and not volume[2] and macio.setup_verify_fd(fd))
-
-
 class _Reader:
     """Reads every folder in full, one thread per physical disk."""
 
-    def __init__(self, source, copies, planned, fds, pins, notify):
+    def __init__(self, source, copies, planned, fds, pins, notify, write_watch):
         self.source, self.copies, self.planned = source, copies, planned
+        self.write_watch = write_watch
         self.fds, self.pins, self.notify = fds, pins, notify
         self.identities = {root: {} for root in fds}
-        self.cache_bypassed = True
+        self.source_cold = self.copies_cold = True
         self.problem = None
         self.total = len(fds) * sum(item["size"] for item in planned.values())
         self._done = 0
@@ -192,12 +201,18 @@ class _Reader:
 
     def _read(self, root):
         names = self.copies.get(root)
+        source = root == self.source
+
+        def setup(fd):
+            self.write_watch.track(fd, source=source)
+            return macio.setup_source_fd(fd) if source else macio.setup_copy_read_fd(fd)
+
         for path, item in self.planned.items():
             name = names[path] if names else path
             where = "the card" if root == self.source else root
             try:
                 hashes, cold, identity = hasher.hash_file_at(
-                    self.fds[root], name, ["xxh64"], fd_setup=_setup_read,
+                    self.fds[root], name, ["xxh64"], fd_setup=setup,
                     with_identity=True, progress=self._tick)
             except FileNotFoundError as exc:
                 raise Refused(f"{name} is missing from {where}.",
@@ -206,7 +221,10 @@ class _Reader:
             except OSError as exc:
                 raise Refused(f"{name} could not be read from {where}: {exc.strerror or exc}.") from exc
             if macio.IS_MACOS and not cold:
-                self.cache_bypassed = False
+                if root == self.source:
+                    self.source_cold = False
+                else:
+                    self.copies_cold = False
             # Another drive mounted inside the folder would be counted as this one.
             if identity[0] != self.pins[root][0]:
                 raise Refused(f"{name} in {where} is on a different drive.")
@@ -304,8 +322,11 @@ def review(run, label, source, notify=emit):
 
         result.source_identity = pins[source]
         result.whole_volume = engine._is_volume_root(fds[source], source, pins[source])
+        result.write_watch = stack.enter_context(macio.WriteWatch())
+        for fd in fds.values():
+            result.write_watch.include(fd)
         inventory = _check_inventory(source, planned)
-        history = _check_camera_history(source, copies, planned)
+        history = _check_camera_history(source, copies, planned, result)
         engine._snapshot_source_stores(result, source, fds[source], pins[source])
         shares = engine._snapshot_destination_stores(
             result, list(copies), {r: fds[r] for r in copies}, {r: pins[r] for r in copies})
@@ -325,14 +346,16 @@ def review(run, label, source, notify=emit):
         # This grants nothing: the answer that counts is taken after the reads.
         _attest(result)
 
-        reader = _Reader(source, copies, planned, fds, pins, notify)
+        seals = {root: _copy_history(root, fds[root], names, planned)
+                 for root, names in copies.items()}
+        reader = _Reader(source, copies, planned, fds, pins, notify, result.write_watch)
         notify("progress", done=0, total=reader.total)
         reader.run(_groups(source, copies, result))
         notify("progress", done=reader.total, total=reader.total)
 
         # Last, prove nothing moved while the slower drives were being read.
         if _check_inventory(source, planned) != inventory \
-                or _check_camera_history(source, copies, planned) != history:
+                or _check_camera_history(source, copies, planned, result) != history:
             raise Refused("The card changed during the check. Check it again.")
         for root in (source, *copies):
             if not _still_the_same(root, copies.get(root), fds[root], pins[root],
@@ -340,11 +363,16 @@ def review(run, label, source, notify=emit):
                 where = "The card" if root == source else root
                 raise Refused(f"{where} changed or disconnected during the check. "
                               "Check the connection and run the check again.")
+            if root in seals and not seals[root].intact(fds[root]):
+                raise Refused(f"The checksum history changed at {root}. Check it again.")
         for root in watch.finish({r: fds[r] for r in copies}):
             result.counted_shares.discard(root)
             result.revoked_shares.add(root)
 
-        result.io_verify_nocache_all = reader.cache_bypassed
+        result.io_source_nocache_all &= reader.source_cold
+        result.io_verify_nocache_all &= reader.copies_cold
+        if issue := result.write_watch.issue():
+            raise Refused(issue)
         proof = _attest(result)
         # Nothing was written now. What the offload said about its writes stands.
         for field in ("write_fd_nocache", "full_flush_before_close", "source_read_count"):

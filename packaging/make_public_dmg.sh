@@ -7,6 +7,18 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO="$PWD"
+unset DUMPTRUCK_ENGINE_ROOT PYTHONHOME PYTHONPATH
+if [ "${DUMPTRUCK_ARRI_TEST:-0}" = 1 ] && [ "${DUMPTRUCK_ARRI_APPROVED:-0}" = 1 ]; then
+    echo "Choose either the ARRI review build or the approved build." >&2
+    exit 1
+fi
+if { [ "${DUMPTRUCK_ARRI_TEST:-0}" = 1 ] || [ "${DUMPTRUCK_ARRI_APPROVED:-0}" = 1 ]; } \
+        && [ "${DUMPTRUCK_CAMERA_HELPERS:-0}" != 1 ]; then
+    echo "An ARRI build requires DUMPTRUCK_CAMERA_HELPERS=1." >&2
+    exit 1
+fi
+source packaging/release_signing.sh
+pick_signing_identity
 VERSION="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' dumptruck/__init__.py)"
 [ -n "$VERSION" ] || { echo "Cannot determine app version" >&2; exit 1; }
 RUNTIME="${DUMPTRUCK_RUNTIME:-}"
@@ -29,8 +41,7 @@ ENGINE="$APP/Contents/Resources/engine"
 cp -R "$RUNTIME" "$ENGINE"
 # The manifest describes pre-signing inputs, not final code-signed bytes.
 mv "$ENGINE/MANIFEST.json" "$ENGINE/legal/BUILD_INPUT_MANIFEST.json"
-mkdir "$ENGINE/dumptruck"
-cp dumptruck/*.py "$ENGINE/dumptruck/"
+python3 packaging/make_source_release.py --stage-engine "$ENGINE/dumptruck"
 cp DumptruckApp/.build/release/prores-check "$ENGINE/.venv/bin/prores-check"
 # The ARRI runtime joins the public candidate only after ARRI approves the
 # Licensed Product (Partner Program agreement, section 3.3). Before that,
@@ -54,8 +65,6 @@ if [ "${DUMPTRUCK_CAMERA_HELPERS:-0}" = "1" ]; then
     cp legal/CAMERA_COMPONENT_TERMS.txt "$STAGE/Camera component terms.txt"
 fi
 cp LICENSE "$STAGE/Apache License.txt"
-source packaging/release_signing.sh
-pick_signing_identity
 ( cd "$ENGINE" && ./.venv/bin/python -m dumptruck.cli --version )
 # Sign only our executables and the open runtime. Preserve vendor library
 # bytes and signatures; RED requires its runtime in original form. ARRI's

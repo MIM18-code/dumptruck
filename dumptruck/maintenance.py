@@ -3,6 +3,7 @@
 import argparse
 from contextlib import ExitStack, contextmanager
 import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -20,13 +21,20 @@ def emit(event, **fields):
     print(json.dumps(dict(event=event, **fields), allow_nan=False), flush=True)
 
 
+def _system_path(path):
+    """Expand only the two system aliases Foundation shortens in file URLs."""
+    path = os.path.abspath(path)
+    if sys.platform == "darwin":
+        for alias in ("/var", "/tmp"):
+            if (path == alias or path.startswith(alias + "/")) and os.path.realpath(alias) == "/private" + alias:
+                return "/private" + path
+    return path
+
+
 @contextmanager
 def directory(path):
     # Anchor every component, including the parent of a roll being repaired.
-    path = os.path.abspath(path)
-    # Foundation shortens /private/var to /var in file URLs.
-    if sys.platform == "darwin" and path.startswith("/var/") and os.path.realpath("/var") == "/private/var":
-        path = "/private" + path
+    path = _system_path(path)
     fd = engine._open_dir_nofollow("/")
     try:
         for name in path.split("/"):
@@ -43,6 +51,16 @@ def directory(path):
 def _bound(folder, fd):
     if not os.path.samestat(os.lstat(folder), os.fstat(fd)):
         raise RuntimeError(f"Folder was replaced or disconnected: {folder}")
+
+
+def _repair_unavailable(fd):
+    # Apple's FAT drivers lack both RENAME_SWAP and RENAME_EXCL. Even a
+    # missing file can reappear before an ordinary rename overwrites it.
+    volume = macio.describe_volume(fd)
+    if volume and volume[1].lower() in macio.FAT_FILESYSTEMS:
+        return ("This drive cannot safely replace files in place. Keep the damaged roll "
+                "and make a fresh copy in a new folder from a verified backup.")
+    return None
 
 
 def _discover(root, fd):
@@ -98,6 +116,7 @@ def audit(root, notify=emit):
             notify("progress", path=folder, index=number, total=len(rolls))
             _bound(root, fd)
             confirmation = None
+            unavailable = None
             try:
                 with directory(folder) as roll:
                     if (os.fstat(roll).st_dev, os.fstat(roll).st_ino) != pin:
@@ -106,13 +125,16 @@ def audit(root, notify=emit):
                     result, status = cli.verify_folder(folder, expected_pin=pin, repairs=changes)
                     if changes and not any(result[k + "_count"] for k in
                                            ("chain_problems", "unverifiable", "new")):
-                        confirmation = repair_token(pin, _records(folder, roll), changes)
+                        unavailable = _repair_unavailable(roll)
+                        if not unavailable:
+                            confirmation = repair_token(pin, _records(folder, roll), changes)
                     _bound(folder, roll)
             except (OSError, RuntimeError, ValueError) as exc:
                 confirmation = None
                 result, status = cli._verify_done(unverifiable=[str(exc)]), 1
             failed += int(bool(status))
-            notify("roll", path=folder, summary=result, confirmation=confirmation)
+            notify("roll", path=folder, summary=result, confirmation=confirmation,
+                   repair_unavailable=unavailable)
         _bound(root, fd)
         final, skipped = _discover(root, fd)
         if final != rolls:
@@ -168,11 +190,50 @@ def _stage(donor, rel, staging, record):
                 raise OSError(error, os.strerror(error), rel)
         if hasher.file_identity_at(donor, rel) != hasher.file_identity(info):
             raise RuntimeError(f"The donor changed during repair: {rel}")
-        hashes, _, identity = hasher.hash_file_at(
-            staging, rel, record["hashes"], fd_setup=macio.setup_verify_fd, with_identity=True)
+        hashes, cold, identity = hasher.hash_file_at(
+            staging, rel, record["hashes"], fd_setup=macio.setup_copy_read_fd, with_identity=True)
+        if macio.IS_MACOS and not cold:
+            raise RuntimeError(f"Could not read the replacement directly from the drive for {rel}")
         if identity[2] != record["size"] or hashes != record["hashes"]:
             raise RuntimeError(f"Replacement failed the original checksum for {rel}")
         return identity
+
+
+def _move_exclusive(src, old, dst, new):
+    if engine._libc.renameatx_np(src, os.fsencode(old), dst, os.fsencode(new),
+                                engine._RENAME_EXCL) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), new)
+
+
+def _restore_without_swap(src, dst, leaf, rel, original, staged):
+    """HFS+ permits exclusive moves but not a two-file swap.
+
+    Leave the original at its relative path in the recovery folder and
+    never use an overwriting rename, even when rolling back a failed move.
+    """
+    ready = f"Verified replacement {uuid4().hex}"
+    _move_exclusive(src, leaf, src, ready)
+    # A rename changes ctime. The replacement's other markers must match.
+    if (hasher.file_identity(os.lstat(ready, dir_fd=src))[:4] != staged[:4]
+            or hasher.file_identity(os.lstat(leaf, dir_fd=dst)) != original):
+        raise RuntimeError(f"Files changed while preparing the repair: {rel}")
+    _move_exclusive(dst, leaf, src, leaf)
+    try:
+        os.fsync(src)
+        if hasher.file_identity(os.lstat(leaf, dir_fd=src))[:4] != original[:4]:
+            raise RuntimeError(f"File changed during repair: {rel}")
+        _move_exclusive(src, ready, dst, leaf)
+    except BaseException:
+        try:
+            if hasher.file_identity(os.lstat(leaf, dir_fd=src))[:4] != original[:4]:
+                raise RuntimeError(f"Check the recovered original before restoring {rel}.")
+            _move_exclusive(src, leaf, dst, leaf)
+            os.fsync(dst)
+        except OSError as rollback:
+            raise RuntimeError(f"Could not finish repairing {rel}. Check the roll and the "
+                               "Recovered originals folder before using either.") from rollback
+        raise
 
 
 def _restore(roll, staging, rel, original, staged):
@@ -186,14 +247,17 @@ def _restore(roll, staging, rel, original, staged):
             raise RuntimeError(f"Staged file changed before repair: {rel}")
         # RENAME_SWAP leaves the displaced bytes at the staged path in the
         # sibling recovery folder. RENAME_EXCL cannot clobber a late arrival.
-        if original is not None:
+        if original is None:
+            _move_exclusive(src, leaf, dst, leaf)
+        else:
             if hasher.file_identity(os.lstat(leaf, dir_fd=dst)) != original:
                 raise RuntimeError(f"File changed since verification: {rel}")
-        mode = 0x2 if original is not None else engine._RENAME_EXCL
-        name = os.fsencode(leaf)
-        if engine._libc.renameatx_np(src, name, dst, name, mode) != 0:
-            err = ctypes.get_errno()
-            raise OSError(err, f"Atomic repair unavailable: {os.strerror(err)}", rel)
+            name = os.fsencode(leaf)
+            if engine._libc.renameatx_np(src, name, dst, name, 0x2) != 0:  # RENAME_SWAP
+                err = ctypes.get_errno()
+                if err not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                    raise OSError(err, os.strerror(err), rel)
+                _restore_without_swap(src, dst, leaf, rel, original, staged)
         os.fsync(dst)
         os.fsync(src)
 
@@ -222,12 +286,17 @@ def repair(folder, donor, notify=emit, *, confirmed):
     """Preserve every displaced file. No deletion or new checksum generation."""
     if engine._libc is None:
         raise RuntimeError("Atomic recovery requires macOS.")
+    # The app binds every roll event to the exact paths it requested. Expand
+    # the aliases only for containment and the no-follow directory walk.
     folder, donor = map(os.path.abspath, (folder, donor))
-    if os.path.commonpath([folder, donor]) in (folder, donor):
+    physical = (_system_path(folder), _system_path(donor))
+    if os.path.commonpath(physical) in physical:
         raise RuntimeError("Choose a separate backup of the same roll.")
     parent = _recovery_parent(folder)
     with ExitStack() as stack:
         roll, good, base = [stack.enter_context(directory(p)) for p in (folder, donor, parent)]
+        if problem := _repair_unavailable(roll):
+            raise RuntimeError(problem)
         original = os.fstat(roll)
         pin = (original.st_dev, original.st_ino)
         if original.st_dev != os.fstat(base).st_dev:

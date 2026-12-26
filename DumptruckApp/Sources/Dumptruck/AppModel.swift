@@ -147,16 +147,19 @@ enum EngineRootResolver {
     /// their terms (CameraComponentTerms).
     static func processEnvironment(root: String,
                                    base: [String: String] = ProcessInfo.processInfo.environment,
-                                   cameraHelpersAllowed: Bool? = nil)
+                                   defaults: UserDefaults = .standard)
         -> [String: String] {
         var environment = base
         let engineBin = URL(fileURLWithPath: root)
             .appendingPathComponent(".venv/bin", isDirectory: true).path
         let oldPath = environment["PATH"] ?? ""
         environment["PATH"] = oldPath.isEmpty ? engineBin : "\(engineBin):\(oldPath)"
-        let allowed = cameraHelpersAllowed
-            ?? CameraComponentTerms.helpersAllowed(CameraComponentTerms.status(engineRoot: root))
-        if !allowed { environment["DUMPTRUCK_CAMERA_HELPERS"] = "0" }
+        let status = CameraComponentTerms.status(engineRoot: root, defaults: defaults)
+        // Never inherit another launch's answer. The embedded engine checks
+        // the digest again against its own terms before invoking a helper.
+        environment["DUMPTRUCK_CAMERA_TERMS_SHA256"] = status == .accepted
+            ? defaults.string(forKey: CameraComponentTerms.acceptedKey) : nil
+        if !CameraComponentTerms.helpersAllowed(status) { environment["DUMPTRUCK_CAMERA_HELPERS"] = "0" }
         return environment
     }
 
@@ -714,6 +717,9 @@ final class AppModel: ObservableObject {
     /// check found damage (Codex desktop QA 2026-09-15, DT-QA-04).
     func recordLaterVerification(folder: String, summary: ExistingVerificationSummary,
                                  date: Date = Date(), runID: UUID? = nil) {
+        // Whole-drive audits and repairs also feed this journal, without
+        // going through the single-folder verification evaluator.
+        guard !summary.isClean || summary.hasVerifiedReads else { return }
         let target = URL(fileURLWithPath: folder).standardizedFileURL.path
         let targetID = Self.fileID(target)
         func result(for lane: String) -> LaterVerification {
@@ -5465,6 +5471,13 @@ final class AppModel: ObservableObject {
         return false
     }
 
+    // JSONSerialization bridges 0 and 1 to Bool. They are not proof that
+    // the engine actually reported a Boolean verdict.
+    private static func eventBool(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+        return number.boolValue
+    }
+
     /// Returns false when a safety-bearing event is missing required fields —
     /// the caller must treat that as a protocol violation and fail closed.
     static func apply(event obj: [String: Any], to job: Job) -> Bool {
@@ -5651,36 +5664,41 @@ final class AppModel: ObservableObject {
                 }
             }
         case "attestation":
-            // Strict v3 decode: the verdict and its reasons must BOTH be
-            // present and must agree (the engine guarantees safe iff no
-            // blockers) — a contradiction means a skewed/faulty engine, and
-            // silently defaulting either field could overstate safety
-            // (round-15 PR review finding 2).
-            guard let safe = obj["safe_to_wipe_source"] as? Bool,
-                  // An older engine can report SAFE for a folder. Only
-                  // accept a clearance claim with explicit whole-card scope.
-                  !safe || obj["source_scope"] as? String == "whole_volume",
-                  let blockers = obj["safe_to_wipe_blockers"] as? [String],
-                  job.acceptAttestation(safe: safe, blockers: blockers) else {
-                return false
+            // An older engine override can report whole-card clearance
+            // without proving that its source read bypassed the Mac's cache
+            // or that the backups are separate from the source disk.
+            guard let safe = eventBool(obj["safe_to_wipe_source"]),
+                  let blockers = obj["safe_to_wipe_blockers"] as? [String] else { return false }
+            let eligible = eventBool(obj["eligible_for_approval"]) == true
+            let devices = obj["distinct_physical_devices"] as? Int ?? 0
+            let scope = (obj["source_scope"] as? String).flatMap(TransferScope.init(rawValue:))
+            if safe || eligible {
+                guard eligible, scope == .wholeCard, devices >= 2, devices <= job.destinations.count,
+                      eventBool(obj["source_disk_identified"]) == true,
+                      eventBool(obj["source_fd_nocache"]) == true,
+                      eventBool(obj["write_fd_nocache"]) == true,
+                      eventBool(obj["verify_fd_nocache"]) == true,
+                      eventBool(obj["destination_readback"]) == true else { return false }
             }
-            job.physicalDevices = obj["distinct_physical_devices"] as? Int ?? 0
-            job.transferScope = (obj["source_scope"] as? String).flatMap(TransferScope.init(rawValue:))
-            job.copiesOnSourceDisk = obj["copies_on_source_disk"] as? Int ?? 0
             if let context = job.launchPlanSnapshot?.shoot {
                 let policy = context.rules
-                let eligible = obj["eligible_for_approval"] as? Bool == true
                 guard obj["required_copies"] as? Int == policy.copies,
-                      obj["requires_qc"] as? Bool == policy.requireQC,
-                      obj["requires_editorial"] as? Bool == policy.requireEditorial,
+                      eventBool(obj["requires_qc"]) == policy.requireQC,
+                      eventBool(obj["requires_editorial"]) == policy.requireEditorial,
                       safe == (eligible && policy.approvals.isEmpty) else { return false }
                 if eligible {
-                    guard obj["source_scope"] as? String == "whole_volume",
-                          context.parentRun == nil, job.physicalDevices >= policy.copies,
+                    guard context.parentRun == nil, devices >= policy.copies,
                           Set(blockers) == Set(policy.approvals.map(\.blocker)) else { return false }
                 }
-                job.eligibleForApproval = eligible
             }
+            // Validate the entire frame before mutating the live job. A
+            // withdrawal during reporting can only remove permission.
+            guard !job.sawAttestation || !eligible,
+                  job.acceptAttestation(safe: safe, blockers: blockers) else { return false }
+            job.physicalDevices = devices
+            job.transferScope = scope
+            job.copiesOnSourceDisk = obj["copies_on_source_disk"] as? Int ?? 0
+            job.eligibleForApproval = eligible && job.launchPlanSnapshot?.shoot != nil
             job.mediaFlushConfirmed = obj["full_flush_before_close"] as? Bool
             job.sourceReadCount = obj["source_read_count"] as? Int
             job.trustedPrior = obj["files_trusted_from_prior_generations"] as? Int ?? 0
@@ -5736,9 +5754,9 @@ final class AppModel: ObservableObject {
             // terminal event missing them used to skip the pending
             // assignments and leave earlier optimistic values standing —
             // missing authority failed OPEN (round-15 PR review finding 2).
-            guard let ok = obj["ok"] as? Bool,
-                  let fv = obj["fully_verified"] as? Bool,
-                  let sw = obj["safe_to_wipe_source"] as? Bool,
+            guard let ok = eventBool(obj["ok"]),
+                  let fv = eventBool(obj["fully_verified"]),
+                  let sw = eventBool(obj["safe_to_wipe_source"]),
                   job.acceptTerminal(ok: ok, fullyVerified: fv, safeToWipe: sw) else {
                 return false
             }

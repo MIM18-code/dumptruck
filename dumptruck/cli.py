@@ -387,6 +387,11 @@ def _occupied_card_folders(destinations, label):
 
 
 def cmd_offload(args):
+    with macio.WriteWatch() as watch:
+        return _run_offload(args, watch)
+
+
+def _run_offload(args, watch):
     if args.json:
         # Handshake FIRST: the GUI refuses engines speaking a different
         # protocol major (a configurable engineRoot makes skew reachable).
@@ -573,6 +578,7 @@ def cmd_offload(args):
             project=args.project,
             shoot_day=args.shoot_day,
             original=original,
+            write_watch=watch,
         )
         result.run_id = run
         result.secondary_of = str(uuid.UUID(args.secondary_of)) if args.secondary_of else ""
@@ -610,59 +616,85 @@ def cmd_offload(args):
         print(json.dumps({"event": "attestation", **att}), flush=True)
         print(json.dumps({"event": "manifests_written", "paths": manifests}), flush=True)
 
-    # Reports run AFTER the safety state settles, against the first destination,
-    # and are strictly non-authoritative: any failure here is a warning only.
-    # The checksum receipt is written on every run; only the HTML/PDF report
-    # and its media analysis are optional (desktop QA round 6, R6-01).
-    if True:
+    def confirm_clearance(proof):
+        # Analysis and PDF rendering can take minutes. Published receipts
+        # describe the check at their timestamp. The live terminal verdict
+        # must also account for changes since then, even if reporting failed.
+        if not proof["eligible_for_approval"]:
+            return proof
         try:
-            minfo = {}
-            if not args.no_report:
-                # Probe the destination with the most good copies; ties keep the
-                # first, so a dropped first drive does not blank every clip.
-                good = ("verified", "skipped", "trusted", "size-only")
-                roots = [os.path.join(d, label) for d in result.destinations]
-                first_card_root = max(roots, key=lambda cr: sum(
-                    f.dest_status.get(cr) in good for f in result.files))
-                # Probe each clip where it sits on that destination: a file
-                # saved beside an older one of the same name is not at its card
-                # path there. The report still lists it by its card path. Only
-                # clips this run verified, matched or trusted there are probed,
-                # so a failed row never shows an older clip's picture.
-                placed = {f.dest_rel(first_card_root): f.rel_path for f in result.files
-                          if f.dest_status.get(first_card_root) in good}
-                minfo = {placed[rel]: info for rel, info in media.analyze_card(
-                    first_card_root, list(placed), thumbs=not args.no_thumbs,
-                    slate_first=args.slate_first,
-                    # Per-clip progress so a long report phase does not look
-                    # hung; the path is the card path, not the saved-beside name.
-                    event=lambda d: ev({**d, "path": placed.get(d["path"], d["path"])})).items()}
-            paths, receipts = report.write_receipts_and_report(
-                result, att, card, minfo, dataset, html=not args.no_report)
-            if not receipts:
-                raise OSError("no receipt target was writable")
-            if not args.no_report and not any(p.endswith(".html") for p in paths):
-                raise OSError("no report target was writable")
-            if args.json:
-                print(json.dumps({"event": "report_written", "paths": paths,
-                                  "receipt_paths": receipts}), flush=True)
-                for w in result.warnings:
-                    if w.startswith(("PDF report not generated", "Report folder ", "Report not written")):
-                        print(json.dumps({"event": "source_warning", "message": w}), flush=True)
-            else:
-                for p in paths:
-                    if p.endswith((".html", ".pdf")):
-                        print(f"  report: {p}")
-                for w in result.warnings:
-                    if w.startswith(("PDF report not generated", "Report folder ", "Report not written")):
-                        print(f"  WARNING: {w}", file=sys.stderr)
-        except Exception as e:  # noqa: BLE001 — report failure never affects copy state
-            if args.json:
-                print(json.dumps({"event": "report_failed", "error": str(e)}), flush=True)
-            else:
-                print(f"  WARNING: report generation failed ({e}); "
-                      "verified-copy state is unaffected.", file=sys.stderr)
+            result.clearance_check.confirm(result, ev)
+        except Exception as exc:  # no unexpected failure can leave permission standing
+            message = f"Could not finish checking the card and backups ({exc}). Keep the card."
+            result.errors.append(message)
+            ev({"event": "file_failed", "path": "(final check)", "error": message})
+        current = result.attestation()
+        if args.json and not current["eligible_for_approval"]:
+            # Protocol 3 accepts a revised attestation before the terminal
+            # event. A blocked result is never reconsidered in this run.
+            ev({"event": "attestation", **current})
+            if manifests != result.manifests:
+                ev({"event": "manifests_written", "paths": result.manifests})
+        return current
 
+    # Media metadata and previews are optional. A failed probe should not
+    # prevent delivery of the checksum receipt or its catalog entry.
+    minfo = {}
+    if not args.no_report:
+        try:
+            # Probe the destination with the most good copies; ties keep the
+            # first, so a dropped first drive does not blank every clip.
+            good = ("verified", "skipped", "trusted", "size-only")
+            roots = [os.path.join(d, label) for d in result.destinations]
+            first_card_root = max(roots, key=lambda cr: sum(
+                f.dest_status.get(cr) in good for f in result.files))
+            # Probe each clip where it sits on that destination: a file
+            # saved beside an older one of the same name is not at its card
+            # path there. The report still lists it by its card path. Only
+            # clips this run verified, matched or trusted there are probed,
+            # so a failed row never shows an older clip's picture.
+            placed = {f.dest_rel(first_card_root): f.rel_path for f in result.files
+                      if f.dest_status.get(first_card_root) in good}
+            minfo = {placed[rel]: info for rel, info in media.analyze_card(
+                first_card_root, list(placed), thumbs=not args.no_thumbs,
+                slate_first=args.slate_first,
+                # Per-clip progress so a long report phase does not look
+                # hung; the path is the card path, not the saved-beside name.
+                event=lambda d: ev({**d, "path": placed.get(d["path"], d["path"])})).items()}
+        except Exception as exc:
+            warning = f"Media analysis failed ({exc}). The receipt will include checksums without previews."
+            result.warnings.append(warning)
+            ev({"event": "source_warning", "message": warning})
+
+    att = confirm_clearance(att)
+    try:
+        paths, receipts = report.write_receipts_and_report(
+            result, att, card, minfo, dataset, html=not args.no_report)
+        if not receipts:
+            raise OSError("no receipt target was writable")
+        if args.json:
+            print(json.dumps({"event": "report_written", "paths": paths,
+                              "receipt_paths": receipts}), flush=True)
+            for w in result.warnings:
+                if w.startswith(("PDF report not generated", "Report folder ", "Report not written")):
+                    print(json.dumps({"event": "source_warning", "message": w}), flush=True)
+        else:
+            for p in paths:
+                if p.endswith((".html", ".pdf")):
+                    print(f"  report: {p}")
+            for w in result.warnings:
+                if w.startswith(("PDF report not generated", "Report folder ", "Report not written")):
+                    print(f"  WARNING: {w}", file=sys.stderr)
+        if not args.no_report and not any(p.endswith(".html") for p in paths):
+            raise OSError("The HTML report could not be saved. The checksum receipt was written.")
+    except Exception as e:  # noqa: BLE001 — report failure never affects copy state
+        if args.json:
+            print(json.dumps({"event": "report_failed", "error": str(e)}), flush=True)
+        else:
+            print(f"  WARNING: report generation failed ({e}); "
+                  "verified-copy state is unaffected.", file=sys.stderr)
+
+    att = confirm_clearance(att)
     ok = result.ok
     if args.json:
         print(json.dumps({"event": "offload_complete", "ok": ok,
@@ -671,9 +703,8 @@ def cmd_offload(args):
                           "safe_to_wipe_source": att["safe_to_wipe_source"] and ok}),
               flush=True)
     else:
-        if not args.json:
-            for m in manifests:
-                print(f"  manifest: {m}")
+        for m in result.manifests:
+            print(f"  manifest: {m}")
         if result.verify_mode == "fast":
             print("  NOTE: fast mode. DESTINATION NOT VERIFIED (size check only), and "
                   "NOTHING was written to ASC MHL manifests. Run a full offload of this "
@@ -684,6 +715,7 @@ def cmd_offload(args):
                         if trusted else "")
         print(f"Attestation: source reads={att['source_read_count']}, "
               f"destination readback={'yes' if att['destination_readback'] else 'NO'}, "
+              f"source cache bypass={'yes' if att['source_fd_nocache'] else 'unconfirmed'}, "
               f"cache-bypassed writes+verify={'yes' if att['write_fd_nocache'] and att['verify_fd_nocache'] else 'DEGRADED'}, "
               f"flushed to media={_flush_word(att)}, "
               f"codec validation=not performed{trusted_note}")
@@ -746,6 +778,11 @@ def verify_folder(folder, allow_new=False, *, expected_pin=None, repairs=None):
     root_pin = None
     history_pin = None
     root_path = os.path.abspath(card_root)
+    watch = macio.WriteWatch()
+
+    def setup_read(fd):
+        watch.track(fd)
+        return macio.setup_copy_read_fd(fd)
 
     def card_folder_hint(problems):
         # Picking the drive or a parent folder is the usual mistake: name
@@ -776,6 +813,7 @@ def verify_folder(folder, allow_new=False, *, expected_pin=None, repairs=None):
     try:
         try:
             root_path, root_fd, root_pin = _open_verify_root(card_root)
+            watch.include(root_fd)
             if expected_pin is not None and root_pin != expected_pin:
                 raise OSError("Selected roll changed since discovery")
         except (OSError, ValueError) as e:
@@ -787,8 +825,9 @@ def verify_folder(folder, allow_new=False, *, expected_pin=None, repairs=None):
         try:
             # ONE locked snapshot: chain validation and history parsing stay
             # on the same pinned root and ascmhl descriptor.
+            history_files = {}
             chain_problems, manifest, history_pin = mhl.load_validated_history_bound(
-                root_path, root_fd=root_fd)
+                root_path, root_fd=root_fd, snapshot=history_files)
             if chain_problems:
                 # Keep them as separate items: one joined string can pass
                 # the app's per-item size limit and make the result unreadable.
@@ -817,7 +856,7 @@ def verify_folder(folder, allow_new=False, *, expected_pin=None, repairs=None):
                 continue
             try:
                 got, nocache, identity_at_read = hasher.hash_file_at(
-                    root_fd, rel, [fmt], fd_setup=macio.setup_verify_fd,
+                    root_fd, rel, [fmt], fd_setup=setup_read,
                     with_identity=True)
                 hashed_count += 1
                 f_nocache_all = f_nocache_all and nocache
@@ -831,8 +870,16 @@ def verify_folder(folder, allow_new=False, *, expected_pin=None, repairs=None):
                 # after the descriptor-relative open refused them.
                 unverifiable.append(rel)
                 continue
-            if got[fmt] == info["hashes"][fmt]:
-                pending[rel] = identity_at_read
+            if identity_at_read[0] != root_pin[0]:
+                # A mount inside the roll cannot vouch for a copy on this drive.
+                unverifiable.append(rel)
+            elif got[fmt] == info["hashes"][fmt]:
+                # A clean recheck can clear a previous damage warning. Don't
+                # do that on the strength of a possibly cached local read.
+                if macio.IS_MACOS and not nocache:
+                    unverifiable.append(rel)
+                else:
+                    pending[rel] = identity_at_read
             else:
                 failed.append(rel)
                 if repairs is not None:
@@ -882,7 +929,12 @@ def verify_folder(folder, allow_new=False, *, expected_pin=None, repairs=None):
             unverifiable.append("(selected verify root was replaced during verification)")
         if not _verify_history_still_bound(root_fd, history_pin):
             unverifiable.append("(ASC MHL history directory was replaced during verification)")
+        elif not mhl.history_matches(root_fd, history_files):
+            chain_problems.append("The checksum history changed during verification. Check again.")
+        if issue := watch.issue():
+            unverifiable.append(issue)
     finally:
+        watch.close()
         if root_fd is not None:
             try:
                 os.close(root_fd)

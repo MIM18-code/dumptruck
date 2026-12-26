@@ -623,6 +623,9 @@ final class Job: ObservableObject, Identifiable {
         if blocker.hasPrefix("full flush-to-media failed") {
             return "A drive didn't confirm everything reached the disk. Keep the card, or try another drive."
         }
+        if blocker == "cache bypass failed on at least one source read" {
+            return "The Mac may have read a file from memory. Keep the card, reconnect it and offload again."
+        }
         if blocker.hasPrefix("cache bypass failed") {
             return "A drive couldn't be read back directly, so its check is weaker. Keep the card, or try another drive."
         }

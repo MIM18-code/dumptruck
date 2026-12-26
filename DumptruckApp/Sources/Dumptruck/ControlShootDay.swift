@@ -578,6 +578,7 @@ extension AppControl {
         }
         let row = matches[0]
         guard !row.summary.isClean else { return refused("All recorded files on \(key) match. There is nothing to repair.") }
+        if let problem = row.repairUnavailable { return refused(problem) }
         guard row.confirmation != nil else {
             return refused("Fix any checksum list errors, unreadable paths or extra files, then run the check again.")
         }

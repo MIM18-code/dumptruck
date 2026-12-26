@@ -5,6 +5,7 @@ struct AuditRow: Identifiable {
     let path: String
     let summary: ExistingVerificationSummary
     let confirmation: String?
+    var repairUnavailable: String?
     var id: String { path }
 
     var details: [String] {
@@ -13,9 +14,11 @@ struct AuditRow: Identifiable {
                       ("Unrecorded", summary.newCount, summary.new),
                       ("Unreadable", summary.unverifiableCount, summary.unverifiable),
                       ("Checksum list", summary.chainProblemsCount, summary.chainProblems)]
-        return groups.flatMap { label, count, paths in
+        let issues = groups.flatMap { label, count, paths in
             paths.map { "\(label): \($0)" } + (count > paths.count ? ["\(label): \(count - paths.count) more"] : [])
         }
+        if let repairUnavailable { return [repairUnavailable] + issues }
+        return issues
     }
 }
 
@@ -73,7 +76,14 @@ final class DriveAudit: ObservableObject {
                 else { throw invalid }
                 let evidence = try ExistingVerificationProtocolParser.parseLine(
                     JSONSerialization.data(withJSONObject: summary))
-                let row = AuditRow(path: path, summary: evidence, confirmation: item["confirmation"] as? String)
+                guard !evidence.isClean || evidence.hasVerifiedReads else {
+                    throw ProductionError("Dumptruck could not confirm a direct read of \(path). "
+                                          + "Keep the card and check the drive again.")
+                }
+                let reason = item["repair_unavailable"] as? String
+                let row = AuditRow(path: path, summary: evidence,
+                                   confirmation: reason == nil ? item["confirmation"] as? String : nil,
+                                   repairUnavailable: reason)
                 model.recordLaterVerification(folder: path, summary: evidence)
                 if let i = rows.firstIndex(where: { $0.path == path }) { rows[i] = row }
                 else { rows.append(row) }

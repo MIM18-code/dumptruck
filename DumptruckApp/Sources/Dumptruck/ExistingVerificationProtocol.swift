@@ -24,6 +24,8 @@ struct ExistingVerificationSummary: Codable, Equatable, Sendable {
     let unverifiableCount: Int
     let chainProblemsCount: Int
 
+    var hasVerifiedReads: Bool { passed > 0 && fNocache }
+
     var isClean: Bool {
         failedCount == 0 && missingCount == 0 && newCount == 0
             && unverifiableCount == 0 && chainProblemsCount == 0
@@ -460,6 +462,10 @@ enum ExistingVerificationEvaluator {
             let suffix = detail.isEmpty ? "" : " \(detail)"
             return .failed(reason: "Verification exited with status \(exitStatus). "
                            + "The result is not trusted.\(suffix)", summary: summary)
+        }
+        guard summary.hasVerifiedReads else {
+            return .failed(reason: "Dumptruck could not confirm a direct read of the backup. "
+                           + "Keep the card, reconnect the drive and check it again.", summary: summary)
         }
         return .verified(summary)
     }
