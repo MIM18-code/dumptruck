@@ -143,6 +143,18 @@ enum ControlInterfaceCheck {
         require((reply["error"] as? String)?.contains("\"fast\" or \"full\"") == true && model.jobs.isEmpty,
                 "an unknown verify mode was not refused: \(reply)")
 
+        // A read-only destination is a warning on the bench, as in the rail.
+        require(control.bench(model)["warnings"] == nil, "a writable destination raised a warning")
+        let writable = model.volumes
+        model.volumes = [Volume(path: destStd, name: "LOCKED", isEjectable: true, isExternal: true, isLocal: true,
+                                isReadOnly: true, totalBytes: nil, freeBytes: nil)]
+        let warned = control.state(model)
+        require((warned["bench"] as? [String: Any])?["warnings"] as? [String] == model.destinationWarnings
+                    && model.destinationWarnings.first?.contains("is read-only, so the copy will fail there.") == true
+                    && (warned["volumes"] as? [[String: Any]])?.first?["readOnly"] as? Bool == true,
+                "a read-only destination was not reported: \(warned)")
+        model.volumes = writable
+
         // A mirrored folder typed relative to a drive: by the drive's name,
         // or inside the one staged drive. The shell's directory plays no part.
         let savedVolumes = model.volumes
@@ -237,7 +249,10 @@ enum ControlInterfaceCheck {
         twinA.destinationCheckPending = true
         require(control.job(model, twinA)["liveClearanceNote"] as? String == VerdictBadge.checkingLine,
                 "a pending result did not tell the operator to wait")
+        require(control.job(model, twinA)["clearanceChecking"] as? Bool == true, "wait could not see the copy check")
         twinA.destinationCheckPending = false
+        require(control.job(model, twinA)["clearanceChecking"] as? Bool == false, "a finished copy check still held wait")
+        require(control.job(model, twinA)["clearanceCheckAbandoned"] as? Bool == false, "a finished copy check read as dropped")
         // A copy that changed after SAFE: the words must stop saying clear (K084).
         twinA.withdrawDestinationAuthority("destination TWIN changed after verification")
         let changed = control.job(model, twinA)
@@ -296,12 +311,36 @@ enum ControlInterfaceCheck {
         kept.fullyVerified = true
         kept.wipeBlockers = ["copies span only 1 known physical device(s); 2+ required"]
         model.jobs = [kept]
+        let keptJob = control.job(model, kept)
+        require(keptJob["keepCardNote"] as? String == "Keep the card. Clearing it requires two independent backups."
+                    && keptJob["keepReasons"] as? [String] == kept.wipeBlockers.map(Job.plainWipeBlocker),
+                "a verified card lost the reason to keep it: \(keptJob)")
         let oneDrive = control.ejectRefusal(model, cardVolume, [:])
         require(oneDrive?["needs"] as? String == "confirm", "a one-drive eject did not ask for confirm")
         require((oneDrive?["error"] as? String)?.contains("keep this card and don't format it") == true,
                 "the one-drive refusal lost the sheet's words: \(String(describing: oneDrive))")
         require(control.ejectRefusal(model, cardVolume, ["confirm": true]) == nil,
                 "confirm did not clear a warning that cannot damage a copy")
+
+        // The same result, still current for the staged card, ejects on one
+        // click. The answer keeps the button's reminder.
+        let benchVolumes = model.volumes
+        model.jobs = []
+        reply = await send(["command": "stage-source", "path": card])
+        let current = Job(label: "D002", sourcePath: cardStd, destinations: [dest + "/D002"],
+                          sourceAssignmentID: model.sourceAssignmentID)
+        current.phase = .done
+        current.fullyVerified = true
+        current.wipeBlockers = kept.wipeBlockers
+        model.jobs = [current]
+        model.volumes = [Volume(path: cardStd, name: "CARD", isEjectable: true, isExternal: true,
+                                isLocal: true, totalBytes: nil, freeBytes: nil)]
+        reply = await send(["command": "eject-check", "volume": "CARD"])
+        require(reply["message"] as? String == "CARD ejects on one click. Verified to one drive only. Keep the card.",
+                "eject-check dropped the keep-the-card reminder: \(reply)")
+        model.jobs = []
+        model.volumes = benchVolumes
+        reply = await send(["command": "clear-source"])
 
         // A finished Fast-mode run: COPIED · NOT VERIFIED, nothing failed.
         // No copy is in progress, so confirm is enough, as the README says.

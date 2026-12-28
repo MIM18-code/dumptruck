@@ -450,7 +450,7 @@ final class AppModel: ObservableObject {
     /// The control a setup refusal came from, so its reason shows beside it
     /// and not only in the window banner (no silent buttons, 2026-11-19).
     enum SetupRefusalPlace: Hashable {
-        case sourcesRail, destinationsRail, presets, shelfTile(String), continueCard
+        case sourcesRail, destinationsRail, presets, shelf, shelfTile(String), continueCard
     }
     @Published var setupRefusalPlace: SetupRefusalPlace?
 
@@ -676,6 +676,7 @@ final class AppModel: ObservableObject {
         // that pinned a core at idle and starved input (Codex desktop QA
         // 2026-09-15, DT-QA-01).
         preferenceFingerprint = Self.preferenceFingerprint()
+        lastQueueMode = UserDefaults.standard.string(forKey: Pref.queueMode)
         NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.preferencesDidChange() }
@@ -775,7 +776,7 @@ final class AppModel: ObservableObject {
 
     /// Set only when macOS says banners are denied for this app.
     @Published private(set) var notificationsOff = false
-    /// The jobs behind the "All 4 cards done" strip, until dismissed or the
+    /// The jobs behind the "Last run, 4 cards" strip, until dismissed or the
     /// next job starts. The line is read from them each time, so a later
     /// damage finding changes it instead of leaving it green.
     @Published private var allDoneJobIDs: Set<UUID> = []
@@ -786,6 +787,7 @@ final class AppModel: ObservableObject {
     private var allDoneNotificationID: String?
 
     private var preferenceFingerprint = ""
+    private var lastQueueMode: String?
 
     /// One string per preference the model reads, so an equal-value write
     /// (or a write to a key the model never reads) is invisible here.
@@ -803,10 +805,17 @@ final class AppModel: ObservableObject {
         guard current != preferenceFingerprint else { return false }
         preferenceFingerprint = current
         objectWillChange.send()
+        // Turning "One transfer at a time" off lets the waiting cards go now,
+        // not when the running one happens to finish.
+        let queueMode = UserDefaults.standard.string(forKey: Pref.queueMode)
+        let wasSingle = lastQueueMode == "single"
+        lastQueueMode = queueMode
+        if wasSingle, queueMode != "single" { startNextQueued() }
         return true
     }
 
     func refreshVolumes() {
+        displayPaths.removeAll()
         let mountedBefore = volumes.map(\.path)
         let keys: [URLResourceKey] = [.volumeNameKey, .volumeIsEjectableKey, .volumeIsBrowsableKey,
                                       .volumeIsInternalKey, .volumeIsLocalKey, .volumeIsReadOnlyKey]
@@ -1252,6 +1261,7 @@ final class AppModel: ObservableObject {
               jobDestinationMonitors[job.id] == nil else { return false }
         let jobID = job.id
         job.destinationCheckPending = true
+        job.destinationCheckAbandoned = false
         guard job.filesTotal > 0, job.verifiedFileHashes.count == job.filesTotal,
               !verdictLaneRoots(job).isEmpty else {
             withdrawDestinationAuthority(job, reason: "verified file checksums are unavailable for destination monitoring")
@@ -1318,7 +1328,12 @@ final class AppModel: ObservableObject {
             // completion without a fresh clearance claim or eject action.
             notifyWithheld(job: job, speak: false)
         }
-        jobs.first(where: { $0.id == jobID })?.destinationCheckPending = false
+        if let job = jobs.first(where: { $0.id == jobID }), job.destinationCheckPending {
+            // Nobody will finish this check. `dumptruck-ctl wait` must not
+            // read the end of it as a pass.
+            job.destinationCheckAbandoned = job.destinationAuthorityWithdrawn == nil
+            job.destinationCheckPending = false
+        }
         if wasPending { settleAllDoneIfIdle() }
         guard let monitors = jobDestinationMonitors.removeValue(forKey: jobID) else { return }
         for m in monitors { m.stop() }
@@ -1989,9 +2004,31 @@ final class AppModel: ObservableObject {
     /// Symlinks are resolved: an interlock that compares unresolved text can
     /// clear a volume a job is actually writing through a link.
     func pathsOverlap(_ a: String, _ b: String) -> Bool {
-        let ra = (URL(fileURLWithPath: a).standardizedFileURL.path as NSString).resolvingSymlinksInPath
-        let rb = (URL(fileURLWithPath: b).standardizedFileURL.path as NSString).resolvingSymlinksInPath
+        let ra = resolvedPath(a), rb = resolvedPath(b)
         return ra == rb || ra.hasPrefix(rb + "/") || rb.hasPrefix(ra + "/")
+    }
+
+    private func resolvedPath(_ path: String) -> String {
+        if readingForDisplay, let known = displayPaths[path] { return known }
+        let resolved = (URL(fileURLWithPath: path).standardizedFileURL.path as NSString).resolvingSymlinksInPath
+        if readingForDisplay { displayPaths[path] = resolved }
+        return resolved
+    }
+
+    /// Paths already resolved for a rail row, kept until the drives change
+    /// (at most the 30 s volume poll). Every row walks every job, so each
+    /// progress tick used to resolve every recorded path on disk again and
+    /// the window got slower as the history grew (audit, 2026-12-28).
+    private var displayPaths: [String: String] = [:]
+    private var readingForDisplay = false
+
+    /// Runs a read that only decides what a view draws. Nothing that acts
+    /// may use it: a click resolves the paths again before it ejects.
+    func forDisplay<T>(_ read: () -> T) -> T {
+        let outer = readingForDisplay
+        readingForDisplay = true
+        defer { readingForDisplay = outer }
+        return read()
     }
 
     func chooseFolder(as role: String) {
@@ -2352,7 +2389,7 @@ final class AppModel: ObservableObject {
             }
             let what = shared.map(endpointName) ?? "this card"
             lastSetupError = "\(busy.label) is still using \(what). "
-                + "Stage Retry again when it finishes."
+                + "Try again when it finishes."
             return false
         }
         // setSource deliberately mints a new assignment and starts a fresh
@@ -3019,7 +3056,7 @@ final class AppModel: ObservableObject {
     }
 
     /// Refusals that block every launch, single card or batch.
-    private var launchBlockedReason: String? {
+    var launchBlockedReason: String? {
         if journalError != nil {
             return "Job history unavailable. Fix it before starting a transfer."
         }
@@ -3225,10 +3262,11 @@ final class AppModel: ObservableObject {
     private static func journalRelevantEvent(_ event: String?) -> Bool {
         switch event {
         case "job_started", "source_warning", "identity_ambiguous",
-             "refused_label_collision", "job_failed", "finalizing",
-             "finalizing_started", "source_reread_started", "attestation",
-             "manifests_written", "report_written", "report_failed",
-             "offload_complete":
+             "refused_label_collision", "job_failed", "source_reread_started",
+             "attestation", "manifests_written", "report_written", "report_failed":
+            // Not "finalizing" or "offload_complete": finalizeTerminal saves
+            // the settled job moments later, and each save is an fsync on
+            // the main thread.
             return true
         default:
             return false
@@ -4137,7 +4175,10 @@ final class AppModel: ObservableObject {
         let running = jobs.filter { $0.isRunning }
         if !running.isEmpty {
             dockProgressView.frame = NSRect(origin: .zero, size: tile.size)
-            dockProgressView.advance(progress: dockProgress(for: running))
+            // Paused work holds still here too.
+            if running.contains(where: { !$0.isPaused }) {
+                dockProgressView.advance(progress: dockProgress(for: running))
+            }
             tile.contentView = dockProgressView
             // Queued jobs are not "working" — badge only active transfers
             // (Kimi F6/F7: one surface, one meaning). An older outstanding
@@ -4301,6 +4342,17 @@ final class AppModel: ObservableObject {
         let busyLanes = busyJobs.flatMap { job in
             verdictLaneRoots(job).map { (job: job, keys: BatchCardNaming.pathKeys($0, resolve: resolve)) }
         }
+        // Folders this same card wrote since it was staged. The card was
+        // read before its first copy put it on record, so `datasetID` is nil
+        // and its own folder looked like another card's: a second Start made
+        // a whole second copy in C001_2 (audit, 2026-12-28).
+        let ownLanes = LooseSourceStaging.isStagedSet(src) ? [] : jobs
+            // The engine records the folder just before it attests. A run
+            // stopped earlier left files with no owner on record, and the
+            // engine would refuse that folder.
+            .filter { !$0.isRunning && $0.sawAttestation && $0.sourcePath == src
+                && $0.verdictIsFresh(for: sourceAssignmentID) }
+            .flatMap(verdictLaneRoots)
         for attempt in 1...BatchCardNaming.maxSuffix {
             let candidate = BatchCardNaming.numbered(base, attempt)
             switch buildPlan(src: src, rawRoots: rawRoots, cardLabel: candidate, fast: fast) {
@@ -4324,8 +4376,9 @@ final class AppModel: ObservableObject {
                     let keys = BatchCardNaming.pathKeys(lane, resolve: resolve)
                     return busy.contains(BatchCardNaming.labelKey(lane))
                         || busyLanes.contains { BatchCardNaming.isInside($0.keys, keys) }
-                        || CardFolderClaims.isTaken(lane: lane, label: candidate,
-                                                    datasetID: datasetID, registry: registry)
+                        || (!(ownLanes.contains(lane) && CardFolderClaims.claims(on: lane, registry: registry) == 1)
+                            && CardFolderClaims.isTaken(lane: lane, label: candidate,
+                                                        datasetID: datasetID, registry: registry))
                 }
                 if !taken { return .success((plan, candidate)) }
             }
@@ -4666,6 +4719,22 @@ final class AppModel: ObservableObject {
     var stagedSourceAlreadyRan: Bool {
         guard let src = sourcePath, let session = sourceAssignmentID else { return false }
         return jobs.contains { $0.sourcePath == src && $0.verdictIsFresh(for: session) }
+    }
+
+    /// The staged card's name when its newest copy is verified to every
+    /// destination on the bench, so Start has nothing new to copy. Start
+    /// stays clickable: it re-checks the card and copies anything added.
+    var stagedCardAlreadyCopied: String? {
+        guard !startRunsBatch, stagedRetryPlan == nil, startBlockedReason == nil,
+              let src = sourcePath, let session = sourceAssignmentID,
+              let latest = runsNewestFirst({
+                  $0.sourcePath == src && $0.verdictIsFresh(for: session)
+              }).first,
+              !latest.isRunning, latest.fullyVerified, !latest.hasCustodyFailure,
+              latest.destinationAuthorityWithdrawn == nil, latest.label == label else { return nil }
+        let copied = Set(latest.destinations)
+        guard effectiveDestinations(destinationPaths, forSource: src).allSatisfy(copied.contains) else { return nil }
+        return latest.label
     }
 
     /// A retry cannot double as an ordinary batch card. Check before
@@ -6510,8 +6579,10 @@ final class AppModel: ObservableObject {
     /// is canEject, because ejectHold returns nil only when canEject is true.
     /// Every rail row renders this, and each walk resolves symlinks per job.
     func ejectState(_ volume: Volume) -> (hold: EjectHold?, oneClick: Bool) {
-        let hold = ejectHold(volume)
-        return (hold, hold == nil || ejectIsHarmless(given: hold))
+        forDisplay {
+            let hold = ejectHold(volume)
+            return (hold, hold == nil || ejectIsHarmless(given: hold))
+        }
     }
 
     /// A queued request carries only the approval it received. Automatic
@@ -7059,5 +7130,23 @@ extension AppModel {
         objectWillChange.send()
         updateDockTile()
         return job.destinationAuthorityWithdrawn
+    }
+}
+
+extension AppModel {
+    /// What the destinations rail and `dumptruck-ctl` both say about the
+    /// staged destinations. Warnings only: Start stays open.
+    var destinationWarnings: [String] {
+        var out: [String] = []
+        if !sameDriveDestinationPaths.isEmpty {
+            out.append("Folders on the same volume can’t count as separate backups.")
+        }
+        let readOnly = readOnlyDestinationPaths
+        if !readOnly.isEmpty {
+            out.append("\(readOnly.map(endpointDisplayName).joined(separator: ", ")) "
+                + (readOnly.count == 1 ? "is" : "are")
+                + " read-only, so the copy will fail there. macOS can't write to NTFS or locked drives.")
+        }
+        return out
     }
 }

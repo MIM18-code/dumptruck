@@ -25,9 +25,19 @@ struct WorkbenchLayout<S: View, C: View, D: View>: View {
     var body: some View {
         GeometryReader { geo in
             let widths = effectiveWidths(total: geo.size.width)
+            let source = focusJobs ? Self.spineWidth : widths.source
+            let dest = focusJobs ? Self.spineWidth : widths.dest
+            // Every column gets its exact size. With a flexible center the
+            // stack asked it for its smallest and largest size as well, all
+            // the way down, on every frame of every small animation: most of
+            // the window's CPU during a copy (audit, 2026-12-28).
+            let height = geo.size.height
+            let center = max(0, geo.size.width - source - dest - 2 * RailDivider.grabWidth)
             HStack(spacing: 0) {
-                sources
-                    .frame(width: focusJobs ? Self.spineWidth : widths.source)
+                self.sources
+                    // Top: content taller than the window loses its end,
+                    // never the warnings at its start.
+                    .frame(width: source, height: height, alignment: .top)
                     // Rails sit a step below the stage. ORDER MATTERS: each
                     // .background goes BEHIND the previous one, so the tint
                     // must come first or the material paints over it — the
@@ -44,15 +54,15 @@ struct WorkbenchLayout<S: View, C: View, D: View>: View {
                             displayed: widths.source,
                             onBegin: { sourceWidth = widths.source; destWidth = widths.dest })
                     .disabled(focusJobs)
-                center
-                    .frame(maxWidth: .infinity)
+                self.center
+                    .frame(width: center, height: height, alignment: .top)
                 RailDivider(width: $destWidth, edge: .trailing,
                             bound: bound(total: geo.size.width, other: widths.source),
                             displayed: widths.dest,
                             onBegin: { sourceWidth = widths.source; destWidth = widths.dest })
                     .disabled(focusJobs)
-                destinations
-                    .frame(width: focusJobs ? Self.spineWidth : widths.dest)
+                self.destinations
+                    .frame(width: dest, height: height, alignment: .top)
                     .background(Color.black.opacity(0.06))
                     .background(.bar)
             }
@@ -117,6 +127,8 @@ struct RailDivider: View {
     @Environment(\.isEnabled) private var isEnabled
 
     private static let step = 16.0
+    /// The hairline and its padding on both sides.
+    static let grabWidth = 8.0
 
     var body: some View {
         Divider()

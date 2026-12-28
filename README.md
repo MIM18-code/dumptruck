@@ -52,8 +52,9 @@ overnight shoot.
   or add notes. A listed path records where the file was at offload. Run a check to
   confirm the bytes currently at that location.
 - **Verify and repair** scans the ASC MHL rolls under a drive or project
-  folder. Select a damaged roll, choose a verified donor and confirm the
-  repair. Dumptruck checks each replacement against the original record,
+  folder. Select a damaged roll, choose another copy of it and confirm the
+  repair. Dumptruck reads only the replacement files from that copy, not the
+  whole roll. It checks each one against the original record,
   preserves displaced files outside the outermost roll and verifies the
   repaired roll again. Allow free space for all replacements. An interruption
   can leave a partially restored roll. Check the roll and the **Recovered
@@ -191,6 +192,8 @@ the clip list, media and drive checks, repairs, history, reports, settings and
 updates. Work started this way shows in the window, Job History and the
 verdicts, and follows the same rules. A refused command prints the reason the
 window would show and exits 1. `dumptruck-ctl --help` lists every command.
+If the queue is on hold or another transfer has to finish first, `start` says
+the card is queued.
 
 Commands need `--confirm` to stop a transfer, empty the batch, delete a preset,
 cancel an archive copy, repair a roll, install an update, replace the job
@@ -206,7 +209,7 @@ dumptruck-ctl stage A001 --label A001     # a volume name or an absolute path
 dumptruck-ctl add-dest "Crucial X10 Pro"
 dumptruck-ctl mirror "Crucial X10 Pro/Show/11232026"   # drive name first, or /Volumes/…
 dumptruck-ctl start --wait 30             # retries while the card is still being read
-dumptruck-ctl wait A001                   # exits 0 only when verified
+dumptruck-ctl wait A001                   # exits 0 only when verified and the copies are rechecked
 dumptruck-ctl eject A001
 ```
 
@@ -246,13 +249,15 @@ Verification setting. A Fast-mode job ends COPIED · NOT VERIFIED, never
 VERIFIED, so `wait` exits 5 when such a job finished with every file copied
 and none failed, and `wait --accept-copied` exits 0 for it. A verified job
 the window shows amber (a file left behind, the card changed mid-copy, a
-failed flush, damage found later) exits 1, Fast or full.
+failed flush, damage found later) exits 1, Fast or full. Exit 0 does not mean
+the card can be cleared: the job line says "Keep the card" when it can't, and
+`dumptruck-ctl job A001` lists the reasons. Ctrl-C ends `wait`, not the copy.
 
 The source Homebrew formula installs `dumptruck-ctl`; the cask and the DMG
 install only the app. From an app bundle, run
 `/Applications/Dumptruck.app/Contents/Resources/engine/.venv/bin/python /Applications/Dumptruck.app/Contents/Resources/engine/dumptruck/ctl.py`,
 and from a checkout, `python3 dumptruck/ctl.py`. `--json` prints the app's
-reply as is.
+reply as is and goes before or after the command.
 
 The app listens on a Unix socket at
 `~/Library/Application Support/Dumptruck/control.sock` (mode 0600, current user

@@ -206,6 +206,52 @@ enum SourceDropRoutingCheck {
         finished.phase = .done
         model.jobs.insert(finished, at: 0)
         require(model.stagedSourceAlreadyRan, "a settled job for this session means the card ran")
+        // Starting the same card again continues in its own folder (audit,
+        // 2026-12-28: the app read the card before its first copy put it on
+        // record, so its own folder looked taken and it got a second copy).
+        func laneName(_ job: Job?, others: [CardFolderClaims.Record] = []) throws -> String {
+            model.jobs = job.map { [$0] } ?? []
+            guard case .success(let first) = model.planUnderFreeName(
+                src: cardB, rawRoots: [dest], base: "CARD_B", registry: []) else {
+                fatalError("CARD_B could not be planned")
+            }
+            let lane = first.plan.dests[0] + "/CARD_B"
+            try FileManager.default.createDirectory(atPath: lane, withIntermediateDirectories: true)
+            try Data("one".utf8).write(to: URL(fileURLWithPath: lane + "/one.mov"))
+            let record = CardFolderClaims.Record(id: "recorded-later", label: "CARD_B", destinations: [lane])
+            guard case .success(let again) = model.planUnderFreeName(
+                src: cardB, rawRoots: [dest], base: "CARD_B", registry: others + [record]) else {
+                fatalError("CARD_B could not be planned again")
+            }
+            return again.label
+        }
+        guard case .success(let planned) = model.planUnderFreeName(
+            src: cardB, rawRoots: [dest], base: "CARD_B", registry: []) else { fatalError("no plan for CARD_B") }
+        let mine = Job(label: "CARD_B", sourcePath: cardB, destinations: planned.plan.dests,
+                       sourceAssignmentID: model.sourceAssignmentID)
+        mine.phase = .done
+        // Stopped before the engine put the folder on record: it would refuse
+        // the folder, so the next run takes a free one.
+        let stoppedLane = try laneName(mine)
+        require(stoppedLane == "CARD_B_2", "a run with no record must not hold its folder")
+        try FileManager.default.removeItem(atPath: planned.plan.dests[0] + "/CARD_B")
+        mine.sawAttestation = true
+        let mineLane = try laneName(mine)
+        require(mineLane == "CARD_B", "the same card again must keep its own folder")
+        // The drive was formatted and reused: an older card's record names the
+        // same path, and the engine goes by that one.
+        let reusedLane = try laneName(mine, others: [CardFolderClaims.Record(
+            id: "before-format", label: "CARD_B", destinations: [planned.plan.dests[0] + "/CARD_B"])])
+        require(reusedLane == "CARD_B_2", "a folder two cards claim must not be sent to the engine")
+        let earlier = Job(label: "CARD_B", sourcePath: cardB, destinations: planned.plan.dests,
+                          sourceAssignmentID: UUID())
+        earlier.phase = .done
+        earlier.sawAttestation = true
+        let earlierLane = try laneName(earlier)
+        require(earlierLane == "CARD_B_2", "another session's folder at this path stays taken")
+        let strangerLane = try laneName(nil)
+        require(strangerLane == "CARD_B_2", "a folder this session did not write stays taken")
+        model.jobs = [finished]
         let next = model.stageDroppedSources([cardC])
         require(next == .assign(cardC),
                 "the next card takes the bench, got \(String(describing: next))")

@@ -33,7 +33,7 @@ struct UpdateView: View {
                         .accessibilityHidden(true)
                 }
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Dumptruck").font(.title2.weight(.semibold))
+                    Text("Dumptruck").typeFont(.title2.weight(.semibold))
                     let edition = AppModel.isPrivateBuild ? "Private build" : "Public build"
                     Text(AppModel.runningVersion.map { "Version \($0), \(edition)" } ?? edition)
                         .foregroundStyle(.secondary)
@@ -64,7 +64,7 @@ struct UpdateView: View {
         case .cancelling:
             HStack(spacing: 12) {
                 ProgressView().controlSize(.small).accessibilityHidden(true)
-                Text("Cancelling the update…").font(.headline)
+                Text("Cancelling the update…").typeFont(.headline)
             }
         case .ready:
             ready
@@ -82,7 +82,7 @@ struct UpdateView: View {
                 offer(update, retry: false)
             } else {
                 if let notice = model.updateNotice {
-                    Label(notice, systemImage: "checkmark.circle").font(.headline)
+                    Label(notice, systemImage: "checkmark.circle").typeFont(.headline)
                 } else {
                     Text("Check GitHub for a newer version of Dumptruck.")
                 }
@@ -102,7 +102,7 @@ struct UpdateView: View {
     private func progress(_ label: String) -> some View {
         HStack(spacing: 12) {
             ProgressView().controlSize(.small).accessibilityHidden(true)
-            Text(label).font(.headline)
+            Text(label).typeFont(.headline)
             Spacer()
             Button("Cancel") { model.cancelUpdate() }.keyboardShortcut(.cancelAction)
         }
@@ -110,7 +110,7 @@ struct UpdateView: View {
 
     @ViewBuilder
     private func offer(_ update: AvailableUpdate, retry: Bool) -> some View {
-        Text("Dumptruck \(update.version) is available").font(.headline)
+        Text("Dumptruck \(update.version) is available").typeFont(.headline)
         if let issue = model.updateLocationIssue {
             Text(issue)
             checkActions
@@ -122,7 +122,7 @@ struct UpdateView: View {
                 Text("Download now and choose when to restart. Active and queued transfers stay uninterrupted.")
                 if AppModel.isPrivateBuild {
                     Text("Private downloads require a signed-in GitHub CLI (gh) with access. You can also choose a private disk image.")
-                        .font(.callout).foregroundStyle(.secondary)
+                        .typeFont(.callout).foregroundStyle(.secondary)
                 }
             }
             HStack {
@@ -142,7 +142,7 @@ struct UpdateView: View {
         return VStack(alignment: .leading, spacing: 14) {
             let version = model.availableUpdate.map { " \($0.version)" } ?? ""
             Label("Dumptruck\(version) is ready to install", systemImage: "checkmark.shield")
-                .font(.headline)
+                .typeFont(.headline)
             if let blocker {
                 Label(blocker, systemImage: "pause.circle")
                     .foregroundStyle(Semantics.warningText)

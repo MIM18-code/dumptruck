@@ -316,8 +316,23 @@ enum ControlCommandsCheck {
         // journal refuses to save them queued, and the app then holds new work.
         await done(control, ["command": "queue", "action": "hold"])
         require(model.isDispatchPaused, "the queue was not held")
+        // Start with a held queue says so. Nothing is copying.
+        first.phase = .queued
+        let waiting = control.launched(model, [first])
+        require(waiting["ok"] as? Bool == true && waiting["held"] as? Bool == true
+                    && waiting["queued"] as? [String] == [first.id.uuidString]
+                    && waiting["message"] as? String
+                        == "Queued A001. The queue is on hold; dumptruck-ctl queue release starts it.",
+                "a queued card was reported as started: \(waiting)")
+        first.phase = .failed
         await done(control, ["command": "queue", "action": "release"])
         require(!model.isDispatchPaused, "the queue was not released")
+        first.phase = .copying
+        second.phase = .queued
+        let mixed = control.launched(model, [first, second], into: " into its earlier folders")
+        require(mixed["message"] as? String == "Started A001 into its earlier folders. "
+                    + "Queued A002 into its earlier folders. It starts when the running transfer finishes.",
+                "a started and a queued card were not told apart: \(mixed)")
         for job in [first, second] { job.phase = .queued }
         await no(control, "already first", ["command": "queue", "action": "earlier", "job": "A001"])
         await no(control, "was not saved", ["command": "queue", "action": "later", "job": "A001"])
@@ -429,6 +444,7 @@ enum ControlCommandsCheck {
         await no(control, "result is gone", ["command": "task", "name": "drive", "id": UUID().uuidString])
         let repair: [String: Any] = ["command": "repair-roll", "path": "S001", "from": archive.path]
         await no(control, "Restore 1 file", repair)
+        await no(control, "Restore 1 file", repair.merging(["path": folder + "/"]) { $1 })
         check = try await finish(control, repair.merging(["confirm": true]) { $1 })
         require(check["clean"] as? Bool == true
                     && FileManager.default.contentsEqual(atPath: folder + "/Boom.wav", andPath: good.path),

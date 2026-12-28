@@ -64,12 +64,12 @@ struct ExistingVerificationView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 5) {
             Label("Verify Old Copies", systemImage: "checkmark.shield")
-                .font(.title2.weight(.semibold))
+                .typeFont(.title2.weight(.semibold))
             Text("Re-reads every file in a folder Dumptruck copied and compares it with the saved checksums.")
-                .font(.subheadline)
+                .typeFont(.subheadline)
                 .foregroundStyle(.secondary)
             Text("This verifies the selected card folder only. It never marks a source card safe to clear.")
-                .font(Typo.safety)
+                .typeFont(Typo.safety)
                 .foregroundStyle(Semantics.warningText)
         }
     }
@@ -83,7 +83,7 @@ struct ExistingVerificationView: View {
                         .accessibilityHidden(true)
                     if let path = model.selectedFolderPath {
                         Text(path)
-                            .font(Typo.evidence.monospaced())
+                            .typeFont(Typo.evidence.monospaced())
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityLabel("Selected folder path \(path)")
@@ -109,7 +109,7 @@ struct ExistingVerificationView: View {
                 }
                 if model.isRunning {
                     Text("The folder is locked while verification runs.")
-                        .font(Typo.evidenceQuiet)
+                        .typeFont(Typo.evidenceQuiet)
                         .foregroundStyle(.secondary)
                 }
             }
@@ -123,7 +123,8 @@ struct ExistingVerificationView: View {
             VStack(alignment: .leading, spacing: 9) {
                 switch model.status {
                 case .idle:
-                    Label("Ready to verify", systemImage: "circle.dashed")
+                    Label(model.selectedFolderPath == nil ? "Choose a card folder to verify" : "Ready to verify",
+                          systemImage: "circle.dashed")
                         .foregroundStyle(.secondary)
                 case .running, .cancelling:
                     HStack(spacing: 8) {
@@ -131,45 +132,45 @@ struct ExistingVerificationView: View {
                         Text(model.status == .cancelling
                              ? "Cancelling verification…"
                              : "Re-reading files…")
-                            .font(Typo.safety)
+                            .typeFont(Typo.safety)
                     }
                     // No per-file progress exists, so a ticking clock is the
                     // only sign the re-read has not hung.
                     if let start = model.runStartedAt {
                         TimelineView(.periodic(from: start, by: 1)) { context in
                             Text("\(elapsedString(context.date.timeIntervalSince(start))) elapsed")
-                                .font(Typo.evidence.monospacedDigit())
+                                .typeFont(Typo.evidence.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
                     }
                     Text("Progress isn't shown file by file. The result appears when every file has been re-read. A full re-read takes about as long as the original copy; a 2 TB folder can take close to an hour.")
-                        .font(Typo.evidenceQuiet)
+                        .typeFont(Typo.evidenceQuiet)
                         .foregroundStyle(.secondary)
                 case .verified:
                     Label("VERIFIED", systemImage: "checkmark.seal.fill")
-                        .font(.headline.weight(.semibold))
+                        .typeFont(.headline.weight(.semibold))
                         .foregroundStyle(Semantics.successText)
                     if let summary = model.summary {
                         Text("\(summary.passed) file\(summary.passed == 1 ? "" : "s") matched on a checksum re-read in \(formatSeconds(summary.seconds)).")
-                            .font(Typo.evidence)
+                            .typeFont(Typo.evidence)
                         Text("Dumptruck bypassed the Mac's file cache.")
-                            .font(Typo.evidenceQuiet)
+                            .typeFont(Typo.evidenceQuiet)
                             .foregroundStyle(Semantics.successText)
                     }
                 case .failed:
                     Label("FAILED", systemImage: "exclamationmark.octagon.fill")
-                        .font(.headline.weight(.semibold))
+                        .typeFont(.headline.weight(.semibold))
                         .foregroundStyle(Semantics.dangerText)
                     if let reason = model.failureReason {
                         Text(reason)
-                            .font(Typo.safetyBody)
+                            .typeFont(Typo.safetyBody)
                             .foregroundStyle(Semantics.dangerText)
                             .textSelection(.enabled)
                     }
                     if !model.stderrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         DisclosureGroup("Engine diagnostics") {
                             Text(model.stderrText)
-                                .font(Typo.evidence.monospaced())
+                                .typeFont(Typo.evidence.monospaced())
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
@@ -229,10 +230,10 @@ struct ExistingVerificationView: View {
     private func evidenceMetric(_ title: String, value: Int, color: Color) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text("\(value)")
-                .font(.title3.weight(.semibold).monospacedDigit())
+                .typeFont(.title3.weight(.semibold).monospacedDigit())
                 .foregroundStyle(color)
             Text(title)
-                .font(Typo.evidenceQuiet)
+                .typeFont(Typo.evidenceQuiet)
                 .foregroundStyle(.secondary)
         }
         .accessibilityElement(children: .combine)
@@ -244,17 +245,17 @@ struct ExistingVerificationView: View {
         if !values.isEmpty {
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
                 ForEach(Array(values.prefix(100)), id: \.self) { value in
                     Text(value)
-                        .font(Typo.evidence.monospaced())
+                        .typeFont(Typo.evidence.monospaced())
                         .textSelection(.enabled)
                 }
                 // The engine sends only the first part of a very long list;
                 // `total` is the true number.
                 if total > min(values.count, 100) {
                     Text("… and \(total - min(values.count, 100)) more")
-                        .font(Typo.evidenceQuiet)
+                        .typeFont(Typo.evidenceQuiet)
                         .foregroundStyle(.secondary)
                 }
             }
@@ -267,11 +268,11 @@ struct ExistingVerificationView: View {
         if !values.isEmpty {
             VStack(alignment: .leading, spacing: 5) {
                 Text(title)
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
                 ForEach(values, id: \.self) { path in
                     HStack(spacing: 8) {
                         Text(path)
-                            .font(Typo.evidence.monospaced())
+                            .typeFont(Typo.evidence.monospaced())
                             .textSelection(.enabled)
                             .lineLimit(2)
                         Spacer(minLength: 0)
@@ -313,7 +314,7 @@ struct ExistingVerificationView: View {
                 Text(model.status == .running
                      ? "This window can't be closed while verifying. Close asks before stopping the re-read."
                      : "Stopping the re-read. Click Close to close this window now.")
-                    .font(Typo.evidenceQuiet)
+                    .typeFont(Typo.evidenceQuiet)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

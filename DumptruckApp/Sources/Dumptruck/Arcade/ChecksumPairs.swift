@@ -320,7 +320,7 @@ struct ChecksumPairsView: View {
             Spacer()
             Button("New Deal") { deal() }
                 .buttonStyle(HoverHighlightButtonStyle())
-                .font(Typo.evidence)
+                .typeFont(Typo.evidence)
                 .foregroundStyle(Semantics.sourceText)
         }
     }

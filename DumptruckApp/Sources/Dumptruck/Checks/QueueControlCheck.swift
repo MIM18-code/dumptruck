@@ -348,6 +348,27 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
                 "all at once must launch every queued job: \(drainModel.jobs.map(\.phase))")
         drainModel.terminateAllEngines()
 
+        // Changing the setting starts the waiting cards at once (audit,
+        // 2026-12-28), but never through a held queue.
+        defaults.set("single", forKey: Pref.queueMode)
+        _ = drainModel.preferencesDidChange()
+        drainModel.pauseDispatch()
+        drainModel.jobs = [sleeper("SWITCH_1"), sleeper("SWITCH_2")]
+        defaults.set("off", forKey: Pref.queueMode)
+        _ = drainModel.preferencesDidChange()
+        require(drainModel.jobs.map(\.phase) == [.queued, .queued],
+                "a queue on hold must stay held when the setting changes: \(drainModel.jobs.map(\.phase))")
+        defaults.set("single", forKey: Pref.queueMode)
+        _ = drainModel.preferencesDidChange()
+        drainModel.resumeDispatch()
+        require(drainModel.jobs.map(\.phase) == [.starting, .queued],
+                "one at a time launches one: \(drainModel.jobs.map(\.phase))")
+        defaults.set("off", forKey: Pref.queueMode)
+        _ = drainModel.preferencesDidChange()
+        require(drainModel.jobs.map(\.phase) == [.starting, .starting],
+                "all at once must start the waiting card now: \(drainModel.jobs.map(\.phase))")
+        drainModel.terminateAllEngines()
+
         // -------------------------------------------------------------
         // 8. Pause and resume a running transfer (2026-11-11). The stand-in
         //    engine is a real process, so the signals are real: a paused

@@ -62,7 +62,7 @@ struct SourcesRail: View {
     // labels framing (often) two rows (2026-08-26 facelift, Victor's "busy").
     private var railHeader: some View {
         Text("Sources")
-            .font(.headline)
+            .typeFont(.headline)
             .accessibilityAddTraits(.isHeader)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 14).padding(.vertical, 9)
@@ -175,7 +175,7 @@ private struct BatchRailSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Batch of \(staging.candidates.count) \(staging.candidates.count == 1 ? "card" : "cards")")
-                .font(Typo.safety)
+                .typeFont(Typo.safety)
                 .foregroundStyle(.secondary)
             ForEach(staging.candidates) { candidate in
                 BatchRailRow(candidate: candidate) {
@@ -186,7 +186,7 @@ private struct BatchRailSection: View {
             }
             if model.destinationPaths.isEmpty {
                 Text("Add destination drives to check these cards.")
-                    .font(Typo.evidence)
+                    .typeFont(Typo.evidence)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -214,7 +214,7 @@ private struct BatchRailRow: View {
                     .imageScale(.small)
                     .foregroundStyle(Semantics.sourceText)
                 Text(candidate.displayName)
-                    .font(.callout)
+                    .typeFont(.callout)
                     .lineLimit(1).truncationMode(.middle)
                     .help(candidate.displayName + "\n" + candidate.path)
                 Spacer(minLength: 4)
@@ -233,7 +233,7 @@ private struct BatchRailRow: View {
             // row says why in words; the glyph's tooltip alone hid it.
             if case .refused(let reason) = candidate.status {
                 Text(reason)
-                    .font(Typo.evidence)
+                    .typeFont(Typo.evidence)
                     .foregroundStyle(Semantics.dangerText)
                     .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
@@ -323,7 +323,7 @@ struct SourceCard: View {
                 // Volume names are names, not identifiers: system face.
                 // Mono stays reserved for paths, hashes, and byte counts.
                 Text(model.endpointDisplayName(path))
-                    .font(.body.weight(.medium))
+                    .typeFont(.body.weight(.medium))
                     .lineLimit(1).truncationMode(.middle)
                     .help(model.endpointDisplayName(path) + "\n" + path)
                 Spacer()
@@ -360,8 +360,8 @@ struct SourceCard: View {
             }
             if let vol = volume, path != vol.path {
                 Text(volumeRelativePath(path))
-                    .font(Typo.evidence.monospaced())
-                    .foregroundStyle(.tertiary)
+                    .typeFont(Typo.evidence.monospaced())
+                    .foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)
             }
             // Whole-card sources only: a folder pick would show the card's
@@ -369,14 +369,14 @@ struct SourceCard: View {
             if model.inspecting {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
-                    Text("Reading card…").font(Typo.evidence).foregroundStyle(.secondary)
+                    Text("Reading card…").typeFont(Typo.evidence).foregroundStyle(.secondary)
                 }
             } else if let ins = model.inspection {
                 // The count and size are on the bench. The rail adds the
                 // camera, for a card that has one.
                 if LooseSourceStaging.displayName(for: path) == nil, let camera = ins.cameraName {
                     Text(camera)
-                        .font(Typo.evidence)
+                        .typeFont(Typo.evidence)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -399,11 +399,14 @@ struct SourceCard: View {
                     if job.phase == .queued {
                         Image(systemName: "clock")
                             .foregroundStyle(Semantics.warningText)
+                    } else if job.isPaused {
+                        Image(systemName: "pause.circle")
+                            .foregroundStyle(.secondary)
                     } else {
                         ProgressView().controlSize(.mini)
                     }
                     Text(job.phase == .queued ? "Queued" : job.activityText)
-                        .font(Typo.evidence)
+                        .typeFont(Typo.evidence)
                         .foregroundStyle(Typo.factInk)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -415,17 +418,17 @@ struct SourceCard: View {
                 // audit). Same symbols as VerdictBadge so the vocabulary
                 // stays one vocabulary.
                 Label(echo.prefix(1).uppercased() + echo.dropFirst(), systemImage: echoSymbol)
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
                     .foregroundStyle(echoColor)
             } else if !model.sourceMutationMonitoringActive {
                 Label("Can't watch the card for changes. Eject stays locked.",
                       systemImage: "exclamationmark.triangle.fill")
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
                     .foregroundStyle(Semantics.dangerText)
             } else if model.sourceChangedSinceVerification {
                 Label("Source changed. Verify again before removing.",
                       systemImage: "exclamationmark.triangle.fill")
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
                     .foregroundStyle(Semantics.warningText)
             }
         }
@@ -547,12 +550,12 @@ struct RunningRailRow: View {
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 1) {
                 Text(model.endpointDisplayName(path))
-                    .font(Typo.safetyBody)
+                    .typeFont(Typo.safetyBody)
                     .lineLimit(1).truncationMode(.middle)
                     .help(model.endpointDisplayName(path) + "\n" + path)
                 if let job = runningJob {
                     Text(runningJobLine(job))
-                        .font(Typo.evidence).foregroundStyle(.tertiary)
+                        .typeFont(Typo.evidence).foregroundStyle(Typo.factInk)
                         .lineLimit(1).truncationMode(.middle)
                 }
             }
@@ -585,9 +588,9 @@ struct RailDropSlot: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(title)
-                .font(.body.weight(.medium))
+                .typeFont(.body.weight(.medium))
             Text(subtitle)
-                .font(Typo.safetyBody)
+                .typeFont(Typo.safetyBody)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -605,7 +608,7 @@ struct RailSectionHeader: View {
     var body: some View {
         HStack {
             Text(title)
-                .font(Typo.safety)
+                .typeFont(Typo.safety)
                 .foregroundStyle(.secondary)
                 .accessibilityAddTraits(.isHeader)
             Spacer()

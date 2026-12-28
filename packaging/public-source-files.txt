@@ -95,6 +95,7 @@ DumptruckApp/Sources/Dumptruck/Views/JobEvidenceView.swift
 DumptruckApp/Sources/Dumptruck/Views/JobHistoryView.swift
 DumptruckApp/Sources/Dumptruck/Views/MenuBarHUD.swift
 DumptruckApp/Sources/Dumptruck/Views/MicroAnimations.swift
+DumptruckApp/Sources/Dumptruck/Views/ScaledType.swift
 DumptruckApp/Sources/Dumptruck/Views/SemanticColors.swift
 DumptruckApp/Sources/Dumptruck/Views/ShootDayView.swift
 DumptruckApp/Sources/Dumptruck/Views/SourcesRail.swift

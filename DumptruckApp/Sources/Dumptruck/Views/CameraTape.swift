@@ -20,7 +20,7 @@ enum Tape {
     enum Size {
         case regular, small
         /// Text styles, not point sizes, so tape follows the Text Size setting.
-        var font: Font {
+        var font: TypeFont {
             switch self {
             case .regular: return .system(.title2, weight: .heavy).width(.condensed)
             case .small:   return .system(.callout, weight: .heavy).width(.condensed)
@@ -65,7 +65,7 @@ struct RollTape: View {
 
     var body: some View {
         Text(name)
-            .font(size.font)
+            .typeFont(size.font)
             .foregroundStyle(Tape.marker)
             .lineLimit(1).truncationMode(.middle)
             .padding(size.insets)
@@ -85,14 +85,14 @@ struct RollTapeField: View {
         TextField(title, text: $text,
                   prompt: Text(prompt).foregroundStyle(Tape.marker.opacity(0.4)))
             .textFieldStyle(.plain)
-            .font(Tape.Size.regular.font)
+            .typeFont(Tape.Size.regular.font)
             .foregroundStyle(Tape.marker)
             .focused($focused)
             .padding(Tape.Size.regular.insets)
             .overlay(alignment: .trailing) {
                 // Tape looks printed. The pencil says this one can be changed.
                 Image(systemName: "pencil")
-                    .font(.callout.weight(.semibold))
+                    .typeFont(.callout.weight(.semibold))
                     .foregroundStyle(Tape.marker.opacity(0.55))
                     .padding(.trailing, 10)
                     .opacity(focused ? 0 : 1)
@@ -119,7 +119,9 @@ struct HaulRoad: View {
     /// 0...1 of the throughput that counts as flat out.
     let speed: Double
     let accessibilityName: String
+    var paused = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
     private static let truck = CGSize(width: 75, height: 52)
 
@@ -128,6 +130,9 @@ struct HaulRoad: View {
         VStack(alignment: .leading, spacing: 0) {
             GeometryReader { geo in
                 TruckDrivingView(speed: speed, load: clamped)
+                    // The truck idles and throws dust even at speed 0. Its
+                    // own off-screen gate holds the frame while paused.
+                    .environment(\.scenePhase, paused ? .inactive : scenePhase)
                     .frame(width: Self.truck.width, height: Self.truck.height)
                     // The artwork faces left. Footage travels right.
                     .scaleEffect(x: -1)

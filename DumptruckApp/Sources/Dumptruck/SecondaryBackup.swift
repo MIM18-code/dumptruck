@@ -204,6 +204,17 @@ extension AppModel {
         }
     }
 
+    /// Why a waiting backup has not started, the first thing to fix first.
+    func backupWaitReason(_ item: BackupRequest) -> String {
+        guard item.source.connected, item.destination.connected else { return item.waitReason }
+        if isDispatchPaused { return "Queue on hold. Release it in the main window." }
+        let staged = (sourcePath.map { [$0] } ?? []) + batchStagingModel.candidates.map(\.path)
+        if forDisplay({ staged.contains(where: {
+            pathsOverlap($0, item.source.path) || pathsOverlap($0, item.destination.path)
+        }) }) { return "This drive is staged in the main window. Remove it there to start this backup." }
+        return item.waitReason
+    }
+
     func retryBackup(_ item: BackupRequest) {
         guard item.state == .failed || item.state == .cancelled else { return }
         // Keep any partial copy intact and give the next attempt its own folder.

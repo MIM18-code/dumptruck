@@ -9,7 +9,7 @@ struct HelpGuideView: View {
             VStack(alignment: .leading, spacing: 20) {
                 Group {
                     Text("Dumptruck help")
-                        .font(.largeTitle.bold())
+                        .typeFont(.largeTitle.bold())
                         .accessibilityAddTraits(.isHeader)
 
                     section("What this app does", """
@@ -59,6 +59,12 @@ struct HelpGuideView: View {
                     VERIFIED means the new copies passed their checks. A top-up \
                     can skip earlier copies. The card shows how many files were \
                     checked this time and how many were skipped.
+
+                    VERIFIED alone does not mean the card can be cleared. \
+                    Keep it until the verdict says SAFE TO CLEAR.
+
+                    VERIFIED AT OFFLOAD is an earlier result. It does not \
+                    describe the card or drives as they are now.
 
                     CHECKING · KEEP CARD means the final check is still running. \
                     Leave the card and backup drives connected.
@@ -196,10 +202,11 @@ struct HelpGuideView: View {
                     Verify and repair finds ASC MHL rolls in a project folder \
                     or mounted drive. To restore missing or damaged files, \
                     select a roll and choose Repair from Another Copy. \
-                    Dumptruck checks the donor and each replacement against \
-                    the recorded originals. Displaced files stay in a recovery \
-                    folder outside the outermost roll. Leave room for the new \
-                    files and check the entire roll after any interruption.
+                    Dumptruck reads only the replacement files from that copy \
+                    and checks each one against the recorded originals. \
+                    Displaced files stay in a recovery folder outside the \
+                    outermost roll. Leave room for the new files and check the \
+                    entire roll after any interruption.
                     """)
 
                     section("Secondary backups", """
@@ -217,8 +224,9 @@ struct HelpGuideView: View {
                     """)
 
                     section("Ejecting drives and cards", """
-                    An unused card or one with a current SAFE TO CLEAR result \
-                    can eject in one click. If a transfer still needs the card, \
+                    An unused card, a cleanly verified card or one with a current \
+                    SAFE TO CLEAR result can eject in one click. That does not \
+                    mean the card can be cleared. If a transfer still needs the card, \
                     a copy is unverified or the verdict is stale, Dumptruck \
                     asks first. Ejecting a card leaves its files in place.
                     """)
@@ -278,7 +286,7 @@ struct HelpGuideView: View {
                 }
                 Group {
                     Text("Settings, explained")
-                        .font(.title.bold())
+                        .typeFont(.title.bold())
                         .padding(.top, 8)
                         .accessibilityAddTraits(.isHeader)
 
@@ -419,9 +427,9 @@ struct HelpGuideView: View {
 
     private func section(_ title: String, _ body: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.title3.bold())
+            Text(title).typeFont(.title3.bold())
                 .accessibilityAddTraits(.isHeader)
-            Text(body).font(.body).foregroundStyle(.primary.opacity(0.85))
+            Text(body).typeFont(.body).foregroundStyle(.primary.opacity(0.85))
                 .fixedSize(horizontal: false, vertical: true)
         }
     }

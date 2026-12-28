@@ -51,7 +51,7 @@ struct JobEvidenceView: View {
             case .none:
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Loading checksums and reports…").font(Typo.safety)
+                    Text("Loading checksums and reports…").typeFont(Typo.safety)
                 }
                 .padding(.vertical, 12)
                 Spacer()
@@ -99,13 +99,13 @@ struct JobEvidenceView: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
                     Text("Checksums and reports")
-                        .font(.title2.weight(.semibold))
+                        .typeFont(.title2.weight(.semibold))
                     Text(job.label)
-                        .font(.title2.weight(.bold))
+                        .typeFont(.title2.weight(.bold))
                         .foregroundStyle(Semantics.sourceText)
                 }
                 Text("These are the results from this offload. To check the files again, use Verify Old Copies.")
-                    .font(.subheadline)
+                    .typeFont(.subheadline)
                     .foregroundStyle(.secondary)
             }
             Spacer()
@@ -117,13 +117,13 @@ struct JobEvidenceView: View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: "shield.lefthalf.filled")
                 .foregroundStyle(Semantics.destinationText)
-                .font(.body)
+                .typeFont(.body)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Check the job card before clearing or ejecting the card")
-                    .font(.caption.weight(.semibold))
+                    .typeFont(.caption.weight(.semibold))
                     .foregroundStyle(Semantics.destinationText)
                 Text("Anyone can edit a receipt. Use the current job verdict to decide whether to keep the card.")
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
                     .foregroundStyle(.secondary)
             }
         }
@@ -140,7 +140,7 @@ struct JobEvidenceView: View {
             VStack(alignment: .leading, spacing: 2) {
                 ForEach(job.wipeBlockers, id: \.self) { b in
                     Text(Job.plainWipeBlocker(b))
-                        .font(Typo.safety)
+                        .typeFont(Typo.safety)
                         .foregroundStyle(Job.isRoutineWipeBlocker(b) ? AnyShapeStyle(.secondary)
                                                                    : AnyShapeStyle(Semantics.warningText))
                         .fixedSize(horizontal: false, vertical: true)
@@ -162,7 +162,7 @@ struct JobEvidenceView: View {
                 if !reports.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Reports")
-                            .font(.caption.weight(.semibold))
+                            .typeFont(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         ForEach(reports, id: \.self) { path in
                             artifactRow(
@@ -182,7 +182,7 @@ struct JobEvidenceView: View {
                 if !manifests.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("ASC MHL manifests")
-                            .font(.caption.weight(.semibold))
+                            .typeFont(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         ForEach(manifests, id: \.self) { path in
                             artifactRow(
@@ -201,7 +201,7 @@ struct JobEvidenceView: View {
                 if !dests.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Destination folders")
-                            .font(.caption.weight(.semibold))
+                            .typeFont(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         ForEach(dests, id: \.self) { path in
                             artifactRow(
@@ -234,16 +234,16 @@ struct JobEvidenceView: View {
                 .imageScale(.small)
                 .foregroundStyle(exists ? Semantics.destinationText : .secondary)
             Text(location)
-                .font(Typo.evidence)
+                .typeFont(Typo.evidence)
                 .foregroundStyle(.secondary)
                 .lineLimit(1).truncationMode(.middle)
                 .frame(width: 88, alignment: .leading)
             Text(title)
-                .font(Typo.evidence.monospaced())
+                .typeFont(Typo.evidence.monospaced())
                 .lineLimit(1).truncationMode(.middle)
             Text(path)
-                .font(Typo.evidenceQuiet.monospaced())
-                .foregroundStyle(.tertiary)
+                .typeFont(Typo.evidenceQuiet.monospaced())
+                .foregroundStyle(.secondary)
                 .lineLimit(1).truncationMode(.head)
             Spacer(minLength: 0)
 
@@ -252,7 +252,7 @@ struct JobEvidenceView: View {
                     FinderEvidenceActions.openFileOrFolder(path)
                 }
                 .buttonStyle(HoverHighlightButtonStyle())
-                .font(.caption)
+                .typeFont(.caption)
 
                 if canQuickLook {
                     Button("Quick Look") {
@@ -262,17 +262,17 @@ struct JobEvidenceView: View {
                         quickLookURL = URL(fileURLWithPath: path)
                     }
                     .buttonStyle(HoverHighlightButtonStyle())
-                    .font(.caption)
+                    .typeFont(.caption)
                 }
 
                 Button("Reveal") {
                     FinderEvidenceActions.revealInFinder(path)
                 }
                 .buttonStyle(HoverHighlightButtonStyle())
-                .font(.caption)
+                .typeFont(.caption)
             } else {
                 Text("unavailable")
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
                     .foregroundStyle(Semantics.warningText)
             }
 
@@ -306,7 +306,7 @@ struct JobEvidenceView: View {
             HStack(spacing: 12) {
                 TextField("Filter files or checksums…", text: $searchQuery)
                     .textFieldStyle(.roundedBorder)
-                    .font(Typo.evidence)
+                    .typeFont(Typo.evidence)
                     .frame(maxWidth: 280)
 
                 Picker("Outcome", selection: $filterOutcome) {
@@ -325,11 +325,11 @@ struct JobEvidenceView: View {
                     ProgressView().controlSize(.small).accessibilityLabel("Updating checksums")
                 } else if evidence.isTruncated {
                     Text("Showing first \(evidence.files.count.formatted()) of \(evidence.totalFilesInReceipt.formatted()) files")
-                        .font(Typo.safety)
+                        .typeFont(Typo.safety)
                         .foregroundStyle(Semantics.warningText)
                 } else {
                     Text(fileCount(shown.count))
-                        .font(Typo.evidenceQuiet.monospacedDigit())
+                        .typeFont(Typo.evidenceQuiet.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
             }
@@ -353,7 +353,7 @@ struct JobEvidenceView: View {
         Table(files, sortOrder: $sortOrder) {
             TableColumn("File", value: \.path) { file in
                 Text(file.path)
-                    .font(Typo.evidence.monospaced())
+                    .typeFont(Typo.evidence.monospaced())
                     .lineLimit(1).truncationMode(.middle)
                     .textSelection(.enabled)
                     .contextMenu {
@@ -365,7 +365,7 @@ struct JobEvidenceView: View {
 
             TableColumn("Size", value: \.size) { file in
                 Text(file.formattedSize)
-                    .font(Typo.evidenceQuiet.monospacedDigit())
+                    .typeFont(Typo.evidenceQuiet.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
@@ -373,7 +373,7 @@ struct JobEvidenceView: View {
 
             TableColumn("Algorithm") { file in
                 Text(file.primaryChecksum?.algorithm.uppercased() ?? "—")
-                    .font(.caption2.weight(.semibold).monospaced())
+                    .typeFont(.caption2.weight(.semibold).monospaced())
                     .foregroundStyle(.secondary)
             }
             .width(min: 60, ideal: 75, max: 110)
@@ -397,7 +397,7 @@ struct JobEvidenceView: View {
         .overlay {
             if ready && files.isEmpty {
                 Text("No files match the filter.")
-                    .font(Typo.evidenceQuiet)
+                    .typeFont(Typo.evidenceQuiet)
                     .foregroundStyle(.tertiary)
                     .padding(10)
                     .background(.background, in: .rect(cornerRadius: 8))
@@ -410,7 +410,7 @@ struct JobEvidenceView: View {
         if let checksum = file.primaryChecksum {
             HStack(spacing: 4) {
                 Text(checksum.hex)
-                    .font(Typo.evidenceQuiet.monospaced())
+                    .typeFont(Typo.evidenceQuiet.monospaced())
                     .textSelection(.enabled)
                     .lineLimit(1)
                 Button {
@@ -421,7 +421,7 @@ struct JobEvidenceView: View {
                     }
                 } label: {
                     Image(systemName: copiedChecksumPath == file.path ? "checkmark" : "doc.on.doc")
-                        .font(.caption2)
+                        .typeFont(.caption2)
                         .foregroundStyle(copiedChecksumPath == file.path ? Semantics.successText : .secondary)
                 }
                 .buttonStyle(HoverHighlightButtonStyle())
@@ -431,8 +431,8 @@ struct JobEvidenceView: View {
             }
         } else {
             Text("no checksum recorded")
-                .font(Typo.evidenceQuiet)
-                .foregroundStyle(.tertiary)
+                .typeFont(Typo.evidenceQuiet)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -441,19 +441,19 @@ struct JobEvidenceView: View {
         switch outcome {
         case "verified":
             Text("verified")
-                .font(.caption2.weight(.semibold))
+                .typeFont(.caption2.weight(.semibold))
                 .foregroundStyle(Semantics.successText)
         case "skipped":
             Text("skipped")
-                .font(.caption2.weight(.semibold))
+                .typeFont(.caption2.weight(.semibold))
                 .foregroundStyle(Semantics.warningText)
         case "size-only":
             Text("size-only")
-                .font(.caption2.weight(.semibold))
+                .typeFont(.caption2.weight(.semibold))
                 .foregroundStyle(Semantics.warningText)
         default:
             Text("FAILED")
-                .font(.caption2.weight(.bold))
+                .typeFont(.caption2.weight(.bold))
                 .foregroundStyle(Semantics.dangerText)
         }
     }
@@ -467,14 +467,14 @@ struct JobEvidenceView: View {
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 Label("Couldn’t read the receipt", systemImage: "exclamationmark.octagon.fill")
-                    .font(.headline.weight(.semibold))
+                    .typeFont(.headline.weight(.semibold))
                     .foregroundStyle(Semantics.dangerText)
                 Text(error.localizedDescription)
-                    .font(Typo.safetyBody)
+                    .typeFont(Typo.safetyBody)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                 Text("Checksums are hidden because this receipt didn't pass Dumptruck's checks.")
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
                     .foregroundStyle(Semantics.warningText)
             }
             .padding(14)
@@ -497,7 +497,7 @@ struct JobEvidenceView: View {
             message = "No receipt file was found for this job. A copy that failed or was refused before finishing may not have one."
         }
         return Label(message, systemImage: "externaldrive.badge.questionmark")
-            .font(Typo.safetyBody)
+            .typeFont(Typo.safetyBody)
             .foregroundStyle(.secondary)
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -542,7 +542,7 @@ struct JobEvidenceView: View {
 
                 if let copyNote {
                     Label(copyNote, systemImage: "checkmark")
-                        .font(Typo.safety)
+                        .typeFont(Typo.safety)
                         .foregroundStyle(Semantics.successText)
                 }
             }

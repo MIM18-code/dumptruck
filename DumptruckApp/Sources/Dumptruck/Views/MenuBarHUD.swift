@@ -89,7 +89,6 @@ struct MenuBarHUDView: View {
     @EnvironmentObject private var ticker: HUDTicker
     @Environment(\.openWindow) private var openWindow
     // The menu bar panel is its own scene, so it reads Text Size itself.
-    @AppStorage(Pref.textScale) private var textScaleRaw = TextScale.standard.rawValue
 
     var body: some View {
         MenuBarHUDPanel(activeJobCount: model.hudActiveJobs.count,
@@ -100,7 +99,7 @@ struct MenuBarHUDView: View {
                         allPaused: !model.hudActiveJobs.isEmpty && model.hudActiveJobs.allSatisfy(\.isPaused),
                         waitingCount: model.jobs.filter { $0.isRunning && $0.phase == .queued }.count,
                         openAction: openMainWindow)
-            .environment(\.dynamicTypeSize, TextScale.current(textScaleRaw).dynamicTypeSize)
+            .textScaled()
     }
 
     private func openMainWindow() {
@@ -139,7 +138,7 @@ struct MenuBarHUDPanel: View {
             if waitingCount > 0 { LabeledContent("Waiting", value: "\(waitingCount)") }
             if let verdict {
                 Text(verdictLine ?? verdict.displayLine)
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
                     // The tint follows the words: a SAFE whose copy changed
                     // reads KEEP CARD, in amber.
                     .foregroundStyle(verdictTint)

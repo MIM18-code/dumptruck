@@ -107,6 +107,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate,
         // The agent's control socket (ControlInterface.swift). The window's
         // onAppear starts it too, whichever comes first with a model.
         if let model = Self.model { ControlChannel.start(model: model) }
+        // macOS refuses Quit while a sheet is open, without a word: ⌘Q did
+        // nothing with Job History up. Our sheets hold nothing that quitting
+        // would lose, and applicationShouldTerminate still asks about
+        // transfers. Open and Save panels keep the system's rule.
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.willBeginSheetNotification, object: nil, queue: .main) { note in
+            let parent = note.object as? NSWindow
+            // The sheet is attached after this notification.
+            DispatchQueue.main.async {
+                for sheet in parent?.sheets ?? [] where !(sheet is NSSavePanel) {
+                    sheet.preventsApplicationTerminationWhenModal = false
+                }
+            }
+        }
     }
 
     func userNotificationCenter(

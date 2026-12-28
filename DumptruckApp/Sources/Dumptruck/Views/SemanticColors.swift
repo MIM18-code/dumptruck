@@ -98,6 +98,7 @@ struct HoverHighlightModifier: ViewModifier {
                         ? AnyShapeStyle(.quaternary)
                         : AnyShapeStyle(.clear),
                         in: .rect(cornerRadius: 5))
+            .contentShape(Rectangle())
             .onHover { hovering = $0 }
     }
 }
@@ -115,12 +116,15 @@ struct BrandProminentButtonStyle: ButtonStyle {
     var dimmed = false
 
     func makeBody(configuration: Configuration) -> some View {
+        // Dimmed still takes clicks, so only its fill fades: fading the
+        // label too left it unreadable.
+        let fadeFill = dimmed && isEnabled
         configuration.label
-            .font(.body.weight(.semibold))
-            .foregroundStyle(Brand.ink)
+            .typeFont(.body.weight(.semibold))
+            .foregroundStyle(fadeFill ? Color.primary : Brand.ink)
             .padding(.horizontal, 12).padding(.vertical, 5)
-            .background(Brand.amber, in: .rect(cornerRadius: 8))
+            .background(Brand.amber.opacity(fadeFill ? 0.4 : 1), in: .rect(cornerRadius: 8))
             .brightness(configuration.isPressed ? -0.08 : 0)
-            .opacity(isEnabled && !dimmed ? 1 : 0.4)
+            .opacity(isEnabled ? 1 : 0.4)
     }
 }

@@ -14,8 +14,9 @@ struct ConnectedShelf: View {
     @AppStorage("focusJobs") private var focusJobs = false
     @State private var selection = Set<String>()
     /// Follows the Text Size setting, like the text in the rows.
-    @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 38
-        @State private var selectionAnchor: String?
+    @Environment(\.textFactor) private var textFactor
+    private var rowHeight: CGFloat { 38 * textFactor }
+    @State private var selectionAnchor: String?
     @State private var tileFrames: [String: CGRect] = [:]
     @State private var sectionTileFrames: [String: CGRect] = [:]
     @State private var shelfViewport: CGRect = .zero
@@ -96,7 +97,7 @@ struct ConnectedShelf: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         RailSectionHeader(title: "Available drives and folders")
-                        let dumped = model.dumpedCardVolumes
+                        let dumped = model.forDisplay { model.dumpedCardVolumes }
                         if !dumped.isEmpty {
                             // The pile at wrap: every card a settled job
                             // read and one-click eject already allows.
@@ -108,7 +109,7 @@ struct ConnectedShelf: View {
                                       ? "Eject Verified Card"
                                       : "Eject \(dumped.count) Verified Cards",
                                       systemImage: "eject")
-                                    .font(.caption)
+                                    .typeFont(.caption)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -132,7 +133,7 @@ struct ConnectedShelf: View {
                                               systemImage: "eject.circle")
                                     }
                                 }
-                                .font(.callout)
+                                .typeFont(.callout)
                                 .foregroundStyle(Semantics.dangerText)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .frame(maxWidth: 300, alignment: .leading)
@@ -142,14 +143,15 @@ struct ConnectedShelf: View {
                         Spacer()
                         if !selection.isEmpty {
                             Text("\(selection.count) selected")
-                                .font(.caption).foregroundStyle(.secondary)
+                                .typeFont(.caption).foregroundStyle(.secondary)
                         }
                         else if entries.count > 2 {
                             Text("⌘-click to select several")
-                                .font(Typo.hint).foregroundStyle(.secondary)
+                                .typeFont(Typo.hint).foregroundStyle(.secondary)
                                 .help("Or drag across the margin, or ⇧-click for a range")
                         }
                     }
+                    SetupRefusalLine(place: .shelf)
                     if entries.isEmpty {
                         RailDropSlot(title: "Everything connected is staged",
                                      subtitle: "Drop a card here to take it off a rail.")
@@ -209,7 +211,10 @@ struct ConnectedShelf: View {
                         }
                         .onPreferenceChange(ConnectedShelfFramesKey.self) { tileFrames = $0 }
                     }
-                    .frame(height: shelfHeight(count: entries.count))
+                    // In a short window the list gives way before the
+                    // receipts below it are pushed out of sight.
+                    .frame(minHeight: min(2.5 * rowHeight, shelfHeight(count: entries.count)),
+                           maxHeight: shelfHeight(count: entries.count))
                     .background(GeometryReader { geometry in
                         Color.clear.preference(key: ConnectedShelfViewportKey.self,
                                                value: geometry.frame(in: .named("ConnectedShelfSection")))
@@ -258,6 +263,7 @@ struct ConnectedShelf: View {
                     if let first = held.first {
                         model.lastSetupError = "\(model.endpointDisplayName(first)) is in a running transfer. "
                             + "It stays on its rail until the copy ends."
+                        model.setupRefusalPlace = .shelf
                     }
                     if released && held.isEmpty { Haptics.alignment() } else { Haptics.level() }
                     return released
@@ -298,7 +304,8 @@ struct ConnectedShelf: View {
     private func shelfHeight(count: Int) -> CGFloat {
         // Two or more jobs on the stage need the height more than the drives.
         let jobs = model.jobs.lazy.filter { !$0.restoredFromJournal && !model.isDismissed($0) }.prefix(2).count
-        let cap = coldOpen ? 8 : jobs > 1 ? 2 : 4
+        // Extra Large rows are a third taller, so one job needs it too.
+        let cap = coldOpen ? 8 : jobs > 1 || (jobs == 1 && textFactor > 1.2) ? 2 : 4
         return count > cap ? (CGFloat(cap) + 0.5) * rowHeight : CGFloat(count) * rowHeight
     }
 
@@ -334,7 +341,8 @@ private struct ShelfTile: View {
     @Binding var forceEjectTarget: Volume?
     let stage: (EndpointRole) -> Void
     let toggleSelection: () -> Void
-    @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 38
+    @Environment(\.textFactor) private var textFactor
+    private var rowHeight: CGFloat { 38 * textFactor }
 
     /// Folder endpoints have no volume of their own.
     private var volume: Volume? {
@@ -430,7 +438,7 @@ private struct ShelfTile: View {
 
     private var nameText: some View {
         Text(displayName)
-            .font(.body.weight(.medium))
+            .typeFont(.body.weight(.medium))
             .lineLimit(1).truncationMode(.middle)
     }
 
@@ -438,7 +446,7 @@ private struct ShelfTile: View {
     private var freeText: some View {
         if let capacity {
             Text("\(bytesString(capacity.free)) free")
-                .font(Typo.evidenceQuiet.monospacedDigit())
+                .typeFont(Typo.evidenceQuiet.monospacedDigit())
                 .foregroundStyle(Typo.factInk)
                 .fixedSize()
         }

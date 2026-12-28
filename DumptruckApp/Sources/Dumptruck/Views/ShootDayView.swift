@@ -23,10 +23,10 @@ struct ShootDayView: View {
             .safeAreaInset(edge: .bottom) {
                 let current = book.context(project: project)
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Active project").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    Text(displayProject(project)).font(.headline).lineLimit(2)
+                    Text("Active project").typeFont(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    Text(displayProject(project)).typeFont(.headline).lineLimit(2)
                     Text(current.day).monospacedDigit()
-                    Text(current.rules.summary).font(.callout).foregroundStyle(.secondary)
+                    Text(current.rules.summary).typeFont(.callout).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading).padding(16)
             }
@@ -201,7 +201,7 @@ private struct RollCallView: View {
                 if let item = archives.first(where: { $0.state == .failed }) ?? archives.first {
                     Text(item.archiveStatus).foregroundStyle(Semantics.warningText)
                 }
-            }.font(.callout)
+            }.typeFont(.callout)
             Image(systemName: book.isIssue(roll) ? "exclamationmark.triangle.fill"
                   : roll.wholeCardVerified ? "checkmark.circle" : "circle.dotted")
                 .foregroundStyle(book.isIssue(roll) ? AnyShapeStyle(Semantics.warningText)
@@ -224,7 +224,7 @@ private struct RollCallView: View {
 
     private func total(_ label: String, _ count: Int, warning: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(count.formatted()).font(Typo.readout)
+            Text(count.formatted()).typeFont(Typo.readout)
                 .foregroundStyle(warning && count > 0 ? Semantics.warningText : Color.primary)
             Text(label).foregroundStyle(.secondary)
         }.accessibilityElement(children: .combine)
@@ -253,7 +253,7 @@ private struct ExpectedRollSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Expected rolls").font(.title2.bold())
+            Text("Expected rolls").typeFont(.title2.bold())
             Text("\(displayProject(context.project)), \(context.day)")
                 .foregroundStyle(.secondary)
             TextField("Camera or sound unit", text: $department)
@@ -263,7 +263,7 @@ private struct ExpectedRollSheet: View {
                 }
             }
             Text("Use the same labels as the offload. Separate rolls with commas or new lines.")
-            TextEditor(text: $names).font(.body.monospaced()).frame(height: 120)
+            TextEditor(text: $names).typeFont(.body.monospaced()).frame(height: 120)
                 .border(Color.secondary.opacity(0.35))
                 .accessibilityLabel("Expected roll labels")
             if !note.isEmpty { Text(note).foregroundStyle(Semantics.warningText) }
@@ -307,7 +307,7 @@ private struct RollDetail: View {
                 if !roll.destinations.isEmpty {
                     let driveUnit = roll.copies == 1 ? "drive" : "drives"
                     Text("\(roll.copies) independent \(driveUnit) verified, \(ByteCountFormatter.string(fromByteCount: roll.bytes, countStyle: .file))")
-                        .font(.headline)
+                        .typeFont(.headline)
                     ForEach(roll.copyFolders, id: \.self) { root in
                         Button {
                             book.verifyPath = root
@@ -321,8 +321,8 @@ private struct RollDetail: View {
                 }
                 ForEach(book.unfinishedBackups(roll)) { item in
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(item.archiveStatus).font(.headline).foregroundStyle(Semantics.warningText)
-                        if item.state == .waiting { Text(item.waitReason) }
+                        Text(item.archiveStatus).typeFont(.headline).foregroundStyle(Semantics.warningText)
+                        if item.state == .waiting { Text(model.backupWaitReason(item)) }
                         if item.state == .failed { Text(item.message).fixedSize(horizontal: false, vertical: true) }
                         Text("To \(item.roll)").lineLimit(1).truncationMode(.middle).help(item.roll)
                             .foregroundStyle(.secondary)
@@ -353,6 +353,9 @@ private struct RollDetail: View {
                             .disabled(model.cardReturnRefusal(roll) != nil)
                             .help("Records a physical return after clearance. Never grants release.")
                     }.disabled(trimmed(recipient).isEmpty)
+                    if let why = model.cardReturnRefusal(roll) {
+                        Text(why).typeFont(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 TextField("Unit", text: $department)
                 TextField("Roll notes", text: $notes, axis: .vertical).lineLimit(2...6)
@@ -361,12 +364,12 @@ private struct RollDetail: View {
                                          notes: notes == roll.notes ? nil : notes)
                 }.disabled(department.isEmpty || (notes == roll.notes && department == roll.department))
                 Divider()
-                Text("Activity").font(.headline)
+                Text("Activity").typeFont(.headline)
                 ForEach(Array(roll.log.reversed().enumerated()), id: \.offset) { _, event in
                     VStack(alignment: .leading, spacing: 3) {
                         Text(event.text)
                         Text("\(event.at.formatted(date: .abbreviated, time: .standard)), \(event.by)")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .typeFont(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
@@ -390,21 +393,21 @@ private struct RollDecision: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if job.isRunning {
-                ProgressView(job.phase.displayName, value: Double(job.bytesFinished),
+                ProgressView(job.activityText, value: Double(job.bytesFinished),
                              total: Double(max(job.bytesTotal, job.bytesFinished, 1)))
             } else if job.verdict == .safeToWipe && !job.destinationCheckPending
                         && !job.restoredFromJournal && model.isCurrentSourceVerdict(job) {
                 Label("Cleared for reuse", systemImage: "checkmark.shield.fill")
-                    .foregroundStyle(Semantics.successText).font(.headline)
+                    .foregroundStyle(Semantics.successText).typeFont(.headline)
             } else {
                 Label(job.restoredFromJournal && !job.onlyApprovalsPending ? "Past offload check" : "Keep the card",
-                      systemImage: "lock.fill").foregroundStyle(Semantics.warningText).font(.headline)
+                      systemImage: "lock.fill").foregroundStyle(Semantics.warningText).typeFont(.headline)
                 if let why = job.destinationAuthorityWithdrawn { Text(why) }
                 ForEach(job.wipeBlockers.filter { reason in
                     !reason.hasPrefix("Pending approval:") &&
                         !(job.isFolderOffload && Job.isRoutineWipeBlocker(reason) && !reason.hasPrefix("selected folder:"))
                 }, id: \.self) { blocker in
-                    Text(Job.plainWipeBlocker(blocker)).font(.callout)
+                    Text(Job.plainWipeBlocker(blocker)).typeFont(.callout)
                 }
                 if job.verdict == .failed || job.verdict == .unverified {
                     Text(job.verdictLine).foregroundStyle(Semantics.dangerText)

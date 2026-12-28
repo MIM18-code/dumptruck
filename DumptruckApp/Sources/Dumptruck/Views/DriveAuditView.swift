@@ -70,6 +70,9 @@ final class DriveAudit: ObservableObject {
             case "progress":
                 guard let index = item["index"] as? Int, let total = item["total"] as? Int else { throw invalid }
                 task.detail = "\(index) of \(total) · \(path)"
+                if let done = item["done"] as? Int, let bytes = item["bytes"] as? Int, bytes > 0 {
+                    task.detail += " · \(Int(min(1, Double(done) / Double(bytes)) * 100))%"
+                }
             case "roll":
                 guard let summary = item["summary"] as? [String: Any],
                       path.hasPrefix("/"), media.contains(where: { path == $0 || path.hasPrefix($0 + "/") })
@@ -162,7 +165,7 @@ struct DriveAuditView: View {
                 Text(task.detail.isEmpty ? "Reading saved checksums…" : task.detail)
                     .lineLimit(1).truncationMode(.middle).monospacedDigit()
             }
-            if let status = audit.result { Text(status).font(.headline) }
+            if let status = audit.result { Text(status).typeFont(.headline) }
             if let error = task.error { Text(error).foregroundStyle(Semantics.dangerText).textSelection(.enabled) }
             if !audit.problems.isEmpty {
                 ScrollView { Text(audit.problems.joined(separator: "\n")).textSelection(.enabled) }
@@ -174,18 +177,18 @@ struct DriveAuditView: View {
                         Image(systemName: row.summary.isClean ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                             .foregroundStyle(row.summary.isClean ? Semantics.successText : Semantics.dangerText)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text((row.path as NSString).lastPathComponent).font(.headline)
+                            Text((row.path as NSString).lastPathComponent).typeFont(.headline)
                             Text(row.path).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                             Text(row.summary.issueCount == 0
                                  ? "\(row.summary.passed) matched"
                                  : "\(row.summary.passed) matched, \(row.summary.issueCount) \(row.summary.issueCount == 1 ? "issue" : "issues")")
-                                .font(.caption)
+                                .typeFont(.caption)
                         }
                     }.tag(row.path).padding(.vertical, 4)
                 }.frame(minWidth: 260)
                 VStack(alignment: .leading, spacing: 10) {
                     if let row = selected {
-                        Text(row.path).font(.headline).textSelection(.enabled)
+                        Text(row.path).typeFont(.headline).textSelection(.enabled)
                         if row.summary.isClean {
                             Label("All recorded files match", systemImage: "checkmark.circle")
                         } else {
@@ -207,7 +210,7 @@ struct DriveAuditView: View {
                         }
                         if !row.summary.fNocache {
                             Text("Some reads may have come from macOS disk cache instead of the drive.")
-                                .font(.caption).foregroundStyle(Semantics.warningText)
+                                .typeFont(.caption).foregroundStyle(Semantics.warningText)
                         }
                     } else {
                         Text("Select a roll to see its checksum results.").foregroundStyle(.secondary)
@@ -231,7 +234,7 @@ struct DriveAuditView: View {
             let count = row.summary.failedCount + row.summary.missingCount
             return Alert(
                 title: Text("Restore \(count) \(count == 1 ? "file" : "files")?"),
-                message: Text("Target\n\(row.path)\n\nSource\n\(donor ?? "")\n\nDumptruck verifies the backup copy and checks each replacement against the target’s original checksums. Replaced files are moved to a separate recovery folder. Stopping early can leave a partially repaired roll."),
+                message: Text("Target\n\(row.path)\n\nSource\n\(donor ?? "")\n\nDumptruck checks each replacement file against the target’s original checksums. Other files on the backup are not checked. Replaced files are moved to a separate recovery folder. Stopping early can leave a partially repaired roll."),
                 primaryButton: .default(Text("Verify and Repair")) { audit.run(model, repair: row, donor: donor) },
                 secondaryButton: .cancel())
         }

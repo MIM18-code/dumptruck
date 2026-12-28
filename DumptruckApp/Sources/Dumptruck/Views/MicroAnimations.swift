@@ -505,10 +505,10 @@ struct EjectGlideBadge: View {
     var body: some View {
         HStack(spacing: 6) {
             Image(systemName: "eject.fill")
-                .font(.caption.weight(.semibold))
+                .typeFont(.caption.weight(.semibold))
                 .foregroundStyle(Semantics.successText)
             Text("Ejected")
-                .font(Typo.evidence)
+                .typeFont(Typo.evidence)
                 .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 8)
@@ -766,14 +766,14 @@ struct MicroAnimationsGallery: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             Text("Dumptruck Micro-Animations")
-                .font(.headline)
+                .typeFont(.headline)
 
             Divider()
 
             // 1. ManifestSealView
             VStack(alignment: .leading, spacing: 6) {
                 Text("1. ManifestSealView (FlowColumn sealing checklist row)")
-                    .font(Typo.evidence)
+                    .typeFont(Typo.evidence)
                     .foregroundStyle(.secondary)
                 HStack(spacing: 16) {
                     ManifestSealView(state: .idle, size: 20)
@@ -796,12 +796,12 @@ struct MicroAnimationsGallery: View {
             // 2. VolumeArrivalPulse
             VStack(alignment: .leading, spacing: 6) {
                 Text("2. VolumeArrivalPulse (Rail Available rows)")
-                    .font(Typo.evidence)
+                    .typeFont(Typo.evidence)
                     .foregroundStyle(.secondary)
                 HStack(spacing: 12) {
                     HStack {
                         Image(systemName: "sdcard.fill").foregroundStyle(Semantics.sourceText)
-                        Text("CAM_A_ROLL04").font(.caption.monospaced())
+                        Text("CAM_A_ROLL04").typeFont(.caption.monospaced())
                     }
                     .padding(8)
                     .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
@@ -819,7 +819,7 @@ struct MicroAnimationsGallery: View {
             // 3. MilestoneTicksOverlay
             VStack(alignment: .leading, spacing: 6) {
                 Text("3. MilestoneTicksOverlay (JobHeaderBand & LaneTrack)")
-                    .font(Typo.evidence)
+                    .typeFont(Typo.evidence)
                     .foregroundStyle(.secondary)
                 VStack(spacing: 8) {
                     ZStack(alignment: .leading) {
@@ -840,12 +840,12 @@ struct MicroAnimationsGallery: View {
             // 4. EjectGlideView
             VStack(alignment: .leading, spacing: 6) {
                 Text("4. EjectGlideView (SourceCard on clean eject)")
-                    .font(Typo.evidence)
+                    .typeFont(Typo.evidence)
                     .foregroundStyle(.secondary)
                 HStack(spacing: 14) {
                     HStack {
                         Image(systemName: "sdcard.fill").foregroundStyle(Semantics.sourceText)
-                        Text("SONY_FX6_A01").font(.caption.monospaced())
+                        Text("SONY_FX6_A01").typeFont(.caption.monospaced())
                     }
                     .padding(8)
                     .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
@@ -865,7 +865,7 @@ struct MicroAnimationsGallery: View {
             // 5. TopUpPourView
             VStack(alignment: .leading, spacing: 6) {
                 Text("5. TopUpPourView (BenchCard continuation banner)")
-                    .font(Typo.evidence)
+                    .typeFont(Typo.evidence)
                     .foregroundStyle(.secondary)
                 HStack(spacing: 16) {
                     TopUpPourView(existingFraction: topUpLevel, targetFraction: 0.85, isPouring: true)

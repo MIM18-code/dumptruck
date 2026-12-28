@@ -1,16 +1,16 @@
 """Read-only drive audits and operator-initiated, checksum-bound repairs."""
 
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import ctypes
 import errno
 import fcntl
 import hashlib
 import json
 import os
-import shutil
 import stat
 import sys
+import time
 from uuid import uuid4
 
 from . import cli, engine, hasher, macio, mhl
@@ -105,6 +105,19 @@ def _discover(root, fd):
     return rolls, problems
 
 
+def _byte_progress(notify, **fields):
+    """Repeat a roll's progress event with byte counts, at most once a second."""
+    last = time.monotonic()
+
+    def report(done, total):
+        nonlocal last
+        now = time.monotonic()
+        if now - last >= 1:
+            last = now
+            notify("progress", **fields, done=done, bytes=total)
+    return report
+
+
 def audit(root, notify=emit):
     root = os.path.abspath(root)
     with directory(root) as fd:
@@ -113,7 +126,8 @@ def audit(root, notify=emit):
             problems.append("No ASC MHL histories found. Choose a backup whose rolls have saved checksums.")
         failed = 0
         for number, (folder, pin) in enumerate(rolls.items(), 1):
-            notify("progress", path=folder, index=number, total=len(rolls))
+            place = dict(path=folder, index=number, total=len(rolls))
+            notify("progress", **place)
             _bound(root, fd)
             confirmation = None
             unavailable = None
@@ -122,7 +136,8 @@ def audit(root, notify=emit):
                     if (os.fstat(roll).st_dev, os.fstat(roll).st_ino) != pin:
                         raise OSError("Roll changed after discovery")
                     changes = {}
-                    result, status = cli.verify_folder(folder, expected_pin=pin, repairs=changes)
+                    result, status = cli.verify_folder(folder, expected_pin=pin, repairs=changes,
+                                                       progress=_byte_progress(notify, **place))
                     if changes and not any(result[k + "_count"] for k in
                                            ("chain_problems", "unverifiable", "new")):
                         unavailable = _repair_unavailable(roll)
@@ -166,8 +181,19 @@ def _check_repair_name(rel):
         raise RuntimeError(f"Refusing to replace a bookkeeping file: {rel}")
 
 
+class DonorError(RuntimeError):
+    """The backup chosen for a repair could not give a good file."""
+
+
 def _stage(donor, rel, staging, record):
-    source, owned, _, _, _ = hasher._open_relative_regular(donor, rel)
+    def unreadable(exc):
+        return DonorError(f"Could not read {rel} on the backup ({exc.strerror or exc}). "
+                            "Choose another copy.")
+
+    try:
+        source, owned, _, _, _ = hasher._open_relative_regular(donor, rel)
+    except OSError as exc:
+        raise unreadable(exc) from exc
     with ExitStack() as stack:
         for fd in owned:
             stack.callback(os.close, fd)
@@ -179,9 +205,24 @@ def _stage(donor, rel, staging, record):
         stack.callback(os.close, out)
         target = os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                          0o600, dir_fd=out)
+
+        def discard(failure, *_):
+            # Nothing was displaced yet. Don't leave a bad file in a folder
+            # named for recovered originals.
+            if failure:
+                with suppress(OSError):
+                    os.unlink(leaf, dir_fd=out)
+        stack.push(discard)
         with os.fdopen(target, "wb") as stream:
             macio.setup_dest_write_fd(target)
-            shutil.copyfileobj(data, stream, hasher.CHUNK_SIZE)
+            while True:
+                try:
+                    chunk = data.read(hasher.CHUNK_SIZE)
+                except OSError as exc:
+                    raise unreadable(exc) from exc
+                if not chunk:
+                    break
+                stream.write(chunk)
             stream.flush()
             os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
             os.fchmod(target, info.st_mode & 0o666)
@@ -195,7 +236,8 @@ def _stage(donor, rel, staging, record):
         if macio.IS_MACOS and not cold:
             raise RuntimeError(f"Could not read the replacement directly from the drive for {rel}")
         if identity[2] != record["size"] or hashes != record["hashes"]:
-            raise RuntimeError(f"Replacement failed the original checksum for {rel}")
+            raise DonorError(f"{rel} on the backup does not match the original checksum. "
+                             "Choose another copy.")
         return identity
 
 
@@ -311,21 +353,33 @@ def repair(folder, donor, notify=emit, *, confirmed):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         history = _records(folder, roll)
         manifest, _ = history
-        notify("progress", path=folder, index=1, total=3)
+        place = dict(path=folder, index=1, total=2)
+        notify("progress", **place)
         changes = {}
-        result, _ = cli.verify_folder(folder, expected_pin=pin, repairs=changes)
+        result, _ = cli.verify_folder(folder, expected_pin=pin, repairs=changes,
+                                      progress=_byte_progress(notify, **place))
         notify("roll", path=folder, summary=result)
         if (result["chain_problems_count"] or result["new_count"]
                 or result["unverifiable_count"] or not changes):
             raise RuntimeError("Repair needs missing or damaged files and an otherwise intact roll.")
         if confirmed != repair_token(pin, history, changes):
             raise RuntimeError("The original damage or manifest changed. Scan again before repairing.")
-        notify("progress", path=donor, index=2, total=3)
-        source, _ = _records(donor, good)
-        donor_result, code = cli.verify_folder(donor)
-        notify("roll", path=donor, summary=donor_result)
-        if code:
-            raise RuntimeError("The donor failed verification. Choose a different copy.")
+        # Only the needed files are read there. _stage checks each one against
+        # the target's own record, so other damage on the donor does not matter.
+        def report_donor():
+            """A bad file here may be another job's cleared copy. Check the
+            whole roll and report it, so its clearance is withdrawn."""
+            where = dict(path=donor, index=2, total=2)
+            notify("progress", **where)
+            found, bad = cli.verify_folder(donor, progress=_byte_progress(notify, **where))
+            if bad:
+                notify("roll", path=donor, summary=found)
+
+        try:
+            source, _ = _records(donor, good)
+        except (OSError, RuntimeError):
+            report_donor()
+            raise
         for rel in changes:
             _check_repair_name(rel)
             row = source.get(rel)
@@ -345,7 +399,22 @@ def repair(folder, donor, notify=emit, *, confirmed):
         staged = {}
         for index, rel in enumerate(changes, 1):
             notify("progress", path=rel, index=index, total=len(changes))
-            staged[rel] = _stage(good, rel, staging, manifest[rel])
+            try:
+                staged[rel] = _stage(good, rel, staging, manifest[rel])
+            except BaseException as exc:
+                # Nothing was displaced yet, so these are only the donor's
+                # files. Don't leave them named as recovered originals.
+                for done, identity in staged.items():
+                    with suppress(OSError):
+                        if hasher.file_identity_at(staging, done) == identity:
+                            at = engine._secure_leaf_fd(staging, os.path.dirname(done))
+                            try:
+                                os.unlink(os.path.basename(done), dir_fd=at)
+                            finally:
+                                os.close(at)
+                if isinstance(exc, DonorError):
+                    report_donor()
+                raise
         if _records(folder, roll) != history:
             raise RuntimeError("The original roll's checksum record changed during recovery.")
         for rel, before in changes.items():
@@ -355,8 +424,10 @@ def repair(folder, donor, notify=emit, *, confirmed):
             if not engine._lock_is_named(roll, lock):
                 raise RuntimeError("The roll lock changed during recovery.")
             _restore(roll, staging, rel, before, staged[rel])
-        notify("progress", path=folder, index=3, total=3)
-        final, status = cli.verify_folder(folder, expected_pin=pin)
+        place["index"] = 2
+        notify("progress", **place)
+        final, status = cli.verify_folder(folder, expected_pin=pin,
+                                          progress=_byte_progress(notify, **place))
         notify("roll", path=folder, summary=final)
         if status or _records(folder, roll) != history:
             raise RuntimeError(f"Recheck failed. Inspect the roll and {recovery} before using it.")

@@ -72,6 +72,19 @@ public enum CardFolderClaims {
         return false
     }
 
+    /// How many cards on record wrote this folder. A drive formatted and
+    /// reused under the same name leaves two, and the engine then goes by
+    /// the first, so only a single claim says whose folder it is.
+    static func claims(on lane: String, registry: [Record],
+                       resolve: (String) -> String = { ($0 as NSString).resolvingSymlinksInPath }) -> Int {
+        let laneKeys = BatchCardNaming.pathKeys(lane, resolve: resolve)
+        return registry.filter { record in
+            record.destinations.contains {
+                !BatchCardNaming.pathKeys($0, resolve: resolve).isDisjoint(with: laneKeys)
+            }
+        }.count
+    }
+
     /// True when `lane` (a destination's folder for the card named `label`)
     /// holds another card's footage. `datasetID` is the staged card's own
     /// record, nil for a card not on record and for picked files.

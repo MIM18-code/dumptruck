@@ -1,5 +1,6 @@
 import CoreServices
 import Foundation
+import SwiftUI
 
 /// Regression checks for the Codex desktop QA of 2026-09-15.
 /// DT-QA-01: the model republishes only on a real preference change.
@@ -17,6 +18,22 @@ enum DesktopQACheck {
     @inline(__always)
     static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
         guard condition() else { fatalError(message) }
+    }
+
+    /// The Text Size setting changed nothing on macOS until 0.8.3.
+    @MainActor
+    private static func checkTextSizes() {
+        func height(_ font: TypeFont, _ scale: TextScale) -> CGFloat {
+            NSHostingView(rootView: Text("A001 verified").typeFont(font)
+                .environment(\.textFactor, scale.factor)).fittingSize.height
+        }
+        for font in [TypeFont.caption, .body, .title2, Typo.safety, Typo.evidence, Typo.readout] {
+            let sizes = TextScale.allCases.map { height(font, $0) }
+            require(sizes[0] < sizes[1] && sizes[1] < sizes[2], "larger text sizes must draw larger: \(sizes)")
+        }
+        let plain = NSHostingView(rootView: Text("A001 verified").font(.caption)).fittingSize
+        let ours = NSHostingView(rootView: Text("A001 verified").typeFont(.caption)).fittingSize
+        require(plain == ours, "the default size must stay the system's own: \(plain) \(ours)")
     }
 
     @MainActor
@@ -645,7 +662,7 @@ enum DesktopQACheck {
         model.jobs.append(busy)
         require(!model.stageRetry(retryJob), "a retry onto a drive another job is writing is refused")
         let busyRefusal = model.retryRefusals[retryJob.id] ?? ""
-        require(busyRefusal.hasPrefix("BUSY is still using") && busyRefusal.contains("Stage Retry again"),
+        require(busyRefusal.hasPrefix("BUSY is still using") && busyRefusal.contains("Try again when"),
                 "the card names the busy job: \(busyRefusal)")
         model.dismissRetryRefusal(retryJob.id)
         require(model.retryRefusals[retryJob.id] == nil, "the card's refusal can be dismissed")
@@ -1809,6 +1826,7 @@ enum DesktopQACheck {
         // stands between a damaged copy and a green badge.
         require(!oneDrive.verifiedNeedsAttention && oneDrive.verdictLine == "VERIFIED",
                 "one drive is a clean VERIFIED")
+        require(JobHeaderBand.offersCopyAgain(oneDrive), "a clean VERIFIED offers Stage Again, not a retry")
         for routine in ["picked files: this run copied chosen files, not a whole card",
                         "no consistent second source read this run",
                         "3 file(s) accepted on prior-generation trust on at least one destination without re-verification this run (--reverify-existing re-reads them)",
@@ -1829,6 +1847,7 @@ enum DesktopQACheck {
             require(oneDrive.verifiedNeedsAttention && oneDrive.verdictLine == "VERIFIED · KEEP CARD",
                     "a serious reason read as a clean VERIFIED: \(serious)")
             require(oneDrive.attentionBlockers == [serious], "the amber card must name \(serious)")
+            require(!JobHeaderBand.offersCopyAgain(oneDrive), "a card needing attention keeps Stage Retry: \(serious)")
         }
         oneDrive.wipeBlockers = ["copies span only 1 known physical device(s); 2+ required"]
         // The History row shows amber only for attention reasons.
@@ -1881,7 +1900,7 @@ enum DesktopQACheck {
         require(shelfModel.allDoneSummary == nil, "no summary while a card is still running")
         doneB.phase = .done
         shelfModel.noteFinishedForAllDone(doneB)
-        require(shelfModel.allDoneSummary == AllDoneSummary(line: "All 2 cards verified.", tone: .good),
+        require(shelfModel.allDoneSummary == AllDoneSummary(line: "Last run: 2 cards verified.", tone: .good),
                 "two clean cards summarize as verified, got \(String(describing: shelfModel.allDoneSummary))")
         // Damage found later turns the same strip amber instead of leaving
         // an all-clear standing.
@@ -1899,7 +1918,7 @@ enum DesktopQACheck {
         require(shelfModel.allDoneSummary == nil, "a queued card keeps the batch open")
         serialB.phase = .done
         shelfModel.noteFinishedForAllDone(serialB)
-        require(shelfModel.allDoneSummary == AllDoneSummary(line: "All 2 cards verified.", tone: .good),
+        require(shelfModel.allDoneSummary == AllDoneSummary(line: "Last run: 2 cards verified.", tone: .good),
                 "a one-at-a-time batch still gets its summary")
         // Amber results reach the Dock and menu bar, and a clean retry of
         // the same card clears them.
@@ -1917,7 +1936,7 @@ enum DesktopQACheck {
                      settled("FAST", verified: false),
                      settled("BAD", verified: false, phase: .failed)]
         require(AllDoneSummary.from(mixed)
-                    == AllDoneSummary(line: "All 4 cards done: 1 verified, 2 need a look, 1 failed.", tone: .failed),
+                    == AllDoneSummary(line: "Last run, 4 cards: 1 verified, 2 need a look, 1 failed.", tone: .failed),
                 "got \(String(describing: AllDoneSummary.from(mixed)))")
         require(AllDoneSummary.from(Array(mixed.prefix(2)))?.tone == .attention,
                 "an amber card keeps the summary amber")
@@ -1943,6 +1962,20 @@ enum DesktopQACheck {
         }
         shelfModel.jobs = [oneDrive]
         ejectStateAgrees("a stale single-drive verdict")
+        // Paths kept for drawing must never answer an eject: after a link
+        // moves, the click resolves it again.
+        let linkA = root.appendingPathComponent("link-target-a").path
+        let link = root.appendingPathComponent("link-to-card").path
+        try FileManager.default.createDirectory(atPath: linkA, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: linkA)
+        require(!shelfModel.forDisplay { shelfModel.pathsOverlap(link, shelfRoot) }, "the link starts elsewhere")
+        try FileManager.default.removeItem(atPath: link)
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: shelfRoot)
+        require(shelfModel.pathsOverlap(link, shelfRoot), "an action must resolve the path again")
+        shelfModel.refreshVolumes()
+        require(shelfModel.forDisplay { shelfModel.pathsOverlap(link, shelfRoot) },
+                "a drive change must drop the kept paths")
+        shelfModel.volumes = [shelfVolume]
         // Ejecting after a verified copy only ends a read: one click, no
         // sheet (tester feedback, 2026-11-03).
         // This fixture has no live source session, so its verdict is stale:
@@ -2360,6 +2393,7 @@ enum DesktopQACheck {
         // A wrap-time eject keeps the historical words beside the amber line.
         require(ejectedJob.verdictLine == Job.Verdict.safeToWipe.displayLine,
                 "an ejected drive turned the historical SAFE words into KEEP CARD")
+        checkTextSizes()
         checkArcadeControls()
         // The Dump Yard sheet covers the job card, so it repeats the keep-card
         // qualifiers. A routine eject stays a quiet line, not an alarm row.

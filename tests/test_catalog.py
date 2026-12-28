@@ -7,15 +7,17 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
 import wave
 
-from dumptruck import catalog, cli, media, qc, receipts, reread
+from dumptruck import catalog, cli, engine, macio, media, qc, receipts, reread
 
 
 def make_prores(path, *extra):
@@ -238,6 +240,133 @@ class CatalogTest(unittest.TestCase):
         original = media.thumbnails(str(clip), entry["probe"]["duration_s"], slate_first=True)
         self.assertEqual([pos for pos, _ in original[:2]], ["0%", "50%"])
         self.assertEqual(entry["thumbs"], original)
+
+    def test_parallel_probes_report_the_same_rows_in_order(self):
+        names = ["C1.mov", "R1.braw", "C2.mov", "notes.xml", "X1.mxf", "C3.mov", "bad.mov", "C4.wav"]
+        for name in names:
+            (self.card / name).write_bytes(name.encode())
+        helpers = []
+
+        def probe(path):
+            name = os.path.basename(path)
+            time.sleep(0.05 if name == "C1.mov" else 0)
+            if name == "bad.mov":
+                return None
+            width = 0 if name == "X1.mxf" else 1920
+            return {"duration_s": 1.0, "container": name, "timecode": None, "audio": None,
+                    "video": {"codec": "h264", "width": width, "height": 1080, "fps": 24.0}}
+
+        def helper(path, *args, **kwargs):
+            helpers.append((os.path.basename(path), threading.current_thread() is threading.main_thread()))
+            return None, "not built"
+
+        def run(workers):
+            events = []
+            with patch.object(media, "_probe_workers", return_value=workers):
+                rows = media.analyze_card(str(self.card), names, event=events.append)
+            return json.dumps(rows), events
+
+        with patch.object(media, "probe", probe), patch.object(media, "probe_arri", helper), \
+                patch.dict(media.PROBE_REGISTRY, {".braw": helper}), \
+                patch.object(media, "thumbnails", lambda path, *a, **kw: [("0%", os.path.basename(path))]):
+            serial, parallel = run(1), run(4)
+        self.assertEqual(serial, parallel)
+        self.assertEqual([e["n"] for e in parallel[1]], [1, 2, 3, 5, 6, 7, 8])
+        self.assertEqual(helpers, [("R1.braw", True), ("X1.mxf", True)] * 2)
+
+    def test_only_solid_state_drives_get_parallel_probes(self):
+        for stores, solid, workers in ((frozenset(["disk1", "disk2"]), [True, True], media.PROBE_WORKERS),
+                                       (frozenset(["disk1", "disk2"]), [True, False], 1),
+                                       (frozenset(["disk1"]), [None], 1),
+                                       (frozenset(["disk1"]), OSError("gone"), 1),
+                                       (macio.UNKNOWN_DEVICE, AssertionError("asked"), 1)):
+            with self.subTest(stores=stores, solid=solid), \
+                    patch.object(macio, "physical_stores", return_value=stores), \
+                    patch.object(engine, "_device_is_solid_state", side_effect=solid):
+                self.assertEqual(media._probe_workers(str(self.card)), workers)
+
+    def test_stop_ends_parallel_probes_at_once(self):
+        tools = self.base / "tools"
+        tools.mkdir()
+        started = self.base / "started"
+        started.touch()
+        fake = tools / "ffprobe"
+        fake.write_text(f'#!/bin/sh\necho $$ >> "{started}"\nexec /bin/sleep 60\n')
+        fake.chmod(0o755)
+        names = [f"C{i:02}.mov" for i in range(12)]
+
+        def stop():
+            deadline = time.monotonic() + 20
+            while len(started.read_text().split()) < 4 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            os.kill(os.getpid(), signal.SIGINT)
+
+        with patch.dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}"), \
+                patch.object(media, "_probe_workers", return_value=4):
+            stopper = threading.Thread(target=stop)
+            stopper.start()
+            begun = time.monotonic()
+            with self.assertRaises(KeyboardInterrupt):
+                media.analyze_card(str(self.card), names)
+            self.assertLess(time.monotonic() - begun, 30)
+            stopper.join()
+        pids = started.read_text().split()
+        self.assertEqual(len(pids), 4)
+        for pid in pids:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(pid), 0)
+
+    def test_stopped_roll_check_keeps_finished_clips(self):
+        for number in (2, 3):
+            shutil.copy(self.card / "Mic 1.wav", self.card / f"Mic {number}.wav")
+        run = self.transfer(self.card, self.a)
+        catalog.refresh(self.db)
+        root = str(self.a / "S001")
+        ids = {r["relative"]: r["id"] for r in catalog.search(self.db, run=run)["rows"]}
+
+        def saved(name):
+            data = catalog.detail(self.db, ids[name])
+            return data["clip"]["status"], data["findings"]
+
+        def check(row, path, _):
+            if row["relative"] == stop_at:
+                raise KeyboardInterrupt
+            return qc.Result(row["id"], row["relative"], path, {}, [], "Passed")
+
+        unchecked = "Roll continuity was not checked."
+        with patch.object(qc, "check", check):
+            stop_at = "Mic 2.wav"
+            with self.assertRaises(KeyboardInterrupt):
+                qc.scan(self.db, run, root)
+            self.assertEqual(saved("Mic 1.wav"), ("Passed", [unchecked]))
+            self.assertEqual(saved("Mic 2.wav"), ("", []))
+            # A finished run replaces the interim note with its own findings.
+            stop_at = None
+            gap = "Missing segment or frame number 0."
+            with patch.object(qc, "continuity", lambda results: results[0].flag(gap)):
+                qc.scan(self.db, run, root)
+            self.assertEqual(saved("Mic 1.wav"), ("Check", [gap]))
+            self.assertEqual(saved("Mic 2.wav"), ("Passed", []))
+            # Stopping a rerun does not lose what the last full run found.
+            stop_at = "Mic 2.wav"
+            for _ in range(2):
+                with self.assertRaises(KeyboardInterrupt):
+                    qc.scan(self.db, run, root)
+                self.assertEqual(saved("Mic 1.wav"), ("Check", [gap, unchecked]))
+            qc.scan(self.db, run, root, clip=ids["Mic 1.wav"])
+            self.assertEqual(saved("Mic 1.wav"), ("Passed", []))
+
+    def test_continuity_findings_are_recognized_when_saved_again(self):
+        def item(name, **video):
+            return qc.Result(name, name, name, {"video": video, "timecode": "01:00:00:00"}, [], "Passed", frames=24)
+
+        base = dict(codec="hevc", width=1920, height=1080, fps=24)
+        roll = [item("A_001.R3D", **base), item("A_002.R3D", **base), item("A_004.R3D", **base),
+                item("B.mov", **{**base, "fps": 25}), item("C.mov", **{**base, "width": 1280})]
+        qc.continuity(roll)
+        notes = {note for clip in roll for note in clip.findings}
+        self.assertEqual({p for p in qc._CONTINUITY if any(n.startswith(p) for n in notes)}, set(qc._CONTINUITY))
+        self.assertTrue(all(note.startswith(qc._CONTINUITY) for note in notes), notes)
 
     @unittest.skipUnless(shutil.which("ffprobe") and shutil.which("ffmpeg"), "media tools required")
     def test_prores_slice_threads_keep_software_decode_errors(self):

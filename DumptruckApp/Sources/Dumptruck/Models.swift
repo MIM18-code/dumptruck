@@ -732,6 +732,8 @@ final class Job: ObservableObject, Identifiable {
         return out
     }
     @Published var destinationCheckPending = false
+    /// The copy check was dropped before it finished: the card left the workbench.
+    var destinationCheckAbandoned = false
     private var copyProgressByPath: [String: Int64] = [:]
     private(set) var copyBytesRead: Int64 = 0
     private(set) var trustedBytesNotRead: Int64 = 0
@@ -1465,13 +1467,13 @@ struct AllDoneSummary: Equatable {
         }.count
         let verified = jobs.count - failed - look
         if failed == 0, look == 0 {
-            return AllDoneSummary(line: "All \(jobs.count) \(unit) verified.", tone: .good)
+            return AllDoneSummary(line: "Last run: \(jobs.count) \(unit) verified.", tone: .good)
         }
         var parts: [String] = []
         if verified > 0 { parts.append("\(verified) verified") }
         if look > 0 { parts.append("\(look) \(look == 1 ? "needs" : "need") a look") }
         if failed > 0 { parts.append("\(failed) failed") }
-        return AllDoneSummary(line: "All \(jobs.count) \(unit) done: " + parts.joined(separator: ", ") + ".",
+        return AllDoneSummary(line: "Last run, \(jobs.count) \(unit): " + parts.joined(separator: ", ") + ".",
                               tone: failed > 0 ? .failed : .attention)
     }
 }

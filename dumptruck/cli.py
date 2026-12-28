@@ -758,13 +758,16 @@ def cmd_verify(args):
                   "when the folder is idle.", file=sys.stderr)
     return exit_code
 
-def verify_folder(folder, allow_new=False, *, expected_pin=None, repairs=None):
+def verify_folder(folder, allow_new=False, *, expected_pin=None, repairs=None, progress=None):
     """Re-read checksums against a card folder's ASC MHL history.
 
     The selected root is opened once with O_NOFOLLOW and all media reads and
     completeness traversal stay beneath that descriptor.  A path/root/nested
     replacement is reported as unverifiable; it can never produce authority
     for a source card or a Job verdict.
+
+    ``progress(done, total)`` receives byte counts during the reads. It is
+    advisory and cannot change the result.
     """
     card_root = os.path.normpath(folder)
     t0 = time.time()
@@ -845,7 +848,22 @@ def verify_folder(folder, allow_new=False, *, expected_pin=None, repairs=None):
                                    seconds=time.time() - t0, f_nocache=False)
             return summary, 1
 
+        total = sum(info["size"] for info in manifest.values())
+        finished = reading = size = 0
+
+        def count(n):
+            nonlocal reading, progress
+            reading += n
+            if progress is not None:
+                try:
+                    progress(min(finished + reading, total), total)
+                except Exception:  # noqa: BLE001 — must not mark a file unreadable
+                    progress = None
+
         for rel, info in sorted(manifest.items()):
+            # Files skipped or missing below still count toward the total.
+            finished, reading = finished + size, 0
+            size = info["size"]
             if not isinstance(rel, str) or len(rel.encode("utf-8")) > hasher.MAX_RELATIVE_PATH_BYTES:
                 unverifiable.append(str(rel))
                 continue
@@ -857,7 +875,7 @@ def verify_folder(folder, allow_new=False, *, expected_pin=None, repairs=None):
             try:
                 got, nocache, identity_at_read = hasher.hash_file_at(
                     root_fd, rel, [fmt], fd_setup=setup_read,
-                    with_identity=True)
+                    with_identity=True, progress=count)
                 hashed_count += 1
                 f_nocache_all = f_nocache_all and nocache
             except FileNotFoundError:

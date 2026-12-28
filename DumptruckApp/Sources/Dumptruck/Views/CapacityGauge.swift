@@ -58,7 +58,7 @@ struct CapacityGauge: View {
                 Text(belowFullCard
                      ? "\(bytesString(free)) free, full card is \(bytesString(needed ?? 0))"
                      : "\(bytesString(free)) free of \(bytesString(total))")
-                    .font(belowFullCard ? Typo.safety.monospacedDigit()
+                    .typeFont(belowFullCard ? Typo.safety.monospacedDigit()
                                         : Typo.evidence.monospacedDigit())
                     .foregroundStyle(belowFullCard ? Semantics.warningText : Typo.factInk)
             }
@@ -83,7 +83,7 @@ struct FullnessGauge: View {
                     fraction: Double(total - free) / Double(total),
                     tint: .secondary)
                 Text("\(bytesString(total - free)) on card")
-                    .font(Typo.evidence.monospacedDigit())
+                    .typeFont(Typo.evidence.monospacedDigit())
                     .foregroundStyle(Typo.factInk)
             }
             .help("How much footage is on the card, not transfer progress")

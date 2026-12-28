@@ -8,6 +8,7 @@ Every setter returns whether the syscall actually succeeded — the attestation
 must reflect reality, never assumption (bug-hunt finding: hard-coded flags).
 """
 
+import ctypes
 import fcntl
 import functools
 import os
@@ -37,18 +38,35 @@ def needs_write_watch(fd):
     return not (os.fstatvfs(fd).f_flag & os.ST_RDONLY)
 
 
+def _sysctl_int(name):
+    """An integer kernel setting, or None when it cannot be read."""
+    try:
+        value = ctypes.c_int()
+        size = ctypes.c_size_t(ctypes.sizeof(value))
+        if ctypes.CDLL(None).sysctlbyname(name.encode(), ctypes.byref(value),
+                                          ctypes.byref(size), None, ctypes.c_size_t(0)) == 0:
+            return value.value
+    except (OSError, AttributeError):
+        pass
+    return None
+
+
 def _watch_fd_limit():
     # Finder-launched engines can inherit a 256-file soft limit. Leave room
     # for workers, directory walks and receipts even when a hard limit applies.
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    target = min(65536, hard)
+    files, vnodes = _sysctl_int("kern.maxfilesperproc"), _sysctl_int("kern.maxvnodes")
+    # Every open file pins a vnode. Leave half of them for the rest of the Mac.
+    target = min(hard, files, vnodes // 2) if files and vnodes else min(65536, hard)
     if soft < target:
         try:
             resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
-            soft = target
         except (OSError, ValueError):
             pass
-    return soft - 64
+        # macOS can grant less than it was asked for.
+        soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    # A soft limit can start above what the system will really open.
+    return min(soft, target) - 64
 
 
 class WriteWatch:
@@ -61,7 +79,7 @@ class WriteWatch:
     SOURCE = "A file on the card changed during the check. Keep the card and offload again."
     COPY = "A backup file changed during the check. Keep the card and verify the copies again."
     UNAVAILABLE = ("Dumptruck could not watch every file for changes. Keep the card. "
-                   "Close other apps or write-protect the card and try again.")
+                   "Write-protect the card or use APFS backup drives and try again.")
 
     def __init__(self):
         self._devices = set()

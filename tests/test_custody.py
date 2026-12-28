@@ -5,13 +5,14 @@ import ctypes
 import errno
 import fcntl
 import io
+import itertools
 import json
 import os
 from pathlib import Path
 import shutil
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from dumptruck import cli, engine, macio, maintenance, mhl, receipts, review
 
@@ -366,6 +367,30 @@ class Cards(unittest.TestCase):
             self.assertLessEqual(len(os.listdir("/dev/fd")), before)
         self.command("verify", self.a / "A001")
 
+    def test_watch_limit_follows_the_system(self):
+        def limit(soft, hard, kernel, granted=None):
+            now = [soft]
+
+            def grant(_, wanted):
+                now[0] = min(wanted[0], granted or wanted[0])
+
+            with patch.object(macio, "_sysctl_int", side_effect=kernel.get), \
+                    patch.object(macio.resource, "getrlimit", side_effect=lambda _: (now[0], hard)), \
+                    patch.object(macio.resource, "setrlimit", side_effect=grant):
+                return macio._watch_fd_limit()
+
+        endless = macio.resource.RLIM_INFINITY
+        kernel = {"kern.maxfilesperproc": 245760, "kern.maxvnodes": 263168}
+        self.assertEqual(limit(256, endless, kernel), 131584 - 64)
+        self.assertEqual(limit(256, endless, {**kernel, "kern.maxfilesperproc": 90000}), 90000 - 64)
+        self.assertEqual(limit(256, 4096, kernel), 4096 - 64)
+        self.assertEqual(limit(256, endless, kernel, granted=10240), 10240 - 64)
+        self.assertEqual(limit(endless, endless, kernel), 131584 - 64)
+        self.assertEqual(limit(256, endless, {"kern.maxvnodes": 263168}), 65536 - 64)
+        if macio.IS_MACOS:
+            self.assertGreater(macio._sysctl_int("kern.maxvnodes"), 0)
+        self.assertIsNone(macio._sysctl_int("kern.dumptruck_no_such_setting"))
+
     @unittest.skipUnless(macio.IS_MACOS, "macOS file notifications")
     def test_coarse_clock_watch_covers_review_and_verify(self):
         self.enterContext(patch.object(macio, "needs_write_watch", return_value=True))
@@ -660,7 +685,7 @@ class Cards(unittest.TestCase):
                     checked.append(fields["path"])
 
             maintenance.repair(target, donor, record, confirmed=token)
-            self.assertEqual(checked, list(map(str, (target, donor, target))))
+            self.assertEqual(checked, [str(target), str(target)])
             self.assertEqual(broken.read_bytes(), (self.card / "FIRST/take.wav").read_bytes())
             self.assertTrue(self.audit(root / "Backup", success=True))
 
@@ -827,8 +852,74 @@ class Cards(unittest.TestCase):
             self.repair(target, self.b / "A001", data["confirmation"])
         self.assertEqual(len(list(self.a.iterdir())), 1)
         self.change(self.b / "A001/SECOND/take.wav")
-        with self.assertRaisesRegex(RuntimeError, "failed verification"):
+        before = self.tree(target)
+        with self.assertRaisesRegex(RuntimeError, "SECOND/take.wav on the backup .* Choose another copy"):
             self.repair(target, self.b / "A001", self.audit(target)[0]["confirmation"])
+        # The bad donor is reported too: another job may have cleared on it.
+        token, events = self.audit(target)[0]["confirmation"], []
+        with self.assertRaises(RuntimeError):
+            maintenance.repair(target, self.b / "A001", confirmed=token,
+                               notify=lambda event, **fields: events.append((event, fields)))
+        donor, = [f["summary"] for e, f in events if e == "roll" and f["path"] == str(self.b / "A001")]
+        self.assertEqual((donor["failed_count"], donor["missing_count"]), (1, 0))
+        self.assertEqual(self.tree(target), before)
+        # The bad replacement does not stay behind as a recovered original.
+        self.assertEqual(list(self.a.glob("Recovered originals */SECOND/*")), [])
+        (self.b / "A001/SECOND/take.wav").unlink()
+        with self.assertRaisesRegex(RuntimeError, "Could not read SECOND/take.wav on the backup"):
+            self.repair(target, self.b / "A001", self.audit(target)[0]["confirmation"])
+        self.assertEqual(self.tree(target), before)
+
+    def test_a_failed_repair_leaves_no_donor_files_behind(self):
+        self.copy()
+        target, donor = self.a / "A001", self.b / "A001"
+        for name in ("FIRST/take.wav", "SECOND/take.wav"):
+            self.change(target / name)
+        token = self.audit(target)[0]["confirmation"]
+        self.change(donor / "SECOND/take.wav")
+        with self.assertRaisesRegex(RuntimeError, "SECOND/take.wav on the backup"):
+            self.repair(target, donor, token)
+        self.assertEqual([p for p in self.a.glob("Recovered originals */**/*") if p.is_file()], [])
+
+    def test_two_damaged_copies_can_repair_each_other(self):
+        self.copy()
+        first, second = self.a / "A001", self.b / "A001"
+        self.change(first / "FIRST/take.wav")
+        self.change(second / "SECOND/take.wav")
+        for target, donor in ((first, second), (second, first)):
+            self.repair(target, donor, self.audit(target)[0]["confirmation"])
+            self.audit(target, success=True)
+
+    def test_audit_and_repair_report_bytes_inside_a_roll(self):
+        self.copy()
+        target = self.a / "A001"
+        self.change(target / "FIRST/take.wav")
+        clock = itertools.count()
+        events = []
+
+        def note(event, **fields):
+            events.append((event, fields))
+
+        def moving():
+            return [f for e, f in events if e == "progress" and "bytes" in f]
+
+        with patch.object(maintenance.time, "monotonic", side_effect=lambda: next(clock)):
+            maintenance.audit(target, note)
+            token = next(f for e, f in events if e == "roll")["confirmation"]
+            total = sum(p.stat().st_size for p in self.card.rglob("*.wav"))
+            self.assertEqual({(f["index"], f["total"], f["path"], f["bytes"]) for f in moving()},
+                             {(1, 1, str(target), total)})
+            self.assertEqual(moving()[-1]["done"], total)
+            events.clear()
+            maintenance.repair(target, self.b / "A001", note, confirmed=token)
+        self.assertEqual({(f["index"], f["total"]) for f in moving()}, {(1, 2), (2, 2)})
+        # Within one second nothing repeats, and a failing callback changes no result.
+        events.clear()
+        with patch.object(maintenance.time, "monotonic", return_value=0):
+            maintenance.audit(target, note)
+        self.assertEqual(moving(), [])
+        summary, status = cli.verify_folder(target, progress=Mock(side_effect=OSError("pipe closed")))
+        self.assertEqual((status, summary["passed"], summary["unverifiable"]), (0, 2, []))
 
     def test_drive_skips_symlinks_and_reports_bad_chain(self):
         self.copy()

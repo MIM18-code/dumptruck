@@ -27,7 +27,7 @@ public struct BatchSourceStagingView: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(Semantics.dangerText)
                     Text(generalErr)
-                        .font(Typo.safety)
+                        .typeFont(Typo.safety)
                         .foregroundStyle(Semantics.dangerText)
                     Spacer()
                 }
@@ -42,7 +42,7 @@ public struct BatchSourceStagingView: View {
                     Image(systemName: "info.circle.fill")
                         .foregroundStyle(.secondary)
                     Text(notice)
-                        .font(Typo.safetyBody)
+                        .typeFont(Typo.safetyBody)
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button {
@@ -67,7 +67,7 @@ public struct BatchSourceStagingView: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(Semantics.warningText)
                     Text("No destination drives yet. Add them in the main window; the cards here wait and are checked as soon as you do.")
-                        .font(Typo.safety)
+                        .typeFont(Typo.safety)
                         .foregroundStyle(Semantics.warningText)
                     Spacer()
                 }
@@ -157,15 +157,15 @@ public struct BatchSourceStagingView: View {
     private var header: some View {
         HStack(spacing: 12) {
             Image(systemName: "square.stack.3d.up.fill")
-                .font(.title2)
+                .typeFont(.title2)
                 .foregroundStyle(Semantics.sourceText)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Batch Sources")
-                    .font(.headline.weight(.semibold))
+                    .typeFont(.headline.weight(.semibold))
                 Text(model.stagedCardStartsBesideBatch
                      ? "Start here copies only the cards below. Start Offload in the main window also includes the separate source when ready."
                      : "Every card is inspected before it starts. Keep dropping cards here or on the rail.")
-                    .font(.caption)
+                    .typeFont(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
@@ -174,7 +174,7 @@ public struct BatchSourceStagingView: View {
                     ProgressView()
                         .controlSize(.small)
                     Text("Inspecting sources…")
-                        .font(Typo.evidence)
+                        .typeFont(Typo.evidence)
                         .foregroundStyle(.secondary)
                 }
             }
@@ -189,7 +189,7 @@ public struct BatchSourceStagingView: View {
             Label("\(stagingModel.readyCount) of \(stagingModel.candidates.count) Ready",
                   systemImage: stagingModel.cardsReadyToQueue ? "checkmark.circle.fill"
                       : (stagingModel.isInspecting ? "clock.fill" : "circle.lefthalf.filled"))
-                .font(.callout.weight(.medium))
+                .typeFont(.callout.weight(.medium))
                 .foregroundStyle(stagingModel.cardsReadyToQueue ? Semantics.successText : .secondary)
 
             // One slow or unreadable card used to refuse the pile with no way
@@ -208,14 +208,14 @@ public struct BatchSourceStagingView: View {
 
             if stagingModel.totalCandidateBytes > 0 {
                 Text("Total: \(bytesString(stagingModel.totalCandidateBytes)) (\(fileCount(stagingModel.totalCandidateFiles)))")
-                    .font(Typo.evidence)
+                    .typeFont(Typo.evidence)
                     .foregroundStyle(.secondary)
             }
 
             Spacer()
 
             Text("Destinations: \(model.destinationPaths.count)")
-                .font(Typo.evidence)
+                .typeFont(Typo.evidence)
                 .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 16)
@@ -229,14 +229,14 @@ public struct BatchSourceStagingView: View {
                 if stagingModel.candidates.isEmpty {
                     VStack(spacing: 8) {
                         Image(systemName: "folder.badge.plus")
-                            .font(.largeTitle)
+                            .typeFont(.largeTitle)
                             .foregroundStyle(.tertiary)
                         Text("No Sources Staged")
-                            .font(.headline)
+                            .typeFont(.headline)
                             .foregroundStyle(.secondary)
                         Text("Drop cards or folders here, or click 'Add Folders…' below.")
-                            .font(Typo.safetyBody)
-                            .foregroundStyle(.tertiary)
+                            .typeFont(Typo.safetyBody)
+                            .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 60)
@@ -385,18 +385,18 @@ struct BatchCandidateRow: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: shownLocation.hasPrefix("/Volumes/") ? "sdcard.fill" : "folder.fill")
-                    .font(.title3)
+                    .typeFont(.title3)
                     .foregroundStyle(Semantics.sourceText)
                     .padding(.top, 2)
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         Text(candidate.displayName)
-                            .font(.callout.weight(.semibold))
+                            .typeFont(.callout.weight(.semibold))
                         if !shownLocation.isEmpty {
                             Text(shownLocation)
-                                .font(Typo.evidence.monospaced())
-                                .foregroundStyle(.tertiary)
+                                .typeFont(Typo.evidence.monospaced())
+                                .foregroundStyle(.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                         }
@@ -407,20 +407,20 @@ struct BatchCandidateRow: View {
                     if let ins = candidate.inspection {
                         HStack(spacing: 12) {
                             Text(ins.formatName)
-                                .font(Typo.evidence.weight(.medium))
+                                .typeFont(Typo.evidence.weight(.medium))
                             if !ins.reelName.isEmpty {
                                 Text("Reel: \(ins.reelName)")
-                                    .font(Typo.evidence)
+                                    .typeFont(Typo.evidence)
                             }
                             Text(fileCount(ins.files))
-                                .font(Typo.evidence)
+                                .typeFont(Typo.evidence)
                             Text(bytesString(ins.bytes))
-                                .font(Typo.evidence)
+                                .typeFont(Typo.evidence)
                         }
                         .foregroundStyle(.secondary)
                         ForEach(ins.notes, id: \.self) { note in
                             Text(note)
-                                .font(.caption)
+                                .typeFont(.caption)
                                 .foregroundStyle(Semantics.warningText)
                         }
                     }
@@ -428,11 +428,11 @@ struct BatchCandidateRow: View {
                     HStack(spacing: 8) {
                         // "Card name", the bench's words for the same field.
                         Text("Card name")
-                            .font(.caption)
+                            .typeFont(.caption)
                             .foregroundStyle(.secondary)
                         TextField("Card name", text: $candidate.customLabel)
                             .textFieldStyle(.roundedBorder)
-                            .font(.callout.monospaced())
+                            .typeFont(.callout.monospaced())
                             .frame(maxWidth: 240)
                             .accessibilityLabel("Card name for \(candidate.displayName)")
                             .focused($labelFocused)
@@ -465,7 +465,7 @@ struct BatchCandidateRow: View {
                             Image(systemName: "number")
                                 .foregroundStyle(.secondary)
                             Text(note)
-                                .font(Typo.evidence)
+                                .typeFont(Typo.evidence)
                                 .foregroundStyle(.secondary)
                         }
                         .accessibilityElement(children: .combine)
@@ -476,7 +476,7 @@ struct BatchCandidateRow: View {
                             Image(systemName: "arrow.triangle.swap")
                                 .foregroundStyle(.secondary)
                             Text(note)
-                                .font(Typo.evidence)
+                                .typeFont(Typo.evidence)
                                 .foregroundStyle(.secondary)
                         }
                         .accessibilityElement(children: .combine)
@@ -487,7 +487,7 @@ struct BatchCandidateRow: View {
                             Image(systemName: "exclamationmark.circle.fill")
                                 .foregroundStyle(Semantics.dangerText)
                             Text(reason)
-                                .font(Typo.safety)
+                                .typeFont(Typo.safety)
                                 .foregroundStyle(Semantics.dangerText)
                         }
                         .padding(.vertical, 2)
@@ -496,11 +496,11 @@ struct BatchCandidateRow: View {
                     if !candidate.projectedLanes.isEmpty {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Copies to")
-                                .font(.caption2.weight(.medium))
+                                .typeFont(.caption2.weight(.medium))
                                 .foregroundStyle(.tertiary)
                             ForEach(candidate.projectedLanes, id: \.self) { lane in
                                 Text(volumeRelativePath(lane))
-                                    .font(Typo.evidence.monospaced())
+                                    .typeFont(Typo.evidence.monospaced())
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
@@ -516,7 +516,7 @@ struct BatchCandidateRow: View {
                     model.releaseLooseSourceIfUnused(removedPath)
                 } label: {
                     Image(systemName: "minus.circle")
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                 }
                 .buttonStyle(HoverHighlightButtonStyle())
                 .help("Remove this card from the batch")
@@ -546,7 +546,7 @@ struct BatchCandidateRow: View {
         switch candidate.status {
         case .pending:
             Text("Pending")
-                .font(.caption2.weight(.medium))
+                .typeFont(.caption2.weight(.medium))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
                 .background(Color.secondary.opacity(0.15), in: .capsule)
@@ -555,7 +555,7 @@ struct BatchCandidateRow: View {
             // A step still to take, not a fault: amber, never the red
             // Refused chip.
             Label("Waiting for destinations", systemImage: "hourglass")
-                .font(.caption2.weight(.medium))
+                .typeFont(.caption2.weight(.medium))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
                 .background(Semantics.warning.opacity(Semantics.chip), in: .capsule)
@@ -564,7 +564,7 @@ struct BatchCandidateRow: View {
             HStack(spacing: 4) {
                 ProgressView().controlSize(.mini)
                 Text("Inspecting…")
-                    .font(.caption2.weight(.medium))
+                    .typeFont(.caption2.weight(.medium))
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
@@ -572,14 +572,14 @@ struct BatchCandidateRow: View {
             .foregroundStyle(Semantics.runningText)
         case .ready:
             Label("Ready", systemImage: "checkmark")
-                .font(.caption2.weight(.bold))
+                .typeFont(.caption2.weight(.bold))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
                 .background(Semantics.success.opacity(Semantics.chip), in: .capsule)
                 .foregroundStyle(Semantics.successText)
         case .refused:
             Label("Refused", systemImage: "xmark")
-                .font(.caption2.weight(.bold))
+                .typeFont(.caption2.weight(.bold))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
                 .background(Semantics.danger.opacity(Semantics.chip), in: .capsule)

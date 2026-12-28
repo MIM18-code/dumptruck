@@ -57,6 +57,31 @@ struct DumpYardCommand: View {
     }
 }
 
+/// A sheet of the main window, asked for from the menu bar. With that
+/// window closed the flag alone showed nothing, so bring it back first.
+struct MainWindowSheetCommand: View {
+    let title: String
+    // Not observed, like MainWindowMenuButton.
+    let model: AppModel
+    let sheet: ReferenceWritableKeyPath<AppModel, Bool>
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button(title) {
+            openWindow(id: "main")
+            NSApp.activate(ignoringOtherApps: true)
+            DispatchQueue.main.async {
+                // One sheet at a time: a second flag would stay set and
+                // open its sheet later, out of nowhere.
+                // The eject warning and preset sheets have no flag here.
+                let main = NSApp.windows.first { $0.identifier?.rawValue.hasPrefix("main") ?? false }
+                guard main?.attachedSheet == nil, !model.historyShown, !model.cameraTermsShown, !model.arcadeShown else { return }
+                model[keyPath: sheet] = true
+            }
+        }
+    }
+}
+
 struct ShootDayCommand: View {
     @Environment(\.openWindow) private var openWindow
     var body: some View {
@@ -154,7 +179,7 @@ struct DumptruckCoreApplication: App {
                 }
                 CheckForUpdatesButton(title: "Check for Updates…", model: model)
                 if CameraComponentTerms.status(engineRoot: model.engineRoot) != .notApplicable {
-                    Button("Camera Component Terms…") { model.cameraTermsShown = true }
+                    MainWindowSheetCommand(title: "Camera Component Terms…", model: model, sheet: \.cameraTermsShown)
                 }
             }
             // The setup actions had no menu items or shortcuts; the only way
@@ -202,9 +227,7 @@ struct DumptruckCoreApplication: App {
             }
             CommandGroup(replacing: .importExport) {
                 ShootDayCommand()
-                Button("Job History & CSV Export…") {
-                    model.historyShown = true
-                }
+                MainWindowSheetCommand(title: "Job History & CSV Export…", model: model, sheet: \.historyShown)
                 .keyboardShortcut("y", modifiers: [.command])
             }
             CommandGroup(replacing: .help) {

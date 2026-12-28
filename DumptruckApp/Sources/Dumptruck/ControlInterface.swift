@@ -503,16 +503,28 @@ final class AppControl {
 
     /// The jobs one press added. A job that failed at once did not start.
     func launched(_ model: AppModel, _ added: [Job], into place: String = "") -> [String: Any] {
-        let failed = added.filter { $0.phase == .failed }, running = added.filter { $0.phase != .failed }
+        let failed = added.filter { $0.phase == .failed }, queued = added.filter { $0.phase == .queued }
+        let running = added.filter { $0.phase != .failed && $0.phase != .queued }
         let why = failed.map { job in
             "\(job.label) did not start. \(job.messages.last { $0.severity == .error }?.text ?? "")"
                 .trimmingCharacters(in: .whitespaces)
         }
         var reply: [String: Any] = ["jobs": added.map { job(model, $0) }]
-        guard !running.isEmpty else { return refused(why.joined(separator: " "), reply) }
-        let notes = why + [model.lastSetupError].compactMap { $0 }
+        guard failed.count < added.count else { return refused(why.joined(separator: " "), reply) }
+        let notes = why + [model.lastSetupError].compactMap { $0 } + model.destinationWarnings
         if !notes.isEmpty { reply["note"] = notes.joined(separator: " ") }
-        return ok("Started \(running.map(\.label).joined(separator: ", "))\(place).", reply)
+        reply["queued"] = queued.map(\.id.uuidString)
+        reply["held"] = model.isDispatchPaused
+        func names(_ jobs: [Job]) -> String { jobs.map(\.label).joined(separator: ", ") + place + "." }
+        var said: [String] = []
+        if !running.isEmpty { said.append("Started \(names(running))") }
+        if !queued.isEmpty {
+            let one = queued.count == 1
+            said.append("Queued \(names(queued)) " + (model.isDispatchPaused
+                ? "The queue is on hold; dumptruck-ctl queue release starts \(one ? "it" : "them")."
+                : "\(one ? "It starts" : "They start") when the running transfer finishes."))
+        }
+        return ok(said.joined(separator: " "), reply)
     }
 
     /// Which card or drive is at each staged path now. A path alone cannot
@@ -668,6 +680,8 @@ final class AppControl {
         case .success(let found): volume = found
         }
         let hold = model.ejectHold(volume)
+        // Read before the eject, which ends the watch and drops the mount.
+        let after = [hold?.keepReminder, endsWatch(model, volume)].compactMap { $0 }
         if let refusal = ejectRefusal(model, volume, request) { return refusal }
         let approval: AppModel.EjectApproval
         if let hold, flag(request, "force") || (flag(request, "confirm") && Self.ejectNeeds(hold) != "force") {
@@ -695,7 +709,7 @@ final class AppControl {
                 $0.hasPrefix("Eject failed for \(volume.name):") ? $0 : nil }
             return refused(error ?? "\(volume.name) is still mounted; the eject did not finish.")
         }
-        return ok("Ejected \(volume.name).")
+        return ok((["Ejected \(volume.name)."] + after).joined(separator: " "))
     }
 
     /// The eject control's gate, applied to a request: nil when the eject
@@ -753,10 +767,16 @@ final class AppControl {
 
     private func ejectSummary(_ model: AppModel, _ volume: Volume) -> String {
         guard model.offersEject(volume) else { return Self.notOfferedReason(volume) }
-        if model.canEject(volume) || model.ejectIsHarmless(volume) {
-            return "\(volume.name) ejects on one click."
-        }
-        return Self.sheetWords(model.ejectHold(volume), volume: volume)
+        let hold = model.ejectHold(volume)
+        let words = model.canEject(volume) || model.ejectIsHarmless(volume)
+            ? ["\(volume.name) ejects on one click.", hold?.keepReminder]
+            : [Self.sheetWords(hold, volume: volume)]
+        return (words + [endsWatch(model, volume)]).compactMap { $0 }.joined(separator: " ")
+    }
+
+    private func endsWatch(_ model: AppModel, _ volume: Volume) -> String? {
+        let cards = model.safeWatchesEndedByEjecting(volume)
+        return cards.isEmpty ? nil : "This ends the live clearance check for \(cards.joined(separator: ", "))."
     }
 
     func ejectDetails(_ model: AppModel, _ volume: Volume) -> [String: Any] {
@@ -837,6 +857,7 @@ final class AppControl {
             "ejectable": volume.isEjectable,
             "external": volume.isExternal,
             "local": volume.isLocal,
+            "readOnly": volume.isReadOnly,
             "eject": ejectDetails(model, volume),
         ]
         if let total = volume.totalBytes { out["totalBytes"] = total }
@@ -870,6 +891,8 @@ final class AppControl {
         if let proposal = model.continuationProposal {
             out["continues"] = ["folders": proposal.cardRoots, "missing": proposal.unreachablePriors] as [String: Any]
         }
+        let warnings = model.destinationWarnings
+        if !warnings.isEmpty { out["warnings"] = warnings }
         if landing { out.merge(cardFolders(model)) { _, new in new } }
         if let i = model.inspection {
             out["inspection"] = [
@@ -927,6 +950,14 @@ final class AppControl {
         }
         out["copiedClean"] = Self.copiedClean(job)
         if let note = model.liveClearanceNote(for: job) { out["liveClearanceNote"] = note }
+        // `wait` holds on this: the check can still withdraw clearance.
+        out["clearanceChecking"] = !job.isRunning && job.destinationCheckPending
+            && job.destinationAuthorityWithdrawn == nil
+        out["clearanceCheckAbandoned"] = !job.isRunning && job.destinationCheckAbandoned
+        if !job.isRunning {
+            if let note = JobHeaderBand.keepCardNote(for: job) { out["keepCardNote"] = note }
+            if !job.wipeBlockers.isEmpty { out["keepReasons"] = job.wipeBlockers.map(Job.plainWipeBlocker) }
+        }
         if !job.isRunning, job.verdict == .safeToWipe {
             out["verdictCurrent"] = model.isCurrentSourceVerdict(job)
         }

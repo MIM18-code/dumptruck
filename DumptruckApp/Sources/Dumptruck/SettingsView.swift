@@ -106,14 +106,13 @@ private func settingRow<Content: View>(caption: String,
     VStack(alignment: .leading, spacing: 4) {
         content()
         Text(caption)
-            .font(.caption).foregroundStyle(.secondary)
+            .typeFont(.caption).foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
     }
 }
 
 struct SettingsView: View {
     let model: AppModel
-    @AppStorage(Pref.textScale) private var textScaleRaw = TextScale.standard.rawValue
 
     var body: some View {
         TabView {
@@ -135,7 +134,7 @@ struct SettingsView: View {
         // Grouped forms scroll internally, so the window needs an explicit
         // height — without one each tab's ideal height collapses.
         .frame(width: 620, height: 560)
-        .environment(\.dynamicTypeSize, TextScale.current(textScaleRaw).dynamicTypeSize)
+        .textScaled()
     }
 }
 
@@ -149,20 +148,20 @@ private struct IngestPresetSettingsView: View {
     var body: some View {
         Form {
             Text("Named presets save destination drives, the project name, and the transfer settings that travel with them. Applying one checks that those drives are mounted first; it never creates folders, starts a transfer, or marks a card safe.")
-                .font(.callout)
+                .typeFont(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             if let notice = store.storageNotice {
                 Label(notice, systemImage: "exclamationmark.triangle.fill")
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
                     .foregroundStyle(Semantics.warningText)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             LabeledContent("Preset file") {
                 Text(store.fileURL.lastPathComponent)
-                    .font(.caption.monospaced())
+                    .typeFont(.caption.monospaced())
                     .foregroundStyle(.secondary)
             }
 
@@ -171,7 +170,7 @@ private struct IngestPresetSettingsView: View {
             // discarded, so the row simply stayed with no explanation.
             if let deleteError {
                 Label(deleteError, systemImage: "exclamationmark.triangle.fill")
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
                     .foregroundStyle(Semantics.warningText)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -184,7 +183,7 @@ private struct IngestPresetSettingsView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
                             Text(preset.name)
-                                .font(.body.weight(.medium))
+                                .typeFont(.body.weight(.medium))
                             Spacer()
                             Button(role: .destructive) {
                                 pendingDelete = preset
@@ -196,11 +195,11 @@ private struct IngestPresetSettingsView: View {
                             .accessibilityLabel("Delete preset \(preset.name)")
                         }
                         Text("\(preset.settings.projectName.isEmpty ? "" : "\(preset.settings.projectName), ")\(preset.destinationAnchors.count) destination\(preset.destinationAnchors.count == 1 ? "" : "s"), \(preset.settings.verifyMode == "fast" ? "Fast (size check only, not verified)" : "Full verification"), \(preset.settings.queueMode == "single" ? "one at a time" : "all at once")")
-                            .font(.caption)
+                            .typeFont(.caption)
                             .foregroundStyle(.secondary)
                         if !preset.mirroredDestinationFolder.isEmpty {
                             Text("into …/\(preset.mirroredDestinationFolder)")
-                                .font(.caption.monospaced())
+                                .typeFont(.caption.monospaced())
                                 .foregroundStyle(.tertiary)
                                 .lineLimit(1)
                         }
@@ -316,7 +315,7 @@ private struct TransferSettings: View {
                 .pickerStyle(.radioGroup)
                 if verifyMode == "fast" {
                     Text("Fast copies aren't verified or written to ASC MHL manifests. A later full offload verifies them.")
-                        .font(.caption)
+                        .typeFont(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
@@ -483,13 +482,13 @@ private struct OrganizeSettings: View {
                 LabeledContent("Preview") {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(preview)
-                            .font(.caption.monospaced())
+                            .typeFont(.caption.monospaced())
                             .foregroundStyle(previewError == nil ? Color.secondary : Semantics.warningText)
                             .fixedSize(horizontal: false, vertical: true)
                         if let note = previewNote {
                             // A note, not a fault: no project name is fine.
                             Text(note)
-                                .font(.caption)
+                                .typeFont(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
@@ -625,7 +624,7 @@ private struct CardSettings: View {
                     }
                     if let err = webhookValidationError {
                         Text("⚠︎ \(err)")
-                            .font(.caption)
+                            .typeFont(.caption)
                             .foregroundStyle(Semantics.warningText)
                     }
                     settingRow(caption: "Saved in the macOS Keychain, never in preferences, job history, or reports.") {
@@ -656,12 +655,12 @@ private struct CardSettings: View {
                     }
                     if let webhookSecretError {
                         Text("⚠︎ \(webhookSecretError)")
-                            .font(.caption)
+                            .typeFont(.caption)
                             .foregroundStyle(Semantics.warningText)
                     }
                     if let host = secretSavedForOtherHost {
                         Text("⚠︎ This secret was saved for \(host), so it is not sent to the new URL. Enter it again to use it here.")
-                            .font(.caption)
+                            .typeFont(.caption)
                             .foregroundStyle(Semantics.warningText)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -671,7 +670,7 @@ private struct CardSettings: View {
                                 .disabled(webhookTesting)
                             if let result = webhookTestResult {
                                 Text(result)
-                                    .font(.caption)
+                                    .typeFont(.caption)
                                     .foregroundStyle(result.hasPrefix("Delivered") ? Semantics.successText : Semantics.warningText)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
@@ -794,7 +793,7 @@ private struct DisplaySettings: View {
                 }
             }
             Section {
-                settingRow(caption: "Enlarges every label in the workbench, including verdicts, destination status, and drive labels. Column widths stay the same, so long names truncate rather than reflow.") {
+                settingRow(caption: "Enlarges the text in every window. Push buttons and column widths stay the same, so long names may be cut short.") {
                     Picker("Text size", selection: $textScaleRaw) {
                         ForEach(TextScale.allCases) { s in Text(s.title).tag(s.rawValue) }
                     }
@@ -834,7 +833,9 @@ struct EngineSettings: View {
         Form {
             LabeledContent("Engine folder") {
                 HStack {
-                    TextField("Automatic (engine packaged with the app)", text: $engineRoot)
+                    TextField("Engine folder", text: $engineRoot,
+                              prompt: Text("Automatic (engine packaged with the app)"))
+                        .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                         .monospaced()
                         .frame(minWidth: 320)
@@ -851,12 +852,12 @@ struct EngineSettings: View {
             LabeledContent("") {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("In use: \(EngineRootResolver.resolve())")
-                        .font(.caption.monospaced()).foregroundStyle(.secondary)
+                        .typeFont(.caption.monospaced()).foregroundStyle(.secondary)
                         .lineLimit(2).truncationMode(.middle)
                     if !engineRoot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         HStack {
                             Text("Overriding the packaged engine. Clear the field or press Use Packaged Engine to go back.")
-                                .font(.caption).foregroundStyle(Semantics.warningText)
+                                .typeFont(.caption).foregroundStyle(Semantics.warningText)
                                 .fixedSize(horizontal: false, vertical: true)
                             Button("Use Packaged Engine") { engineRoot = ""; testResult = nil }
                         }
@@ -867,7 +868,7 @@ struct EngineSettings: View {
                 HStack {
                     Button("Test Engine") { testEngine() }
                     if let r = testResult {
-                        Text(r).font(.caption).foregroundStyle(
+                        Text(r).typeFont(.caption).foregroundStyle(
                             r.hasPrefix("OK") ? Semantics.successText : Semantics.dangerText)
                     }
                 }
@@ -877,7 +878,7 @@ struct EngineSettings: View {
             if let socketError = ControlChannel.startError {
                 LabeledContent("Agent control") {
                     Text("Off. dumptruck-ctl cannot reach this window (\(socketError)).")
-                        .font(.caption)
+                        .typeFont(.caption)
                         .foregroundStyle(Semantics.warningText)
                         .textSelection(.enabled)
                 }

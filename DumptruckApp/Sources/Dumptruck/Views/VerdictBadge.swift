@@ -155,7 +155,7 @@ struct VerdictBadge: View {
     private func chip(_ text: String, _ symbol: String) -> some View {
         let s = style
         return Label(text, systemImage: symbol)
-            .font(compact ? Typo.evidence.weight(.semibold) : Typo.safety)
+            .typeFont(compact ? Typo.evidence.weight(.semibold) : Typo.safety)
             .imageScale(.small)
             .symbolEffect(.pulse, isActive: !reduceMotion && verdict == .running && !paused)
             .padding(.horizontal, 9).padding(.vertical, 4)

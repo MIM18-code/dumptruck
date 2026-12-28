@@ -42,12 +42,12 @@ struct ArcadeSheet: View {
                 .keyboardShortcut("[", modifiers: .command)
                 .help("Back to the game list (⌘[). Your run waits here.")
                 Text(current.title)
-                    .font(.headline)
+                    .typeFont(.headline)
                     .accessibilityAddTraits(.isHeader)
             } else {
                 Label("The Dump Yard", systemImage: "gamecontroller.fill")
                     .labelStyle(.titleAndIcon)
-                    .font(.headline)
+                    .typeFont(.headline)
             }
         }
         .fixedSize()
@@ -297,7 +297,7 @@ struct ArcadeJobStatus: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 Text(job.label)
-                    .font(.caption.monospaced())
+                    .typeFont(.caption.monospaced())
                     .lineLimit(1).truncationMode(.middle)
                 Spacer()
                 VerdictBadge(job: job, liveClearanceNote: liveNote, compact: true)
@@ -306,7 +306,7 @@ struct ArcadeJobStatus: View {
             // not show a stall the card itself would still hide.
             if job.stallSeconds >= 120, let note = job.stallObservation {
                 Label(note, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
+                    .typeFont(.caption)
                     .foregroundStyle(Semantics.warningText)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -315,7 +315,7 @@ struct ArcadeJobStatus: View {
                 // sheet must not read calmer. A routine eject stays amber.
                 let damaged = job.hasCustodyFailure
                     || (job.destinationAuthorityWithdrawn != nil && job.ejectedDestinationName == nil)
-                Text(q).font(.caption)
+                Text(q).typeFont(.caption)
                     .foregroundStyle(q == VerdictBadge.checkingLine ? Semantics.runningText
                                      : damaged ? Semantics.dangerText : Semantics.warningText)
                     .fixedSize(horizontal: false, vertical: true)

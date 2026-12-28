@@ -32,7 +32,6 @@ struct ContentView: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.openWindow) private var openWindow
     @State private var forceEjectTarget: Volume?
-    @AppStorage(Pref.textScale) private var textScaleRaw = TextScale.standard.rawValue
     /// Why the last click on Start was refused, shown beside the button.
     @State private var startRefusal: String?
     // Watched so the Start tooltip follows the Settings picker at once.
@@ -117,9 +116,13 @@ struct ContentView: View {
                     // Dimmed, not disabled, when nothing can start: it read
                     // as ready beside three running cards with nothing
                     // staged (Joshua, 2026-11-17). A click still explains.
-                    .buttonStyle(BrandProminentButtonStyle(dimmed: model.toolbarStartBlockedReason != nil))
+                    .buttonStyle(BrandProminentButtonStyle(dimmed: model.toolbarStartBlockedReason != nil
+                                                              || model.stagedCardAlreadyCopied != nil))
                     .keyboardShortcut(.defaultAction)
                     .help(model.toolbarStartBlockedReason ?? model.postGateStartRefusal
+                          ?? model.stagedCardAlreadyCopied.map {
+                              "\($0) was already copied. Start checks for anything new."
+                          }
                           ?? Self.startHelp(batch: model.startRunsBatch, fast: verifyModeRaw == "fast"))
                     // The reason also shows in the strip over the center, far
                     // from this button, so say it here where the click was.
@@ -127,7 +130,7 @@ struct ContentView: View {
                                                   set: { if !$0 { startRefusal = nil } }),
                              arrowEdge: .bottom) {
                         Label(startRefusal ?? "", systemImage: "info.circle")
-                            .font(.callout)
+                            .typeFont(.callout)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: 300, alignment: .leading)
                             .padding(12)
@@ -155,7 +158,7 @@ struct ContentView: View {
         }
         // Last modifier on the body so the toolbar, the force-eject sheet and
         // the arcade sheet all inherit the operator's Text Size choice.
-        .environment(\.dynamicTypeSize, TextScale.current(textScaleRaw).dynamicTypeSize)
+        .textScaled()
     }
 
     /// Fast mode only compares sizes, so the tooltip must not promise a verify.
@@ -187,7 +190,7 @@ struct ContentView: View {
         if let update = model.availableUpdate {
             HStack(spacing: 10) {
                 Label(updateLine(update), systemImage: "arrow.down.circle")
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button("Update…") { openWindow(id: "updates") }
                     .controlSize(.small)
@@ -197,6 +200,7 @@ struct ContentView: View {
                         model.hideAvailableUpdate()
                     } label: {
                         Image(systemName: "xmark")
+                            .frame(width: 18, height: 18).contentShape(Rectangle())
                     }
                     .buttonStyle(HoverHighlightButtonStyle())
                     .foregroundStyle(.secondary)
@@ -210,7 +214,7 @@ struct ContentView: View {
         if let err = model.engineConfigurationError,
            model.lastSetupError != err {
             Label(err, systemImage: "gearshape.2.fill")
-                .font(Typo.safety)
+                .typeFont(Typo.safety)
                 .foregroundStyle(Semantics.dangerText)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 14).padding(.vertical, 5)
@@ -218,7 +222,7 @@ struct ContentView: View {
         }
         if let notice = model.engineResolutionNotice {
             Label(notice, systemImage: "shippingbox.fill")
-                .font(Typo.safety)
+                .typeFont(Typo.safety)
                 .foregroundStyle(Semantics.warningText)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 14).padding(.vertical, 5)
@@ -230,13 +234,14 @@ struct ContentView: View {
             // 2026-09-28). The Start gate itself still re-checks everything.
             HStack(spacing: 8) {
                 Label(err, systemImage: "exclamationmark.triangle.fill")
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
                     .foregroundStyle(Semantics.warningText)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button {
                     model.lastSetupError = nil
                 } label: {
                     Image(systemName: "xmark")
+                        .frame(width: 18, height: 18).contentShape(Rectangle())
                 }
                 .buttonStyle(HoverHighlightButtonStyle())
                 .foregroundStyle(.secondary)
@@ -251,13 +256,14 @@ struct ContentView: View {
             // once the drive is ejected in Finder or unplugged.
             HStack(spacing: 8) {
                 Label(err, systemImage: "eject.circle")
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
                     .foregroundStyle(Semantics.dangerText)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button {
                     model.lastEjectError = nil
                 } label: {
                     Image(systemName: "xmark")
+                        .frame(width: 18, height: 18).contentShape(Rectangle())
                 }
                 .buttonStyle(HoverHighlightButtonStyle())
                 .foregroundStyle(.secondary)
@@ -279,7 +285,7 @@ struct SetupRefusalLine: View {
     var body: some View {
         if let reason = model.setupRefusal(at: place) {
             Label(reason, systemImage: "exclamationmark.triangle.fill")
-                .font(Typo.safety)
+                .typeFont(Typo.safety)
                 .foregroundStyle(Semantics.warningText)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)

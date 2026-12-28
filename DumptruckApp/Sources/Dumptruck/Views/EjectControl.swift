@@ -20,7 +20,7 @@ struct EjectControl: View {
                      arrowEdge: .bottom) {
                 Label("\(volume.name) was not ejected: \(model.ejectRefusal(for: volume) ?? "")",
                       systemImage: "eject.circle")
-                    .font(.callout)
+                    .typeFont(.callout)
                     .foregroundStyle(Semantics.dangerText)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: 300, alignment: .leading)
@@ -51,7 +51,7 @@ struct EjectControl: View {
                 let reason = state.hold?.summary ?? "Eject asks first"
                 Button { model.armForceEject(volume, control: controlID); forceEjectTarget = volume } label: {
                     Image(systemName: "eject")
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                 }
                 .buttonStyle(HoverHighlightButtonStyle())
                 .help(reason)
@@ -67,7 +67,7 @@ struct EjectControl: View {
     private func oneClickHelp(_ hold: AppModel.EjectHold?) -> String {
         var parts = ["Eject."]
         if let reminder = hold?.keepReminder { parts.append(reminder) }
-        let labels = model.safeWatchesEndedByEjecting(volume)
+        let labels = model.forDisplay { model.safeWatchesEndedByEjecting(volume) }
         if let first = labels.first {
             let more = labels.count > 1 ? " and \(labels.count - 1) more" : ""
             parts.append("Ends SAFE TO CLEAR status for \(first)\(more).")
@@ -101,10 +101,10 @@ struct ForceEjectSheet: View {
         let risky = Self.ejectIsRisky(hold)
         VStack(alignment: .leading, spacing: 14) {
             Label(title(hold), systemImage: "exclamationmark.triangle.fill")
-                .font(.title3.weight(.semibold))
+                .typeFont(.title3.weight(.semibold))
                 .foregroundStyle(risky ? Semantics.dangerText : Semantics.warningText)
             Text(message(hold))
-                .font(.callout)
+                .typeFont(.callout)
                 .fixedSize(horizontal: false, vertical: true)
             if case .verifiedNotSafe(let job, false) = hold, !job.wipeBlockers.isEmpty {
                 // Every blocker: "the reasons below" must not hide one.
@@ -114,13 +114,13 @@ struct ForceEjectSheet: View {
                         Text("• " + Job.plainWipeBlocker(blocker))
                     }
                 }
-                .font(Typo.evidence)
+                .typeFont(Typo.evidence)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             }
             if let job = hold?.job {
                 Label(infoLine(hold, job: job), systemImage: "info.circle")
-                    .font(Typo.evidence)
+                    .typeFont(Typo.evidence)
                     .foregroundStyle(.secondary)
             }
             HStack {

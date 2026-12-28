@@ -274,7 +274,7 @@ struct ClipCatalogView: View {
                     Button("Stop") { qc.stop() }.disabled(qc.stopping)
                 }
             } else if !library.outcome.isEmpty {
-                Text(library.outcome).font(.callout.weight(.medium)).textSelection(.enabled)
+                Text(library.outcome).typeFont(.callout.weight(.medium)).textSelection(.enabled)
             }
             HSplitView {
                 VStack(spacing: 8) {
@@ -282,15 +282,15 @@ struct ClipCatalogView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
                                 if clip.flagged { Image(systemName: "flag.fill").foregroundStyle(.orange) }
-                                Text(clip.name).font(.headline).lineLimit(1).truncationMode(.middle)
+                                Text(clip.name).typeFont(.headline).lineLimit(1).truncationMode(.middle)
                                 Spacer()
                                 if !clip.status.isEmpty {
-                                    Text(clip.status).font(.caption.bold())
+                                    Text(clip.status).typeFont(.caption.bold())
                                         .foregroundStyle(clip.passed ? Semantics.successText : Semantics.warningText)
                                 }
                             }
                             Text(clip.heading).lineLimit(1).foregroundStyle(.secondary)
-                            if !clip.timecode.isEmpty { Text(clip.timecode).font(.caption.monospacedDigit()) }
+                            if !clip.timecode.isEmpty { Text(clip.timecode).typeFont(.caption.monospacedDigit()) }
                         }.tag(clip.id).padding(.vertical, 4)
                     }.overlay {
                         if !search.running && library.page?.rows.isEmpty == true {
@@ -308,7 +308,7 @@ struct ClipCatalogView: View {
                                 .disabled(library.offset == 0)
                             Button("Next") { library.search(model, run: book.clipRun, offset: library.offset + page.pageSize) }
                                 .disabled(library.offset + page.rows.count >= page.total)
-                        }.font(.caption).padding(.horizontal, 6)
+                        }.typeFont(.caption).padding(.horizontal, 6)
                     }
                 }.frame(minWidth: 260, idealWidth: 310)
                 if let detail = library.detail {
@@ -352,7 +352,7 @@ private struct ClipInspector: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                Text(clip.name).font(.title3.bold()).textSelection(.enabled)
+                Text(clip.name).typeFont(.title3.bold()).textSelection(.enabled)
                 Text(clip.heading).foregroundStyle(.secondary)
                 if let loc = current, loc.online {
                     playback(loc)
@@ -378,13 +378,13 @@ private struct ClipInspector: View {
                 Text([clip.camera == "Generic data" ? "" : clip.camera, clip.reel, clip.timecode, ByteCountFormatter.string(fromByteCount: clip.bytes, countStyle: .file)]
                         .filter { !$0.isEmpty }.joined(separator: ", ")).monospacedDigit().textSelection(.enabled)
                 if !clip.digest.isEmpty {
-                    Text("xxHash64 \(clip.digest)").font(.caption.monospaced()).textSelection(.enabled)
+                    Text("xxHash64 \(clip.digest)").typeFont(.caption.monospaced()).textSelection(.enabled)
                 }
                 if !clip.status.isEmpty {
-                    Text("QC: \(clip.status)").font(.headline)
+                    Text("QC: \(clip.status)").typeFont(.headline)
                     let summaryLine = [checkedText, data.checkedPath].filter { !$0.isEmpty }.joined(separator: ", ")
                     if !summaryLine.isEmpty {
-                        Text(summaryLine).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                        Text(summaryLine).typeFont(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     }
                     ForEach(Array(data.findings.enumerated()), id: \.offset) { _, line in
                         Text(line).foregroundStyle(Semantics.warningText).textSelection(.enabled)
@@ -402,13 +402,13 @@ private struct ClipInspector: View {
                         }
                     }.disabled(busy)
                     Text("Checks whether the frames were recorded damaged or misread. Reads only damaged clips.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .typeFont(.caption).foregroundStyle(.secondary)
                     if let refusal = library.rereadRefusal, refusal.run == clip.run {
                         Text(refusal.reason).foregroundStyle(Semantics.warningText)
                     }
                 }
                 Text("Technical checks never approve a card for reuse.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .typeFont(.caption).foregroundStyle(.secondary)
                 Divider()
                 HStack {
                     Toggle("Flag take", isOn: $flagged).toggleStyle(.checkbox)
@@ -423,14 +423,14 @@ private struct ClipInspector: View {
                 TextField("Notes for editorial", text: $notes, axis: .vertical)
                     .textFieldStyle(.roundedBorder).lineLimit(2...6)
                 Divider()
-                Text("Recorded copies").font(.headline)
+                Text("Recorded copies").typeFont(.headline)
                 Text("Locations come from receipts. Mounted means a file is present. Run a check to confirm its contents.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .typeFont(.caption).foregroundStyle(.secondary)
                 ForEach(ownCopies) { copyRow($0) }
                 if !matches.isEmpty {
-                    Text("Same file in other offloads").font(.headline).padding(.top, 4)
+                    Text("Same file in other offloads").typeFont(.headline).padding(.top, 4)
                     Text("Matched by checksum and size. These belong to another roll or backup.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .typeFont(.caption).foregroundStyle(.secondary)
                     ForEach(matches) { copyRow($0) }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16)
@@ -459,11 +459,11 @@ private struct ClipInspector: View {
                 HStack(spacing: 6) {
                     if loc.run != clip.run, let roll = loc.roll, !roll.isEmpty {
                         RollTape(name: roll, size: .small)
-                        Text(loc.day ?? "").font(.caption).foregroundStyle(.secondary)
+                        Text(loc.day ?? "").typeFont(.caption).foregroundStyle(.secondary)
                     }
-                    Text(loc.label).font(.caption.weight(.medium))
+                    Text(loc.label).typeFont(.caption.weight(.medium))
                 }
-                Text(loc.path).textSelection(.enabled).font(.caption).foregroundStyle(.secondary)
+                Text(loc.path).textSelection(.enabled).typeFont(.caption).foregroundStyle(.secondary)
             }
             Spacer()
             if loc.online && current?.id != loc.id { Button("Use") { chosen = loc.path } }
@@ -476,7 +476,7 @@ private struct ClipInspector: View {
             VideoPlayer(player: player).aspectRatio(16.0 / 9, contentMode: .fit)
             HStack {
                 Button("Close Player", action: stopPlayback)
-                Text("If playback is unavailable, try Quick Look.").font(.caption).foregroundStyle(.secondary)
+                Text("If playback is unavailable, try Quick Look.").typeFont(.caption).foregroundStyle(.secondary)
             }
         } else {
             Button {
@@ -486,7 +486,7 @@ private struct ClipInspector: View {
                 player.play()
             } label: {
                 Label("Play Clip", systemImage: "play.circle.fill")
-                    .font(.headline).padding(.vertical, 12).frame(maxWidth: .infinity)
+                    .typeFont(.headline).padding(.vertical, 12).frame(maxWidth: .infinity)
             }
         }
     }

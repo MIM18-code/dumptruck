@@ -570,7 +570,9 @@ extension AppControl {
         let audit = model.shootBook.audit
         guard !audit.task.running else { return refused("Another drive check is running. Wait for it to finish.") }
         guard let key = string(request, "path") else { return refused("Name the roll folder.") }
-        let matches = audit.rows.filter { $0.path == key || ($0.path as NSString).lastPathComponent == key }
+        // Tab completion ends a folder with a slash, and check-drive resolves links.
+        let wanted = key.hasPrefix("/") ? URL(fileURLWithPath: key).resolvingSymlinksInPath().path : key
+        let matches = audit.rows.filter { $0.path == wanted || $0.path == key || ($0.path as NSString).lastPathComponent == key }
         guard matches.count == 1 else {
             return refused(matches.isEmpty
                 ? "\(key) is not in the last drive check. Check its drive first (dumptruck-ctl check-drive)."
@@ -590,8 +592,8 @@ extension AppControl {
         guard flag(request, "confirm") else {
             let count = row.summary.failedCount + row.summary.missingCount
             return refused("Restore \(count) \(count == 1 ? "file" : "files") in \(row.path) from \(donor)? "
-                + "Dumptruck verifies the backup copy and checks each replacement against the target’s original "
-                + "checksums. Replaced files are moved to a separate recovery folder. Stopping early can leave a "
+                + "Dumptruck checks each replacement file against the target’s original checksums. Other files "
+                + "on the backup are not checked. Replaced files are moved to a separate recovery folder. Stopping early can leave a "
                 + "partially repaired roll. Pass confirm (dumptruck-ctl repair … --confirm) to repair it.",
                 ["needs": "confirm"])
         }

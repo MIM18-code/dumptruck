@@ -6,7 +6,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 import json
 import math
@@ -559,6 +559,21 @@ def save_quick(db, row, result):
     save(db, result)
 
 
+# How each finding from continuity() starts.
+_CONTINUITY = ("Missing segment or frame ", "Timecode jumps after ",
+               "This roll mixes codecs or frame sizes.", "Frame rate differs from other clips on this roll.")
+
+
+def save_interim(db, row, result):
+    """Keep a finished clip if the roll check stops before continuity() runs."""
+    kept = replace(result, findings=list(result.findings))
+    for note in json.loads(row["findings"]):
+        if note.startswith(_CONTINUITY):
+            kept.flag(note)
+    kept.findings.append("Roll continuity was not checked.")
+    save(db, kept)
+
+
 def continuity(results):
     groups = defaultdict(dict)
     rates, formats = Counter(), Counter()
@@ -634,6 +649,8 @@ def scan(db, run, root, clip=None, expected_fps=None, notify=None, *, selected_p
         reviewed.append(result)
         if quick:
             save_quick(db, row, result)
+        elif not clip:
+            save_interim(db, row, result)
     if quick:
         return reviewed
     if not clip:

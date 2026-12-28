@@ -64,7 +64,7 @@ struct JobHistoryView: View {
 
             if let journalError = model.journalError {
                 Label(journalError, systemImage: "exclamationmark.octagon.fill")
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
                     .foregroundStyle(Semantics.dangerText)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
@@ -75,7 +75,7 @@ struct JobHistoryView: View {
 
             if let notice = exportNotification {
                 Label(notice, systemImage: "checkmark.circle.fill")
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
                     .foregroundStyle(Semantics.successText)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
@@ -86,7 +86,7 @@ struct JobHistoryView: View {
 
             if let err = exportError {
                 Label(err, systemImage: "exclamationmark.triangle.fill")
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
                     .foregroundStyle(Semantics.dangerText)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
@@ -147,7 +147,7 @@ struct JobHistoryView: View {
         let visibleSelected = selectedJobIDs.intersection(shown.map(\.id))
         return HStack(spacing: 12) {
             Label("Job History", systemImage: "clock.arrow.circlepath")
-                .font(.headline)
+                .typeFont(.headline)
             Spacer()
 
             Button {
@@ -195,7 +195,7 @@ struct JobHistoryView: View {
                         .foregroundStyle(.secondary)
                     TextField("Search cards…", text: boundedSearchQuery)
                         .textFieldStyle(.plain)
-                        .font(.callout)
+                        .typeFont(.callout)
                     if !searchQuery.isEmpty {
                         Button {
                             searchQuery = ""
@@ -243,7 +243,7 @@ struct JobHistoryView: View {
                         .datePickerStyle(.compact)
                     Spacer()
                 }
-                .font(.caption)
+                .typeFont(.caption)
             }
         }
     }
@@ -254,14 +254,14 @@ struct JobHistoryView: View {
                   : "\(shown.count) of \(model.jobs.count) cards")
                  + (shown.isEmpty ? "" : ", \(bytesString(shown.reduce(0) { $0 + $1.bytesTotal }))"))
                 .monospacedDigit()
-                .font(Typo.evidence.weight(.medium))
+                .typeFont(Typo.evidence.weight(.medium))
                 .foregroundStyle(.secondary)
 
             // The journal drops the oldest finished jobs past its cap; say so,
             // or a missing card reads as never copied.
             if model.jobs.count >= JobJournalSchema.defaultHistoryLimit {
                 Text("History keeps the latest \(JobJournalSchema.defaultHistoryLimit) cards. Older reports stay on each drive and on this Mac.")
-                    .font(Typo.evidenceQuiet)
+                    .typeFont(Typo.evidenceQuiet)
                     .foregroundStyle(.secondary)
                     .help("Reports are in the Reports folder on each backup drive and in Application Support/Dumptruck/reports.")
             }
@@ -274,21 +274,21 @@ struct JobHistoryView: View {
                     }
                 }
                 .buttonStyle(.link).hoverHighlight()
-                .font(.caption)
+                .typeFont(.caption)
 
                 if isSelectionMode {
                     Button("Select All (\(shown.count))") {
                         selectedJobIDs = Set(shown.map(\.id))
                     }
                     .buttonStyle(.link).hoverHighlight()
-                    .font(.caption)
+                    .typeFont(.caption)
 
                     if !selectedJobIDs.isEmpty {
                         Button("Clear Selection") {
                             selectedJobIDs.removeAll()
                         }
                         .buttonStyle(.link).hoverHighlight()
-                        .font(.caption)
+                        .typeFont(.caption)
                     }
                 }
             }
@@ -303,7 +303,7 @@ struct JobHistoryView: View {
                     sortOrder = .newestFirst
                 }
                 .buttonStyle(.link).hoverHighlight()
-                .font(.caption)
+                .typeFont(.caption)
             }
         }
         .padding(.horizontal, 16)
@@ -327,7 +327,7 @@ struct JobHistoryView: View {
     private var emptyState: some View {
         ContentUnavailableView {
             Label(model.journalError != nil ? "History Not Loaded" : "No Matching Cards", systemImage: "tray")
-                .font(.title3.weight(.medium))
+                .typeFont(.title3.weight(.medium))
         } description: {
             // A failed load leaves the list empty; don't claim no history exists.
             Text(model.journalError != nil
@@ -338,7 +338,7 @@ struct JobHistoryView: View {
                            ? " History keeps only the latest \(JobJournalSchema.defaultHistoryLimit) cards; older reports stay on each drive."
                            : "")
                     : "No cards have been recorded in the job history yet."))
-                .font(.callout)
+                .typeFont(.callout)
                 .foregroundStyle(.secondary)
         } actions: {
             if isFilterActive, model.journalError == nil {
@@ -468,6 +468,7 @@ struct JobHistoryView: View {
 /// One row in the history list representing a persistent historical transfer.
 /// Authority invariant: Eject/Wipe authority is NEVER granted here.
 private struct HistoryJobRow: View {
+    @AppStorage(Pref.verifyMode) private var verifyMode = "full"
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var job: Job
@@ -499,7 +500,7 @@ private struct HistoryJobRow: View {
                     } label: {
                         Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                             .foregroundStyle(isSelected ? Color.accentColor : .secondary)
-                            .font(.title3)
+                            .typeFont(.title3)
                     }
                     .buttonStyle(HoverHighlightButtonStyle())
                     .accessibilityLabel(isSelected ? "Deselect \(job.label)" : "Select \(job.label)")
@@ -508,12 +509,12 @@ private struct HistoryJobRow: View {
                 RollTape(name: job.label, size: .small)
 
                 Text(formattedDate)
-                    .font(Typo.evidenceQuiet)
+                    .typeFont(Typo.evidenceQuiet)
                     .foregroundStyle(.secondary)
 
                 if job.errorCount > 0 {
                     Label("\(job.errorCount)", systemImage: "xmark.octagon.fill")
-                        .font(.caption.weight(.semibold)).monospacedDigit()
+                        .typeFont(.caption.weight(.semibold)).monospacedDigit()
                         .foregroundStyle(Semantics.dangerText)
                         .accessibilityLabel("\(job.errorCount) \(job.errorCount == 1 ? "error" : "errors")")
                 }
@@ -527,16 +528,16 @@ private struct HistoryJobRow: View {
 
             if let reason = job.destinationAuthorityWithdrawn, !job.destinationAuthorityWithdrawnByEjection {
                 Label("Keep the card. " + reason, systemImage: "exclamationmark.triangle.fill")
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
                     .foregroundStyle(Semantics.dangerText)
                     .fixedSize(horizontal: false, vertical: true)
             } else if let liveNote {
-                Text(liveNote).font(Typo.safetyBody)
+                Text(liveNote).typeFont(Typo.safetyBody)
                     .foregroundStyle(job.destinationCheckPending ? Semantics.runningText : Semantics.warningText)
             } else if job.verdict == .safeToWipe,
                       job.restoredFromJournal || job.destinationAuthorityWithdrawnByEjection {
                 Text("Recorded at offload. Verify again before clearing the card.")
-                    .font(Typo.safetyBody)
+                    .typeFont(Typo.safetyBody)
                     .foregroundStyle(.secondary)
             }
 
@@ -548,23 +549,23 @@ private struct HistoryJobRow: View {
                 let summary = clean && liveNote == nil
                     ? JobHeaderBand.backupSummary(for: job) : StartSummary.destinationCount(destCount)
                 Label(summary, systemImage: "externaldrive.fill")
-                    .font(Typo.evidence)
+                    .typeFont(Typo.evidence)
                     .foregroundStyle(.secondary)
 
                 Text("\(job.filesCopied.formatted()) copied, \(job.filesSkipped.formatted()) skipped"
                      + (job.filesFailed > 0 ? ", \(job.filesFailed.formatted()) failed" : ""))
-                    .font(job.filesFailed > 0 ? Typo.safety.monospacedDigit() : Typo.safetyBody.monospacedDigit())
+                    .typeFont(job.filesFailed > 0 ? Typo.safety.monospacedDigit() : Typo.safetyBody.monospacedDigit())
                     .foregroundStyle(job.filesFailed > 0 ? Semantics.dangerText : .secondary)
 
                 Text("\(bytesString(job.bytesFinished)) of \(bytesString(job.bytesTotal))")
-                    .font(Typo.evidenceQuiet.monospacedDigit())
+                    .typeFont(Typo.evidenceQuiet.monospacedDigit())
                     .foregroundStyle(.secondary)
 
                 Spacer()
             }
 
             if job.trustedPrior > 0, job.verdict == .verifiedKeepCard {
-                Text(JobHeaderBand.checkedFilesLine(for: job)).font(Typo.safetyBody)
+                Text(JobHeaderBand.checkedFilesLine(for: job)).typeFont(Typo.safetyBody)
             }
 
             // Amber only for reasons that need a look; routine ones (one
@@ -573,13 +574,13 @@ private struct HistoryJobRow: View {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(job.attentionBlockers, id: \.self) { b in
                         Label(Job.plainWipeBlocker(b), systemImage: "info.circle")
-                            .font(Typo.safety)
+                            .typeFont(Typo.safety)
                             .foregroundStyle(Semantics.warningText)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             } else if let note = JobHeaderBand.keepCardNote(for: job) {
-                Text(note).font(Typo.safetyBody)
+                Text(note).typeFont(Typo.safetyBody)
             }
 
             // Action row — strictly inspect / report / retry. NEVER eject authority.
@@ -587,7 +588,13 @@ private struct HistoryJobRow: View {
                 Button {
                     onInspectEvidence()
                 } label: {
-                    Label("View Checksums", systemImage: "doc.text.magnifyingglass")
+                    Label {
+                        Text("View Checksums")
+                    } icon: {
+                        // This symbol is taller than its neighbours' and would make
+                        // the button taller too.
+                        Image(systemName: "doc.text.magnifyingglass").frame(height: 12)
+                    }
                 }
                 .controlSize(.small)
                 .help("See the checksums, ASC MHL manifests and reports from this offload")
@@ -647,7 +654,10 @@ private struct HistoryJobRow: View {
                         // bench is visible; a refusal keeps the sheet and its line.
                         if model.stageRetry(job) { dismiss() }
                     } label: {
-                        Label("Stage Retry", systemImage: "arrow.clockwise")
+                        Label(JobHeaderBand.retryTitle(
+                                recheckEarlier: JobHeaderBand.recheckEarlier(job, verifyMode: verifyMode),
+                                copyAgain: JobHeaderBand.offersCopyAgain(job)),
+                              systemImage: "arrow.clockwise")
                     }
                     .controlSize(.small)
                     .help("Stage this card on the workbench and close History. Nothing starts until you press Start Offload.")
@@ -658,6 +668,7 @@ private struct HistoryJobRow: View {
             // Text buttons: four bordered ones on every row outweighed the
             // cards they belong to.
             .buttonStyle(.borderless)
+            .typeFont(.subheadline)
             .foregroundStyle(Typo.factInk)
             .padding(.top, 2)
             if let refusal = model.retryRefusals[job.id] {
@@ -665,7 +676,7 @@ private struct HistoryJobRow: View {
                 // Retry here must not look like a button that did nothing.
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Label(refusal, systemImage: "exclamationmark.triangle.fill")
-                        .font(Typo.safety)
+                        .typeFont(Typo.safety)
                         .foregroundStyle(Semantics.warningText)
                         .fixedSize(horizontal: false, vertical: true)
                     Button {
@@ -683,7 +694,7 @@ private struct HistoryJobRow: View {
             if let wrapRefusal {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Label(wrapRefusal, systemImage: "exclamationmark.triangle.fill")
-                        .font(Typo.safety)
+                        .typeFont(Typo.safety)
                         .foregroundStyle(Semantics.warningText)
                         .fixedSize(horizontal: false, vertical: true)
                     Button {
@@ -701,7 +712,7 @@ private struct HistoryJobRow: View {
                 // A report on a drive that is gone says so here, not nothing.
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Label(note, systemImage: "exclamationmark.triangle.fill")
-                        .font(Typo.safety)
+                        .typeFont(Typo.safety)
                         .foregroundStyle(Semantics.warningText)
                         .fixedSize(horizontal: false, vertical: true)
                     Button {

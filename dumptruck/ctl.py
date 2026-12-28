@@ -7,7 +7,7 @@
     mirror FOLDER | clear-mirror              /Volumes/X9/Raws, X9/Raws, or a folder in the staged drive
     batch [list | add PATH... | label CARD NAME | remove CARD | clear --confirm | recheck | start]
     preset [list | apply NAME | save NAME [--replace] | delete NAME --confirm]
-    start [--wait SECONDS] [--verify fast|full] | continue
+    start [--wait SECONDS] [--verify fast|full] | continue      --wait is for the card read, not the copy
   Jobs
     job JOB [--messages] | messages JOB --out FILE [--overwrite]
     wait JOB [--timeout SECONDS] [--accept-copied]
@@ -57,7 +57,8 @@ camera makers' terms and playing clips.
 Exit codes: 0 done, 1 refused or a check found a problem (the reason is
 printed), 2 usage, 3 the app is not answering, 4 `wait` timed out, 5 `wait`
 ended on a clean COPIED · NOT VERIFIED (Fast mode; `--accept-copied` makes
-that 0). `--json` prints the app's reply as is.
+that 0), 130 interrupted with Ctrl-C. `--json` prints the app's reply as is and
+goes before or after COMMAND. The reply `--timeout` goes before COMMAND.
 
 The socket: --socket, else $DUMPTRUCK_CONTROL_SOCKET, else
 $DUMPTRUCK_HOME/control.sock, else
@@ -74,6 +75,7 @@ import sys
 import time
 
 EXIT_OK, EXIT_REFUSED, EXIT_USAGE, EXIT_UNREACHABLE, EXIT_TIMEOUT, EXIT_COPIED = 0, 1, 2, 3, 4, 5
+EXIT_INTERRUPTED = 130
 
 
 def default_socket_path(env=None):
@@ -196,9 +198,10 @@ def _size(n):
 def job_line(job):
     head = f"{job['label']}  [{job['id'][:8]}]  "
     if job.get("running"):
-        pct = int(round(100 * job.get("progress", 0)))
-        line = (f"{head}{job['activity']}  {pct}%  "
-                f"{_size(job.get('bytesDone'))} of {_size(job.get('bytesTotal'))}")
+        line = head + job["activity"]
+        if job.get("bytesTotal"):
+            pct = int(round(100 * job.get("progress", 0)))
+            line += f"  {pct}%  {_size(job.get('bytesDone'))} of {_size(job['bytesTotal'])}"
         speed = job.get("bytesPerSecond")
         if speed:
             line += f"  {_size(speed)}/s"
@@ -210,6 +213,12 @@ def job_line(job):
             message = job.get("verdictWithdrawn") or "Clearance is no longer current."
             message = "KEEP CARD · " + message
         line = head + (message or job["verdictLine"])
+        if not message:
+            if job.get("keepCardNote"):
+                line += "  " + job["keepCardNote"]
+            elif (job.get("verdict") in ("verified", "verified_attention", "unverified")
+                    and "KEEP CARD" not in line):
+                line += "  Keep the card."
     if job.get("verifyMode") == "fast":
         line += "  [fast: size check only]"
     lanes = job.get("perDestination") or []
@@ -233,6 +242,8 @@ def job_line(job):
 def print_job(job):
     """One job with its sign-offs and messages."""
     print(job_line(job))
+    for reason in job.get("keepReasons", []):
+        print(f"  reason: {reason}")
     if job.get("rules"):
         print(f"  {job.get('project') or 'No project'}, {job.get('day')}: {job['rules']}")
     for item in job.get("approvals", []):
@@ -402,6 +413,7 @@ def print_status(state, show_all):
     for key, label in (("journalError", "journal"), ("engineError", "engine"),
                        ("recoveryBlocked", "recovery"), ("shootDayError", "shoot day"),
                        ("lastSetupError", "last refusal"), ("lastEjectError", "eject"),
+                       ("destinationsRemovedNotice", "destinations"),
                        ("updateAvailable", "newer version")):
         if app.get(key):
             print(f"  {label}: {app[key]}")
@@ -413,6 +425,9 @@ def print_status(state, show_all):
             ej = "no eject"
         elif eject.get("oneClick"):
             ej = "ejects on one click"
+            hold = eject.get("hold") or {}
+            if hold.get("kind") == "verified_not_safe":
+                ej += f". {hold.get('summary', '')}"
         else:
             hold = eject.get("hold") or {}
             needs = hold.get("needs")
@@ -431,9 +446,15 @@ def print_status(state, show_all):
         print(f"  staged retry: {bench['stagedRetry']} ({bench.get('retrySettings')} settings)")
     if bench.get("continues"):
         print(f"  card seen before: `continue` uses {', '.join(bench['continues']['folders'])}")
+        missing = bench["continues"].get("missing")
+        if missing:
+            print(f"  not connected: {missing} earlier {'location' if missing == 1 else 'locations'} for this card")
     if bench.get("batch"):
         print("  batch:")
         print_batch(bench["batch"])
+    for key in ("batchError", "batchNotice"):
+        if bench.get(key):
+            print(f"  batch: {bench[key]}")
     if bench.get("startBlockedReason"):
         print(f"  start: {bench['startBlockedReason']}")
     else:
@@ -459,6 +480,8 @@ def print_card_folders(bench):
             print(" " * (len(head) + 4) + folder)
     if bench.get("cardFoldersNote"):
         print(f"  note: {bench['cardFoldersNote']}")
+    for warning in bench.get("warnings", []):
+        print(f"  note: {warning}")
 
 
 # ---------------------------------------------------------------- commands
@@ -491,6 +514,8 @@ def build_parser():
 
     def command(name, help_text, make, into=sub, **defaults):
         p = into.add_parser(name, help=help_text, description=help_text)
+        # SUPPRESS keeps a --json given before COMMAND.
+        p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print the app's JSON reply")
         p.set_defaults(make=make, **defaults)
         return p
 
@@ -575,7 +600,8 @@ def build_parser():
               command("start", "start the batch and leave the other staged card",
                       lambda a: dict({"command": "start", "batch": True}, **_given(a, verify="verify")), batch)):
         p.add_argument("--wait", dest="start_wait", type=float, default=0.0, metavar="SECONDS",
-                       help="keep trying while cards are still being read")
+                       help="retry for up to SECONDS while a card is still being read; "
+                       "it does not wait for the copy (use wait JOB)")
         p.add_argument("--verify", choices=["fast", "full"],
                        help="this run only: fast (size check, ends COPIED · NOT VERIFIED) or full; "
                        "the saved Verification setting is not changed")
@@ -607,7 +633,7 @@ def build_parser():
                 lambda a: {"command": "stop", "job": a.job, "confirm": a.confirm})
     job(p)
     confirm(p, "yes, stop it")
-    p = command("retry", "Stage Retry for a finished job",
+    p = command("retry", "the Stage Retry or Stage Again button of a finished job",
                 lambda a: dict({"command": "stage-retry", "job": a.job}, **_given(a, settings="settings")))
     job(p)
     p.add_argument("--settings", choices=["current", "saved"])
@@ -766,7 +792,7 @@ def build_parser():
               lambda a: {"command": "repair-roll", "path": path_arg(a.path), "from": path_arg(a.donor),
                          "confirm": a.confirm})
     p.add_argument("path", metavar="ROLL_FOLDER")
-    p.add_argument("--from", dest="donor", required=True, metavar="FOLDER", help="a good copy of the same roll")
+    p.add_argument("--from", dest="donor", required=True, metavar="FOLDER", help="another copy of the same roll")
     confirm(p)
     p = check("verify-copy", "verify one card folder against its saved checksums",
               lambda a: {"command": "verify-copy", "path": path_arg(a.path)})
@@ -834,9 +860,14 @@ def report(args, reply):
     else:
         if reply.get("message", "done"):
             print(reply.get("message", "done"))
+        elif args.cmd == "batch" and reply.get("batch") == []:
+            print("The batch is empty.")
+        elif args.cmd == "preset" and reply.get("presets") == []:
+            print("No presets are saved.")
         if reply.get("note"):
             print(f"note: {reply['note']}")
-        if args.cmd in ("add-dest", "add-folder", "last-dests", "stage", "stage-files", "label") and reply.get("bench"):
+        if args.cmd in ("add-dest", "add-folder", "last-dests", "stage", "stage-files", "label",
+                        "preset") and reply.get("bench"):
             print_card_folders(reply["bench"])
         for job in reply.get("jobs", []):
             print("  " + job_line(job))
@@ -862,7 +893,7 @@ def run_check(args, path, reply):
                 last = line
     except KeyboardInterrupt:
         print(f"\nThe check is still running. Stop it with dumptruck-ctl stop-task {task['name']}.", file=sys.stderr)
-        return EXIT_REFUSED
+        return EXIT_INTERRUPTED
     if args.json:
         print(json.dumps(reply, indent=2, sort_keys=True))
     else:
@@ -892,14 +923,19 @@ def run_wait(args, path):
         if not reply.get("ok"):
             return report(args, reply)
         job = reply["job"]
-        if not job.get("running"):
+        # A verified run is still being settled while the app rechecks its
+        # copies: that check can withdraw clearance.
+        checking = not job.get("running") and job.get("clearanceChecking")
+        if not job.get("running") and not checking:
             if args.json:
                 print(json.dumps(reply, indent=2, sort_keys=True))
             else:
                 print(job_line(job))
             if (job.get("verdict") in ("verified", "safe_to_clear")
                     and not job.get("needsAttention")
-                    and not job.get("verdictWithdrawn")):
+                    and not job.get("verdictWithdrawn")
+                    # The card left the workbench before its copies were rechecked.
+                    and not job.get("clearanceCheckAbandoned")):
                 return EXIT_OK
             if job.get("copiedClean"):
                 if not args.accept_copied and not args.json:
@@ -907,12 +943,15 @@ def run_wait(args, path):
                           file=sys.stderr)
                 return EXIT_OK if args.accept_copied else EXIT_COPIED
             return EXIT_REFUSED
-        line = job_line(job).split("\n")[0]
+        line = f"{job['label']} Checking copies. Keep the card." if checking else job_line(job).split("\n")[0]
         if line != last and not args.json:
             print(line, flush=True)
             last = line
         if deadline is not None and time.monotonic() >= deadline:
-            print(f"timed out; {job['label']} is still {job['activity']}", file=sys.stderr)
+            if args.json:
+                print(json.dumps(reply, indent=2, sort_keys=True))
+            state = "checking copies" if checking else job["activity"]
+            print(f"timed out; {job['label']} is still {state}", file=sys.stderr)
             return EXIT_TIMEOUT
         time.sleep(max(0.2, args.interval))
 
@@ -979,6 +1018,10 @@ def main(argv=None):
     except Unreachable as exc:
         print(str(exc), file=sys.stderr)
         return EXIT_UNREACHABLE
+    except KeyboardInterrupt:
+        print("\nStopped waiting. The transfer goes on; dumptruck-ctl stop JOB --confirm ends it." if args.cmd == "wait"
+              else "\nInterrupted. The app may still be working; check dumptruck-ctl status.", file=sys.stderr)
+        return EXIT_INTERRUPTED
 
 
 if __name__ == "__main__":

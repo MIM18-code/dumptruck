@@ -7,6 +7,7 @@ extension. Ordinary media stays on ffprobe/ffmpeg.
 """
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import hashlib
 import json
@@ -15,6 +16,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
+
+from . import engine, macio
 
 MEDIA_EXTS = {
     ".mov", ".mp4", ".mxf", ".mts", ".m2ts", ".avi", ".mkv", ".braw", ".r3d",
@@ -62,9 +66,49 @@ ART_CMD_CANDIDATES = (
         "~/Downloads/art-cmd_1.0.0_macos_universal/bin/art-cmd"),
 )
 SIPS = "/usr/bin/sips"
+PROBE_WORKERS = 4
+_worker = threading.local()
+
+
+class _Children:
+    """Tools started by the probe workers, so Stop does not wait for them."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._running = set()
+        self._stopped = False
+
+    def run(self, cmd, timeout):
+        with self._lock:
+            if self._stopped:
+                raise subprocess.SubprocessError("stopped")
+            # Parallel ffmpegs sharing a terminal can leave its echo off.
+            child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self._running.add(child)
+        try:
+            with child:
+                try:
+                    out, err = child.communicate(timeout=timeout)
+                except BaseException:
+                    child.kill()
+                    raise
+        finally:
+            with self._lock:
+                self._running.discard(child)
+        return subprocess.CompletedProcess(cmd, child.returncode, out, err)
+
+    def stop(self):
+        with self._lock:
+            self._stopped = True
+            for child in self._running:
+                child.kill()
 
 
 def _run(cmd, timeout=60):
+    children = getattr(_worker, "children", None)
+    if children is not None:
+        return children.run(cmd, timeout)
     return subprocess.run(cmd, capture_output=True, timeout=timeout)
 
 
@@ -658,10 +702,57 @@ def _needs_art_mxf(info):
             or int(video.get("height") or 0) <= 0)
 
 
+def _probe_workers(card_root):
+    """Parallel reads only help on a solid-state drive. Anything else gets one."""
+    try:
+        stores = macio.physical_stores(card_root)
+        if stores and stores != macio.UNKNOWN_DEVICE and all(
+                engine._device_is_solid_state(store) is True for store in stores):
+            return PROBE_WORKERS
+    except Exception:  # an unknown medium only costs time
+        pass
+    return 1
+
+
+def _probe_clip(full, thumbs, slate_first):
+    """(probe, thumbnails) through ffprobe and ffmpeg alone."""
+    info = probe(full)
+    stills = []
+    if (thumbs and info and info.get("video")
+            and not (full.lower().endswith(".mxf") and _needs_art_mxf(info))):
+        stills = thumbnails(full, info["duration_s"], slate_first=slate_first,
+                            video_codec=info["video"].get("codec"))
+    return info, stills
+
+
 def analyze_card(card_root, rel_paths, thumbs=True, slate_first=False, event=None):
     """Probe every media file (by rel path) under card_root.
     Unrecognized extensions have no media row. Failed probes retain a note.
     The report lists all files and hashes independently of these results."""
+    plain = [rel for rel in rel_paths
+             if (extension := os.path.splitext(rel)[1].lower()) in MEDIA_EXTS
+             and extension not in PROBE_REGISTRY]
+    workers = min(_probe_workers(card_root), len(plain)) if len(plain) > 1 else 1
+    if workers == 1:
+        return _analyze(card_root, rel_paths, thumbs, event,
+                        lambda rel: _probe_clip(os.path.join(card_root, rel), thumbs, slate_first))
+    children = _Children()
+    pool = ThreadPoolExecutor(workers, initializer=setattr,
+                              initargs=(_worker, "children", children))
+    try:
+        clips = {rel: pool.submit(_probe_clip, os.path.join(card_root, rel), thumbs, slate_first)
+                 for rel in plain}
+        return _analyze(card_root, rel_paths, thumbs, event, lambda rel: clips[rel].result())
+    except BaseException:
+        children.stop()
+        raise
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+
+def _analyze(card_root, rel_paths, thumbs, event, probe_clip):
+    """Collect rows and report progress in list order. The camera helpers run
+    here, one at a time."""
     ev = event or (lambda d: None)
     out = {}
     for i, rel in enumerate(rel_paths):
@@ -687,7 +778,7 @@ def analyze_card(card_root, rel_paths, thumbs=True, slate_first=False, event=Non
                 ev({"event": "media_analyzed", "path": rel,
                     "n": i + 1, "of": len(rel_paths)})
             continue
-        info = probe(full)
+        info, stills = probe_clip(rel)
         if info is None:
             out[rel] = {
                 "probe": _placeholder_probe(extension),
@@ -710,10 +801,6 @@ def analyze_card(card_root, rel_paths, thumbs=True, slate_first=False, event=Non
             ev({"event": "media_analyzed", "path": rel,
                 "n": i + 1, "of": len(rel_paths)})
             continue
-        entry = {"probe": info, "thumbs": []}
-        if thumbs and info.get("video"):
-            entry["thumbs"] = thumbnails(full, info["duration_s"], slate_first=slate_first,
-                                         video_codec=info["video"].get("codec"))
-        out[rel] = entry
+        out[rel] = {"probe": info, "thumbs": stills}
         ev({"event": "media_analyzed", "path": rel, "n": i + 1, "of": len(rel_paths)})
     return out

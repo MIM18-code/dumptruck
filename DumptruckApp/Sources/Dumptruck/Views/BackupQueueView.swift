@@ -6,6 +6,7 @@ struct BackupQueueView: View {
     @AppStorage(Pref.projectName) private var project = ""
     @State private var rollID: UUID?
     @State private var issue: String?
+    @State private var checkedAt: Date?
     @State private var cancelling: BackupRequest?
 
     private var destination: BackupLocation? { book.settings(project).secondary }
@@ -19,13 +20,18 @@ struct BackupQueueView: View {
             Group {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text("Automatic backups for \(project.isEmpty ? "Untitled" : project)").font(.headline)
+                        Text("Automatic backups for \(project.isEmpty ? "Untitled" : project)").typeFont(.headline)
                         Spacer()
-                        if model.isDispatchPaused { Label("Queue paused", systemImage: "pause.circle") }
+                        if model.isDispatchPaused { Label("Queue on hold", systemImage: "pause.circle") }
                         Button("Check Connections") {
                             model.refreshVolumes()
                             model.dispatchBackupIfIdle()
+                            checkedAt = Date()
                         }
+                    }
+                    if let checkedAt {
+                        Text("Checked the connected drives at \(checkedAt.formatted(date: .omitted, time: .standard)).")
+                            .typeFont(.caption).foregroundStyle(.secondary)
                     }
                     if let destination {
                         HStack {
@@ -40,11 +46,11 @@ struct BackupQueueView: View {
                         Button("Choose Archive Folder…", action: chooseTarget)
                             .buttonStyle(.borderedProminent)
                     }
-                    Text("Choose a separate drive or network folder. Dumptruck copies verified rolls there when the queue is idle and checks them against the original receipt. While this is on, new offloads also recheck files already on your drives. Backups never release a card.")
+                    Text("Choose a separate drive or network folder. Dumptruck copies newly verified rolls there when the queue is idle and checks them against the original receipt. Queue earlier rolls below. While this is on, new offloads also recheck files already on your drives. Backups never release a card.")
                         .fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary)
                     if !book.data.backups.isEmpty {
                         Text("Changing the folder or turning off automatic backups keeps existing backups in the list.")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .typeFont(.caption).foregroundStyle(.secondary)
                     }
                     if let destination, !rolls.isEmpty {
                         Divider()
@@ -77,14 +83,14 @@ struct BackupQueueView: View {
                         VStack(alignment: .leading, spacing: 5) {
                             HStack {
                                 RollTape(name: item.label, size: .small)
-                                Text(item.state.rawValue).font(.headline)
+                                Text(item.state.rawValue).typeFont(.headline)
                                 Text("\(item.scope?.title ?? "Copy"), \(item.context.day)").foregroundStyle(.secondary)
                             }
                             if !item.context.project.isEmpty { Text(item.context.project) }
                             Text("From \(item.source.path)").lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                             Text("To \(item.roll)").lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                             if item.state == .waiting {
-                                Text(item.waitReason).foregroundStyle(Semantics.warningText)
+                                Text(model.backupWaitReason(item)).foregroundStyle(Semantics.warningText)
                             } else if item.state == .failed || item.state == .cancelled {
                                 Text(item.message).foregroundStyle(Semantics.warningText)
                             } else if let job = model.jobs.first(where: { $0.id == item.jobID && $0.isRunning }) {
@@ -131,7 +137,7 @@ struct BackupQueueView: View {
 private struct BackupProgress: View {
     @ObservedObject var job: Job
     var body: some View {
-        ProgressView(job.phase.displayName, value: Double(job.bytesFinished),
+        ProgressView(job.activityText, value: Double(job.bytesFinished),
                      total: Double(max(job.bytesTotal, job.bytesFinished, 1)))
     }
 }

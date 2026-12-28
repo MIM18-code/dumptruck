@@ -2438,6 +2438,15 @@ def scenario_ctl_client(base):
     check("ctl uses live clearance guidance while the app checks copies",
           "Checking copies" in checking and "SAFE TO CLEAR" not in checking, checking)
     check("ctl retains current clearance", "SAFE TO CLEAR" in ctl.job_line(dict(job, verdictCurrent=True)))
+    kept = {"id": "deadbeef", "label": "A001", "verdict": "verified", "verdictLine": "VERIFIED"}
+    note = "Keep the card. Clearing it requires two independent backups."
+    check("ctl says why a verified card must be kept", ctl.job_line(dict(kept, keepCardNote=note)).endswith(note))
+    check("ctl says to keep a verified card with an older app", ctl.job_line(kept).endswith("VERIFIED  Keep the card."),
+          ctl.job_line(kept))
+    amber = ctl.job_line(dict(kept, verdict="verified_attention", verdictLine="VERIFIED · KEEP CARD"))
+    check("ctl says keep the card once", amber.lower().count("keep") == 1, amber)
+    starting = ctl.job_line(dict(kept, running=True, activity="Starting", progress=0, bytesDone=0, bytesTotal=0))
+    check("ctl leaves out the counts before there are any", starting.endswith("Starting"), starting)
     work = os.path.join(base, "CTL")
     os.makedirs(work)
     cwd = os.getcwd()
@@ -2484,6 +2493,76 @@ def scenario_ctl_client(base):
               and retried.get("expectPins") == {"/Volumes/D1": "UUID:2"}
               and retried.get("expectExtraFolders") == ["/Volumes/D1/X"], f"{code} {err} {seen}")
 
+        # wait holds until the app has rechecked the copies.
+        def reply(**state):
+            return (json.dumps({"ok": True, "job": dict(kept, **state)}) + "\n").encode()
+
+        def say(argv):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+                code = ctl.main(argv)
+            return code, out.getvalue(), err.getvalue()
+        safe_line = {"verdict": "safe_to_clear", "verdictLine": "VERIFIED · SAFE TO CLEAR", "verdictCurrent": True}
+        pending = reply(**dict(safe_line, clearanceChecking=True, verdictCurrent=False))
+        withdrawn = reply(verdict="verified_attention", verdictLine="VERIFIED · KEEP CARD", needsAttention=True,
+                          verdictWithdrawn="a copy changed", clearanceChecking=False)
+        abandoned = reply(**dict(safe_line, clearanceChecking=False, verdictCurrent=False, clearanceCheckAbandoned=True))
+        for name, last, want in (("withdrawn", withdrawn, ctl.EXIT_REFUSED), ("abandoned", abandoned, ctl.EXIT_REFUSED),
+                                 ("clear", reply(**dict(safe_line, clearanceChecking=False)), ctl.EXIT_OK)):
+            seen = _ctl_listener(f"{name}.sock", [pending, pending, pending, last])
+            code, out, err = say(["--socket", f"{name}.sock", "wait", "A001", "--interval", "0.2"])
+            check(f"wait follows the copy check to its end ({name})",
+                  code == want and len(seen) == 4 and out.count("Checking copies. Keep the card.") == 1, f"{code} {out} {err}")
+        _ctl_listener("slow.sock", [pending] * 20)
+        code, out, err = say(["--socket", "slow.sock", "--json", "wait", "A001", "--interval", "0.2", "--timeout", "0.3"])
+        check("a wait that times out still prints JSON",
+              code == ctl.EXIT_TIMEOUT and json.loads(out)["job"]["clearanceChecking"] is True
+              and "still checking copies" in err, f"{code} {out} {err}")
+
+        # Ctrl-C ends the wait with a sentence, not a traceback.
+        real_request = ctl.request
+
+        def interrupted(*_):
+            raise KeyboardInterrupt
+        ctl.request = interrupted
+        try:
+            for argv, words in ((["wait", "A001"], "The transfer goes on"), (["status"], "may still be working")):
+                code, out, err = say(["--socket", "none.sock", *argv])
+                check(f"Ctrl-C during {argv[0]} exits 130 with a reason", code == 130 and words in err, f"{code} {err}")
+            following = {"ok": True, "message": "Checking.", "task": {"name": "roll", "id": "1", "running": True}}
+            ctl.request = lambda path, payload, timeout: interrupted() if payload["command"] == "task" else following
+            code, out, err = say(["--socket", "none.sock", "check-roll", "A001"])
+            check("Ctrl-C while following a check exits 130", code == 130 and "still running" in err, f"{code} {err}")
+        finally:
+            ctl.request = real_request
+
+        # What the window shows about the bench, status prints too.
+        eject = {"offered": True, "oneClick": True,
+                 "hold": {"kind": "verified_not_safe", "summary": "Verified to one drive only. Keep the card."}}
+        state = {"app": {"destinationsRemovedNotice": "X9 went offline."}, "jobs": [],
+                 "volumes": [{"name": "A001", "path": "/Volumes/A001", "eject": eject},
+                             {"name": "B001", "path": "/Volumes/B001",
+                              "eject": dict(eject, hold={"kind": "not_offloaded", "summary": "Eject asks first."})}],
+                 "bench": {"warnings": ["X8 is read-only."], "batch": [], "batchError": "No room.", "batchNotice": "One was skipped.",
+                           "continues": {"folders": ["/Volumes/X8/A001"], "missing": 1}}}
+        _ctl_listener("state.sock", [(json.dumps({"ok": True, "state": state}) + "\n").encode()])
+        code, out, err = say(["--socket", "state.sock", "status"])
+        check("status prints what the window warns about",
+              all(line in out for line in ("destinations: X9 went offline.", "note: X8 is read-only.", "batch: No room.",
+                                           "batch: One was skipped.", "not connected: 1 earlier location",
+                                           "ejects on one click. Verified to one drive only. Keep the card.")), out + err)
+        check("status does not say a one-click eject asks first", "asks first" not in out, out)
+        for cmd, empty, words in (("batch", {"batch": []}, "The batch is empty."),
+                                  ("preset", {"presets": []}, "No presets are saved.")):
+            for message, want in (("", words + "\n"), ("Cleared.", "Cleared.\n")):
+                name = f"{cmd}{len(message)}.sock"
+                _ctl_listener(name, [(json.dumps(dict({"ok": True, "message": message}, **empty)) + "\n").encode()])
+                code, out, err = say(["--socket", name, cmd, "list"])
+                check(f"an empty {cmd} list says so once ({message or 'no message'})", out == want, out + err)
+        _ctl_listener("job.sock", [reply(keepCardNote=note, keepReasons=["Reason one.", "Reason two."])])
+        code, out, err = say(["--socket", "job.sock", "job", "A001"])
+        check("job lists every reason to keep the card", "reason: Reason one.\n  reason: Reason two." in out, out + err)
+
         # Error cases end in exit 3 with a reason, never a traceback.
         code, err = run(["--socket", "x" * 120 + ".sock", "status"])
         check("ctl names the 103-byte limit for a long socket path",
@@ -2517,7 +2596,7 @@ def scenario_ctl_client(base):
 
 # One real command line for every dumptruck-ctl command.
 CTL_SAMPLES = """
-status --all | stage A001 --label A001 | stage A001 B001 | add-dest X9 X8 | messages A001 --out m.txt | stage-files a.mov b.mov --add | label A001 | reread | unstage
+status --all | status --json | stage A001 --label A001 | stage A001 B001 | add-dest X9 X8 | messages A001 --out m.txt | stage-files a.mov b.mov --add | label A001 | reread | unstage
 add-dest X9 | add-folder X9/Extra | remove-dest X9 | clear-dests | last-dests | mirror X9/Raws | clear-mirror
 batch | batch list | batch add A001 B001 | batch label A001 A002 | batch remove A001 | batch clear --confirm | batch recheck
 batch start --verify fast | preset | preset list | preset apply Day | preset save Day --replace | preset delete Day --confirm
@@ -2574,6 +2653,9 @@ def scenario_ctl_covers_the_app(base):
     tried = {tuple(argv[:n]) for argv in argvs for n in (1, 2)}
     check("every dumptruck-ctl command has a sample here", known <= tried, str(sorted(known - tried)))
     listed = ctl.__doc__
+    for argv in (["--json", "status"], ["status", "--json"], ["batch", "list", "--json"], ["--json", "batch", "list"]):
+        check(f"--json works in `{' '.join(argv)}`", parser.parse_args(argv).json is True)
+    check("--json stays off when it is not given", parser.parse_args(["batch", "list"]).json is False)
     check("the help text lists every command",
           all(re.search(rf"(?<![\w-]){re.escape(path[0])}(?![\w-])", listed) for path in known),
           str([p[0] for p in known if not re.search(rf"(?<![\w-]){re.escape(p[0])}(?![\w-])", listed)]))

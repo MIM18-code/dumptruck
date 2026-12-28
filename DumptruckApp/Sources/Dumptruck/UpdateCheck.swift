@@ -333,6 +333,9 @@ extension AppModel {
                   AppDelegate.model === self else { return }
             self.updateRelaunchRequested = true
             NSApp.terminate(nil)
+            // Still here: the quit was refused. A later ordinary Quit must
+            // not install the update.
+            self.updateRelaunchRequested = false
         }
     }
 

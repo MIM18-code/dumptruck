@@ -31,9 +31,9 @@ struct SaveIngestPresetSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Save preset")
-                .font(.title3.weight(.semibold))
+                .typeFont(.title3.weight(.semibold))
             Text("This saves the current destinations, destination folder, project name, folder template, verification, report, and queue settings. It never saves a card or starts a transfer.")
-                .font(.callout)
+                .typeFont(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -41,10 +41,10 @@ struct SaveIngestPresetSheet: View {
             if !preflight.template.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Organize template:")
-                        .font(.caption.weight(.medium))
+                        .typeFont(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                     Text(preflight.template)
-                        .font(Typo.evidence.monospaced())
+                        .typeFont(Typo.evidence.monospaced())
                         .lineLimit(1)
                         .truncationMode(.middle)
                     presetPreflightStatus(preflight)
@@ -61,7 +61,7 @@ struct SaveIngestPresetSheet: View {
                 .accessibilityLabel("Ingest preset name")
             HStack {
                 Text("\(name.count)/\(IngestPresetStore.maxNameLength)")
-                    .font(.caption.monospacedDigit())
+                    .typeFont(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("Cancel") { dismiss() }
@@ -72,7 +72,7 @@ struct SaveIngestPresetSheet: View {
             }
             if let localError {
                 Label(localError, systemImage: "exclamationmark.triangle.fill")
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
                     .foregroundStyle(Semantics.warningText)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -96,13 +96,13 @@ struct SaveIngestPresetSheet: View {
     private func presetPreflightStatus(_ report: TemplateRenderer.PreflightReport) -> some View {
         if report.hasMalformed {
             Label(report.summaryDescription, systemImage: "exclamationmark.octagon.fill")
-                .font(Typo.safety)
+                .typeFont(Typo.safety)
                 .foregroundStyle(Semantics.warningText)
                 .accessibilityLabel("Preset template malformed: \(report.accessibilitySummary)")
         } else if report.hasUnavailable {
             Label {
                 Text(report.summaryDescription + " (fills in when a card is staged)")
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
             } icon: {
                 Image(systemName: "info.circle")
             }
@@ -111,7 +111,7 @@ struct SaveIngestPresetSheet: View {
         } else if report.hasOmitted {
             Label {
                 Text(report.summaryDescription)
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
             } icon: {
                 Image(systemName: "info.circle")
             }
@@ -120,7 +120,7 @@ struct SaveIngestPresetSheet: View {
         } else if report.hasFallback {
             Label {
                 Text(report.summaryDescription)
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
             } icon: {
                 Image(systemName: "questionmark.circle")
             }
@@ -129,7 +129,7 @@ struct SaveIngestPresetSheet: View {
         } else if !report.tokens.isEmpty {
             Label {
                 Text("Folder path ready")
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
             } icon: {
                 Image(systemName: "checkmark.circle")
             }

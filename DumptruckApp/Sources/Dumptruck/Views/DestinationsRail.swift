@@ -88,12 +88,12 @@ struct DestinationsRail: View {
         VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 6) {
                 Text(model.destinationPaths.count == 1 ? "Destination" : "Destinations")
-                    .font(.headline)
+                    .typeFont(.headline)
                     .accessibilityAddTraits(.isHeader)
                 if !model.destinationPaths.isEmpty {
                     Text("\(model.destinationPaths.count)")
                         .monospacedDigit()
-                        .font(.headline.weight(.regular))
+                        .typeFont(.headline.weight(.regular))
                         .foregroundStyle(.secondary)
                         .accessibilityLabel(StartSummary.destinationCount(model.destinationPaths.count))
                         .accessibilityHint("Check the finished job for the number of independent backups.")
@@ -102,7 +102,7 @@ struct DestinationsRail: View {
             }
             if !model.destinationFolderRelativePath.isEmpty {
                 Text("into …/\(model.destinationFolderRelativePath)")
-                    .font(Typo.evidenceQuiet)
+                    .typeFont(Typo.evidenceQuiet)
                     .foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.head)
                     .help("This folder is used on every destination when the job starts")
@@ -116,7 +116,7 @@ struct DestinationsRail: View {
     private var stagedSection: some View {
         if let notice = model.destinationsRemovedNotice {
             Label(notice, systemImage: "exclamationmark.triangle.fill")
-                .font(Typo.safety)
+                .typeFont(Typo.safety)
                 .foregroundStyle(Semantics.warningText)
         }
         if model.destinationPaths.isEmpty {
@@ -132,20 +132,9 @@ struct DestinationsRail: View {
                                 forceEjectTarget: $forceEjectTarget)
                     .transition(.scale.combined(with: .opacity))
             }
-            if !sameDrive.isEmpty {
-                Label("Folders on the same volume can’t count as separate backups.",
-                      systemImage: "exclamationmark.triangle.fill")
-                    .font(Typo.safety)
-                    .foregroundStyle(Semantics.warningText)
-                    .padding(.top, 8)
-            }
-            let readOnly = model.readOnlyDestinationPaths
-            if !readOnly.isEmpty {
-                Label("\(readOnly.map(model.endpointDisplayName).joined(separator: ", ")) "
-                      + (readOnly.count == 1 ? "is" : "are")
-                      + " read-only, so the copy will fail there. macOS can't write to NTFS or locked drives.",
-                      systemImage: "exclamationmark.triangle.fill")
-                    .font(Typo.safety)
+            ForEach(model.destinationWarnings, id: \.self) { warning in
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                    .typeFont(Typo.safety)
                     .foregroundStyle(Semantics.warningText)
                     .padding(.top, 8)
             }
@@ -265,7 +254,7 @@ struct DestinationsRail: View {
             set: { if !$0, model.setupRefusalPlace == .presets { model.setupRefusalPlace = nil } }),
                  arrowEdge: .top) {
             Label(model.setupRefusal(at: .presets) ?? "", systemImage: "exclamationmark.triangle.fill")
-                .font(.callout)
+                .typeFont(.callout)
                 .foregroundStyle(Semantics.warningText)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 300, alignment: .leading)
@@ -313,7 +302,7 @@ struct DestinationCard: View {
             if report.hasMalformed {
                 Label {
                     Text(report.summaryDescription)
-                        .font(Typo.safety)
+                        .typeFont(Typo.safety)
                         .fixedSize(horizontal: false, vertical: true)
                 } icon: {
                     Image(systemName: "exclamationmark.octagon.fill")
@@ -324,7 +313,7 @@ struct DestinationCard: View {
             } else if report.hasUnavailable {
                 Label {
                     Text(report.summaryDescription)
-                        .font(Typo.safety)
+                        .typeFont(Typo.safety)
                         .fixedSize(horizontal: false, vertical: true)
                 } icon: {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -341,7 +330,7 @@ struct DestinationCard: View {
             } else if report.hasFallback {
                 Label {
                     Text(report.summaryDescription)
-                        .font(Typo.safety)
+                        .typeFont(Typo.safety)
                         .fixedSize(horizontal: false, vertical: true)
                 } icon: {
                     Image(systemName: "questionmark.circle")
@@ -357,7 +346,7 @@ struct DestinationCard: View {
                 // keeps the placeholder-to-value detail for anyone curious.
                 Label {
                     Text("Folder path ready")
-                        .font(Typo.safety)
+                        .typeFont(Typo.safety)
                 } icon: {
                     Image(systemName: "checkmark.circle")
                 }
@@ -395,7 +384,7 @@ struct DestinationCard: View {
                     .foregroundStyle(Semantics.destinationText)
                 // Names in the system face; mono stays reserved for paths.
                 Text(StartSummary.destinationName(path, in: model))
-                    .font(.body.weight(.medium))
+                    .typeFont(.body.weight(.medium))
                     .lineLimit(1).truncationMode(.middle)
                     .help(path)
                 Spacer()
@@ -452,7 +441,7 @@ struct DestinationCard: View {
                     .buttonStyle(HoverHighlightButtonStyle())
                     .foregroundStyle(.secondary)
                     .help("Remove from this job")
-                    .accessibilityLabel("Remove destination from this job")
+                    .accessibilityLabel("Remove \(StartSummary.destinationName(path, in: model)) from this job")
             }
             // Mounted drives read the 30 s volume snapshot, never statfs in
             // body: a stalled mount would freeze the window. A folder on the
@@ -468,7 +457,7 @@ struct DestinationCard: View {
                rendered != path {
                 Text("…/" + volumeRelativePath(rendered).split(separator: "/")
                         .dropFirst().joined(separator: "/"))
-                    .font(Typo.evidence)
+                    .typeFont(Typo.evidence)
                     .foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.head)
                     .help("Destination folder + Organize template. The card-name folder goes inside it.")
@@ -482,11 +471,11 @@ struct DestinationCard: View {
                 // Picked on purpose from the drive's menu: a quiet note, not
                 // a warning, and never a claim of a second copy.
                 Text("Extra folder on \(vol.name), same drive")
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
                     .foregroundStyle(.secondary)
             } else if sharesDriveWithAnother {
                 Label("Same volume as another destination", systemImage: "link")
-                    .font(Typo.safety)
+                    .typeFont(Typo.safety)
                     .foregroundStyle(Semantics.warningText)
             }
         }

@@ -121,7 +121,7 @@ struct CameraComponentTermsSheet: View {
         let formatList = ListFormatter.localizedString(byJoining: formats.isEmpty ? ["camera"] : formats)
         VStack(alignment: .leading, spacing: 14) {
             Text("Camera component terms")
-                .font(.title2.weight(.semibold))
+                .typeFont(.title2.weight(.semibold))
             Text("This copy of Dumptruck includes helpers that read metadata and thumbnails from \(formatList) clips. They come under separate terms from the rest of the app.")
                 .fixedSize(horizontal: false, vertical: true)
             Text("Copying and verification work whether or not you agree. If you don't, those clips still copy and verify, and their reports get metadata and thumbnails only from REDline or the ARRI Reference Tool, if you have them installed.")
@@ -129,7 +129,7 @@ struct CameraComponentTermsSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
             ScrollView {
                 Text(text.map(CameraComponentTerms.reflowed) ?? "Dumptruck can’t read the terms. Camera helpers are off. Reinstall Dumptruck to restore the terms.")
-                    .font(.callout)
+                    .typeFont(.callout)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
