@@ -18,6 +18,7 @@ PAGE_SIZE = 60
 # Phrases in clip check findings.
 DIFFERS = "This file differs from its original receipt. Recheck the drive before handoff."
 CHANGED = "File changed during the check. Scan it again."
+UNWATCHED = "Could not watch the file for changes. Scan it again."
 BAD_ON_CARD = ("This copy matches its offload checksum, so the frames were already bad when "
                "the card was read. Keep the card and check the original clip.")
 # What a second look at the card found. It replaces BAD_ON_CARD.
@@ -160,10 +161,13 @@ _SELECT = """SELECT c.*, coalesce(r.flagged,0) AS flagged, coalesce(r.notes,'') 
     coalesce(r.probe,'{}') AS probe FROM clips c LEFT JOIN reviews r ON c.id=r.id"""
 
 
-def find(db, uid):
+def find(db, uid, *, run="", project=None, day=None):
     row = db.execute(_SELECT + " WHERE c.id=?", (uid,)).fetchone()
     if row is None:
         raise ValueError("This clip is no longer in the catalog. Refresh the list.")
+    if ((run and row["run"] != run.lower()) or (project is not None and row["project"] != project)
+            or (day is not None and row["day"] != day)):
+        raise ValueError("This clip is outside the requested project, day or roll.")
     return row
 
 
@@ -200,7 +204,7 @@ def summary(row):
             "flagged": bool(row["flagged"]), "secondary": bool(row["secondary"])}
 
 
-def search(db, query="", run="", flagged=False, offset=0, issues=False):
+def search(db, query="", run="", flagged=False, offset=0, issues=False, *, project=None, day=None):
     conditions, values = [], []
     if query.strip():
         term = query.strip().casefold()
@@ -209,6 +213,12 @@ def search(db, query="", run="", flagged=False, offset=0, issues=False):
     if run:
         conditions.append("c.run=?")
         values.append(run.lower())
+    if project is not None:
+        conditions.append("c.project=?")
+        values.append(project)
+    if day is not None:
+        conditions.append("c.day=?")
+        values.append(day)
     if flagged:
         conditions.append("r.flagged=1")
     if issues:
@@ -243,7 +253,8 @@ def copies(db, row, *, path=None):
 def _suspect(row):
     """Damaged frames in a copy that was found to match its offload checksum."""
     findings = json.loads(row["findings"])
-    return (not row["secondary"] and DIFFERS not in findings and CHANGED not in findings
+    return (not row["secondary"] and DIFFERS not in findings
+            and CHANGED not in findings and UNWATCHED not in findings
             and (BAD_ON_CARD in findings or reread_answer(row) is not None))
 
 
@@ -275,21 +286,25 @@ def save_reread(db, uid, finding):
         db.execute("UPDATE reviews SET findings=? WHERE id=?", (json.dumps([*findings, finding]), uid))
 
 
-def detail(db, uid):
-    row = find(db, uid)
+def detail(db, uid, **scope):
+    row = find(db, uid, **scope)
     damaged = [r["id"] for r in suspects(db, row["run"])]
     return dict(clip=summary(row), notes=row["notes"], findings=json.loads(row["findings"]),
                 suspect=uid in damaged, suspects=len(damaged),
                 checked=row["checked"], checkedPath=row["checkedPath"], copies=list(copies(db, row)))
 
 
-def annotate(db, uid, flag=None, notes=None):
+def annotate(db, uid, flag=None, notes=None, **scope):
     """Save a flag, notes or both. None leaves what is saved."""
-    find(db, uid)
     if notes is not None and len(notes.encode("utf-8")) > 8192:
         raise ValueError("Notes are limited to 8 KB.")
     flag = None if flag is None else int(flag)
     with db:
+        # The catalog may have refreshed since the caller resolved a name.
+        # Check the receipt and write the note in the same transaction.
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        find(db, uid, **scope)
         db.execute("""INSERT INTO reviews (id,flagged,notes) VALUES (:id,coalesce(:flag,0),coalesce(:notes,''))
             ON CONFLICT(id) DO UPDATE SET flagged=coalesce(:flag,flagged), notes=coalesce(:notes,notes)""",
                    {"id": uid, "flag": flag, "notes": notes})
@@ -300,26 +315,31 @@ def main():
     actions = parser.add_subparsers(dest="action", required=True)
     lookup = actions.add_parser("search")
     lookup.add_argument("--query", default="")
-    lookup.add_argument("--run", default="")
     lookup.add_argument("--flagged", action="store_true")
     lookup.add_argument("--issues", action="store_true")
     lookup.add_argument("--offset", type=int, default=0)
-    actions.add_parser("show").add_argument("id")
+    show = actions.add_parser("show")
+    show.add_argument("id")
     save = actions.add_parser("note")
     save.add_argument("id")
     save.add_argument("--flag", choices=["on", "off"])
     save.add_argument("--notes")
+    for command in (lookup, show, save):
+        command.add_argument("--run", default="")
+        command.add_argument("--day")
+        command.add_argument("--project")
     args = parser.parse_args()
+    scope = dict(run=args.run, project=args.project, day=args.day)
     try:
         with closing(connect()) as db:
             if args.action == "search":
                 skipped = refresh(db)
-                result = search(db, args.query, args.run, args.flagged, args.offset, args.issues)
+                result = search(db, args.query, flagged=args.flagged, offset=args.offset, issues=args.issues, **scope)
                 result["skipped"] = skipped
             else:
                 if args.action == "note":
-                    annotate(db, args.id, args.flag and args.flag == "on", args.notes)
-                result = detail(db, args.id)
+                    annotate(db, args.id, args.flag and args.flag == "on", args.notes, **scope)
+                result = detail(db, args.id, **scope)
             print(json.dumps(result, allow_nan=False), flush=True)
         return 0
     except (OSError, ValueError, sqlite3.Error) as exc:

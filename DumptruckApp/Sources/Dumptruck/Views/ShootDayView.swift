@@ -57,7 +57,7 @@ private struct RollCallView: View {
     @State private var filter: RollGroup?
     @State private var adding = false
     @State private var exportError: String?
-    @State private var unresolvedOnly = false
+    @State private var showing = ShootBook.RollFilter.all
 
     private var current: ShootContext { book.context(project: activeProject) }
     private struct RollGroup: Hashable {
@@ -80,15 +80,15 @@ private struct RollCallView: View {
 
     var body: some View {
         let all = rows
-        let selected = all.first { $0.id == book.selectedRoll }
-        let hasIssues = all.contains(where: book.isIssue)
+        let visible = book.filtered(all, by: showing)
+        let selected = visible.first { $0.id == book.selectedRoll }
         let archives = all.flatMap(book.unfinishedBackups)
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Picker("Shoot day", selection: Binding(get: { group }, set: { value in
                     filter = value == currentGroup ? nil : value
                     book.selectedRoll = nil
-                    unresolvedOnly = false
+                    showing = .all
                 })) {
                     ForEach(groups, id: \.self) { Text($0.title).tag($0) }
                 }
@@ -97,8 +97,11 @@ private struct RollCallView: View {
                 Button { adding = true } label: { Label("Expected Rolls", systemImage: "plus") }
                     .disabled(filter != nil)
                     .help("Add camera or sound rolls to the active day")
-                Button { export(all) } label: { Label("Export CSV", systemImage: "square.and.arrow.up") }
-                    .disabled(all.isEmpty)
+                Button { export(visible) } label: {
+                    Label("Export CSV (\(visible.count))", systemImage: "square.and.arrow.up")
+                }
+                .help("Export the visible rolls, including notes and handoffs")
+                .disabled(visible.isEmpty)
             }
             HStack(spacing: 24) {
                 total("Rolls", all.count)
@@ -109,9 +112,14 @@ private struct RollCallView: View {
                 total("Check copy", all.filter { $0.stage == .attention }.count, warning: true)
                 total("Handed off", all.filter(\.isDelivered).count)
                 Spacer()
-                Toggle("Only issues", isOn: $unresolvedOnly)
-                    .toggleStyle(.button)
-                    .disabled(!hasIssues && !unresolvedOnly)
+            }
+            if !all.isEmpty {
+                Picker("Show rolls", selection: $showing) {
+                    Text("All (\(all.count))").tag(ShootBook.RollFilter.all)
+                    Text("Only issues (\(book.filtered(all, by: .issues).count))").tag(ShootBook.RollFilter.issues)
+                    Text("Awaiting approval (\(book.filtered(all, by: .approvals).count))").tag(ShootBook.RollFilter.approvals)
+                }
+                .pickerStyle(.segmented).labelsHidden()
             }
             if !archives.isEmpty {
                 HStack {
@@ -131,7 +139,7 @@ private struct RollCallView: View {
                 }
             } else {
                 HSplitView {
-                    rollList(all, hasIssues: hasIssues)
+                    rollList(visible)
                     if let selected {
                         RollDetail(book: book, roll: selected,
                                    job: model.jobs.first { $0.id == selected.jobID && $0.runID == selected.runID })
@@ -154,26 +162,25 @@ private struct RollCallView: View {
         .onChange(of: currentGroup) { _, _ in
             filter = nil
             book.selectedRoll = nil
-            unresolvedOnly = false
+            showing = .all
         }
     }
 
-    private func rollList(_ all: [DayRoll], hasIssues: Bool) -> some View {
+    private func rollList(_ visible: [DayRoll]) -> some View {
         List(selection: $book.selectedRoll) {
-            ForEach(departments(all), id: \.self) { dept in
-                let items = all.filter { $0.department == dept }
-                let visible = unresolvedOnly ? items.filter(book.isIssue) : items
-                if !visible.isEmpty {
-                    Section("\(dept): \(items.filter(\.wholeCardVerified).count) of \(items.count) whole cards verified") {
-                        ForEach(visible) { roll in rollRow(roll) }
-                    }
+            ForEach(departments(visible), id: \.self) { dept in
+                let items = visible.filter { $0.department == dept }
+                Section("\(dept): \(items.filter(\.wholeCardVerified).count) of \(items.count) whole cards verified") {
+                    ForEach(items) { roll in rollRow(roll) }
                 }
             }
         }
         .listStyle(.inset)
         .overlay {
-            if unresolvedOnly && !hasIssues {
-                Text("No missing, partial or damaged rolls, and no archive copies left.").foregroundStyle(.secondary)
+            if visible.isEmpty {
+                Text(showing == .approvals ? "No verified rolls are waiting for approval."
+                    : "No missing, partial or damaged rolls, and no archive copies left to make.")
+                    .foregroundStyle(.secondary)
             }
         }
         .frame(minWidth: 270, idealWidth: 350, maxWidth: 550, maxHeight: .infinity)
@@ -197,6 +204,10 @@ private struct RollCallView: View {
                     .foregroundStyle(roll.needsAttention ? AnyShapeStyle(Semantics.warningText)
                                      : roll.wholeCardVerified ? AnyShapeStyle(Semantics.successText)
                                      : AnyShapeStyle(.secondary))
+                if !roll.pendingApprovals.isEmpty {
+                    Text("Needs " + roll.pendingApprovals.map { $0 == .qc ? "QC" : "editorial sign-off" }.joined(separator: " and "))
+                        .foregroundStyle(Semantics.warningText)
+                }
                 // The worst one speaks for the rest.
                 if let item = archives.first(where: { $0.state == .failed }) ?? archives.first {
                     Text(item.archiveStatus).foregroundStyle(Semantics.warningText)
@@ -217,7 +228,7 @@ private struct RollCallView: View {
         guard let roll = book.data.rolls.first(where: { $0.id == book.selectedRoll }) else { return }
         let value = RollGroup(day: roll.day, project: roll.project)
         if value != group { filter = value == currentGroup ? nil : value }
-        if !book.isIssue(roll) { unresolvedOnly = false }
+        if book.filtered([roll], by: showing).isEmpty { showing = .all }
     }
 
     private func departments(_ rows: [DayRoll]) -> [String] { Set(rows.map(\.department)).sorted() }
@@ -234,7 +245,7 @@ private struct RollCallView: View {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.commaSeparatedText]
         panel.nameFieldStringValue = "Roll call \(rows.first?.day ?? current.day).csv"
-        panel.message = "Includes copy locations, review names, handoff notes and the roll log."
+        panel.message = "Export \(rows.count) \(rows.count == 1 ? "roll" : "rolls") with copy locations, reviewer names, handoff notes and the roll log."
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             try book.csv(rows).write(to: url, atomically: true, encoding: .utf8)
@@ -286,8 +297,7 @@ private struct RollDetail: View {
     @ObservedObject var book: ShootBook
     let roll: DayRoll
     let job: Job?
-    @State private var department = ""
-    @State private var notes = ""
+    @State private var draft = NoteDraft("", "")
     @State private var recipient = ""
 
     var body: some View {
@@ -357,12 +367,21 @@ private struct RollDetail: View {
                         Text(why).typeFont(.caption).foregroundStyle(.secondary)
                     }
                 }
-                TextField("Unit", text: $department)
-                TextField("Roll notes", text: $notes, axis: .vertical).lineLimit(2...6)
-                Button("Save Details") {
-                    _ = book.saveDetails(roll.id, department: department == roll.department ? nil : department,
-                                         notes: notes == roll.notes ? nil : notes)
-                }.disabled(department.isEmpty || (notes == roll.notes && department == roll.department))
+                TextField("Unit", text: $draft.option)
+                TextField("Roll notes", text: $draft.notes, axis: .vertical).lineLimit(2...6)
+                if draft.conflict {
+                    Text("Someone changed this roll. Saved unit: \(roll.department). Saved notes: \(roll.notes)")
+                        .foregroundStyle(Semantics.warningText).textSelection(.enabled)
+                }
+                HStack {
+                    Button(draft.conflict ? "Replace Saved Details" : "Save Details") {
+                        _ = book.saveDetails(roll.id, department: draft.option == roll.department ? nil : draft.option,
+                                             notes: draft.notes == roll.notes ? nil : draft.notes)
+                    }.disabled(draft.option.isEmpty || !draft.changed)
+                    if draft.changed {
+                        Text("Unsaved. Save before quitting.").typeFont(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 Divider()
                 Text("Activity").typeFont(.headline)
                 ForEach(Array(roll.log.reversed().enumerated()), id: \.offset) { _, event in
@@ -375,10 +394,14 @@ private struct RollDetail: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 18).padding(.bottom, 12)
-        }.onAppear { department = roll.department; notes = roll.notes }
-        // Details saved from the command line replace text nobody has edited here.
-        .onChange(of: roll.department) { old, new in if department == old { department = new } }
-        .onChange(of: roll.notes) { old, new in if notes == old { notes = new } }
+        }
+        .onAppear {
+            draft = book.drafts.removeValue(forKey: roll.id) ?? NoteDraft(roll.notes, roll.department)
+            draft.update(roll.notes, roll.department)
+        }
+        .onChange(of: roll.notes) { draft.update(roll.notes, roll.department) }
+        .onChange(of: roll.department) { draft.update(roll.notes, roll.department) }
+        .onDisappear { book.drafts[roll.id] = draft.changed ? draft : nil }
     }
 }
 

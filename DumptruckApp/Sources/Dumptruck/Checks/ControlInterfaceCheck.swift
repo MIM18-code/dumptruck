@@ -11,6 +11,74 @@ enum ControlInterfaceCheck {
     }
 
     @MainActor
+    private static func checkJobEvents(_ control: AppControl, _ model: AppModel, _ job: Job) async throws {
+        func read(_ token: String? = nil) async throws -> [[String: Any]] {
+            var request = ["command": "events"]
+            request["after"] = token
+            let reply = await control.handle(try JSONSerialization.data(withJSONObject: request))
+            let object = try JSONSerialization.jsonObject(with: reply) as? [String: Any]
+            require(object?["ok"] as? Bool == true, "event request failed")
+            return object?["events"] as? [[String: Any]] ?? []
+        }
+        let start = try await read()
+        let jobs = start.first?["jobs"] as? [[String: Any]]
+        require(start.count == 1 && start.first?["type"] as? String == "snapshot"
+                && jobs?.count == model.jobs.count && jobs?.first?["id"] as? String == job.id.uuidString,
+                "snapshot dropped jobs or matched them by label")
+        let cursor = start.first?["cursor"] as? String
+        require(jobs?.first?["queuePosition"] as? Int == 1 && jobs?.last?["queuePosition"] == nil,
+                "queue position missing or assigned to a finished job")
+        let idle = try await read(cursor)
+        require(idle.isEmpty, "an idle poll repeated the snapshot")
+        let tiny = JobEvents(capacity: 2)
+        let oldest = (tiny.read(model, after: nil)["events"] as? [[String: Any]])?.first?["cursor"]
+        job.phase = .copying
+        model.pauseDispatch()
+        tiny.sample(model)
+        job.phase = .queued
+        model.isDispatchPaused = false
+        let changes = try await read(cursor)
+        require(changes.compactMap { $0["type"] as? String } == ["queue", "job", "queue", "job"],
+                "disconnected reader missed a hold or a job change")
+        let again = try await read(changes[1]["cursor"] as? String)
+        require(again.count == 2 && again.last?["cursor"] as? String == changes.last?["cursor"] as? String,
+                "resuming partway through a page replayed a line")
+        for state in changes.compactMap({ $0["job"] as? [String: Any] }) {
+            require(state["safeToWipe"] == nil && state["verdict"] == nil && state["source"] == nil,
+                    "progress feed included a clearance or a source path")
+        }
+        let expired = tiny.read(model, after: oldest)["events"] as? [[String: Any]]
+        require(expired?.first?["reason"] as? String == "expired", "missed an overflow")
+        let restart = try await read("\(UUID().uuidString):0")
+        require(restart.first?["type"] as? String == "reset"
+                && restart.first?["reason"] as? String == "restarted"
+                && (restart.first?["jobs"] as? [Any])?.count == model.jobs.count, "restart hid a gap")
+        for bad in ["", "bad", "\(UUID().uuidString):-1", "\(UUID().uuidString):1:1"] {
+            let failure = await control.perform(["command": "events", "after": bad])
+            require(failure["ok"] as? Bool == false, "accepted a malformed cursor")
+        }
+        let ahead = try await read(String(cursor!.prefix(36)) + ":999999")
+        require(ahead.first?["type"] as? String == "reset" && ahead.first?["reason"] as? String == "ahead",
+                "a cursor ahead of the app hid jobs")
+        let previous = model.jobs.removeLast()
+        let removed = try await read(changes.last?["cursor"] as? String)
+        require(removed.first?["type"] as? String == "removed"
+                && removed.first?["id"] as? String == previous.id.uuidString, "missing history removal")
+        model.jobs.append(previous)
+        let second = Job(label: job.label, sourcePath: job.sourcePath, destinations: job.destinations)
+        second.phase = .queued
+        model.jobs.append(second)
+        let before = try await read()
+        model.jobs.swapAt(0, model.jobs.count - 1)
+        let swapped = try await read(before.first?["cursor"] as? String)
+        let order = swapped.compactMap { $0["job"] as? [String: Any] }
+        require(order.compactMap { $0["id"] as? String } == [second.id.uuidString, job.id.uuidString]
+                && order.compactMap { $0["queuePosition"] as? Int } == [1, 2], "queue reorder was silent")
+        model.jobs.swapAt(0, model.jobs.count - 1)
+        model.jobs.removeLast()
+    }
+
+    @MainActor
     static func run() async throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("dumptruck-control-check-\(UUID().uuidString)")
@@ -23,6 +91,31 @@ enum ControlInterfaceCheck {
         try fm.createDirectory(atPath: destInner, withIntermediateDirectories: true)
         let cardStd = URL(fileURLWithPath: card).standardizedFileURL.path
         let destStd = URL(fileURLWithPath: dest).standardizedFileURL.path
+
+        let resources = root.appendingPathComponent("My App.app/Contents/Resources")
+        let launcher = resources.appendingPathComponent("bin/dumptruck-ctl")
+        try fm.createDirectory(at: launcher.deletingLastPathComponent(), withIntermediateDirectories: true)
+        require(AppControl.bundledCommand(in: resources) == nil, "advertised a missing control command")
+        try Data("#!/bin/sh\n".utf8).write(to: launcher)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launcher.path)
+        require(AppControl.bundledCommand(in: resources) == launcher, "could not find a moved app’s control command")
+
+        let blocked = root.appendingPathComponent("failure.json")
+        let failedModel = AppModel(journal: JobJournal(url: blocked, historyLimit: 10))
+        let terminal = Job(label: "TERMINAL", sourcePath: card, destinations: [dest])
+        terminal.phase = .reports
+        failedModel.jobs = [terminal]
+        let initial = failedModel.jobEvents.read(failedModel, after: nil)["events"] as? [[String: Any]]
+        terminal.phase = .done
+        terminal.fullyVerified = true
+        // Force the journal's atomic rename to fail only when publishing the terminal state.
+        if fm.fileExists(atPath: blocked.path) { try fm.removeItem(at: blocked) }
+        try fm.createDirectory(at: blocked, withIntermediateDirectories: false)
+        failedModel.commitTerminalRecord(terminal)
+        let replay = failedModel.jobEvents.read(failedModel, after: initial?.first?["cursor"] as? String)
+        let states = (replay["events"] as? [[String: Any]])?.compactMap { ($0["job"] as? [String: Any])?["phase"] as? String }
+        require(failedModel.journalError != nil && states == ["failed"],
+                "replayed a success before a failed history write: \(states ?? [])")
 
         let journal = JobJournal(url: root.appendingPathComponent("jobs.json"), historyLimit: 20)
         let model = AppModel(journal: journal)
@@ -98,6 +191,15 @@ enum ControlInterfaceCheck {
         require(AppControl.repeatedFolder("/Volumes/X9/Raws/11232026/Raws/Raws/MixPre") == "Raws"
                     && AppControl.repeatedFolder("/Volumes/X9/Raws/11232026/Raws/MixPre") == nil,
                 "a doubled folder was not found, or a single one was")
+
+        let template = UserDefaults.standard.string(forKey: Pref.folderTemplate)
+        UserDefaults.standard.set("Raws/{JobID}", forKey: Pref.folderTemplate)
+        let preview = control.cardFolders(model)
+        UserDefaults.standard.set(template, forKey: Pref.folderTemplate)
+        require(preview["cardFoldersResolved"] as? Bool == false &&
+                (preview["cardFolders"] as? [String])?.first?.contains("/Raws/PREVIEW/") == true &&
+                (preview["cardFoldersNote"] as? String)?.contains("job ID") == true,
+                "the preview promised a disposable job ID: \(preview)")
 
         // `start --wait` pins the destinations it first saw, not the label.
         // A bad verify value shows a press got past the pins without starting.
@@ -209,6 +311,7 @@ enum ControlInterfaceCheck {
         let twinA = makeJob("TWIN", .done)
         let twinB = makeJob("TWIN", .failed)
         model.jobs = [queued, twinA, twinB]
+        try await checkJobEvents(control, model, queued)
 
         reply = await send(["command": "stop", "job": "B001"])
         require(reply["ok"] as? Bool == false && reply["needs"] as? String == "confirm",
@@ -458,6 +561,53 @@ enum ControlInterfaceCheck {
         let cleared = makeJob("CLEARED", .done)
         cleared.fullyVerified = true
         cleared.safeToWipe = true
+        require(cleared.verdict == .safeToWipe, "a clear card without a media warning lost auto-eject")
+        let empty = makeJob("EMPTY", .copying)
+        require(AppModel.apply(event: ["event": "source_warning", "empty_clip_count": 1,
+                                       "message": "Empty clip"], to: empty), "empty clip event refused")
+        require(AppModel.apply(event: ["event": "job_done", "fully_verified": true,
+                                       "empty_clip_count": 0], to: empty), "completion refused")
+        require(empty.verdict == .running && !empty.safeToWipe, "job_done released a card before the reports")
+        // Simulate the verified exit after the reports and final attestation.
+        empty.phase = .done
+        empty.safeToWipe = true
+        let summary = control.job(model, empty)
+        require(empty.safeToWipe && empty.fullyVerified && empty.verdict == .verifiedKeepCard,
+                "the media alert changed the copy proof or allowed auto-eject")
+        require(summary["verdict"] as? String == "verified_attention" && summary["safeToClear"] as? Bool == false
+                && !WebhookPayload.from(job: empty).safeToWipe, "an agent got clearance for an empty clip")
+        require(summary["emptyClipCount"] as? Int == 1 && summary["needsAttention"] as? Bool == true
+                && (summary["mediaWarning"] as? String)?.contains("1 empty clip") == true
+                && empty.spokenResult.contains("1 empty clip"), "the operator and the agent need the media warning")
+        let emptyRecord = JobJournalRecord(job: empty, plan: nil)
+        require(emptyRecord.emptyClipCount == 1 && emptyRecord.safeToWipe && HistoryExport.needsAttention(emptyRecord)
+                && HistoryExport.verdictLine(for: emptyRecord) == empty.verdictLine
+                && !JobHistoryStatusFilter.safeToWipe.matches(record: emptyRecord)
+                && JobHistoryStatusFilter.failedOrUnverified.matches(job: empty), "history lost the media alert")
+        empty.safeToWipe = false
+        empty.fullyVerified = false
+        require(!AppControl.copiedClean(empty), "accept-copied hid an empty clip")
+        for bad in [true, -1, 2.5, "1"] as [Any] {
+            require(!AppModel.apply(event: ["event": "job_done", "empty_clip_count": bad], to: empty),
+                    "malformed empty clip count was accepted")
+        }
+        // A terminal hold cannot accompany a positive clearance elsewhere in the same event.
+        func acceptsClearance(_ reported: Any?, emptyClips: Int) -> Bool {
+            let job = makeJob("PROTOCOL", .copying)
+            require(job.acceptAttestation(safe: true, blockers: []), "test attestation failed")
+            var event: [String: Any] = ["event": "offload_complete", "ok": true, "fully_verified": true,
+                                        "safe_to_wipe_source": true, "empty_clip_count": emptyClips]
+            event["safe_to_clear"] = reported
+            let accepted = AppModel.apply(event: event, to: job)
+            require(accepted == job.sawOffloadComplete, "a refused terminal result was partly applied")
+            return accepted
+        }
+        require(!acceptsClearance(false, emptyClips: 0) && !acceptsClearance(true, emptyClips: 1),
+                "contradictory terminal card clearance was accepted")
+        require(!acceptsClearance(1, emptyClips: 0) && !acceptsClearance("false", emptyClips: 1),
+                "a non-Boolean card clearance was accepted")
+        require(acceptsClearance(true, emptyClips: 0) && acceptsClearance(false, emptyClips: 1)
+                && acceptsClearance(nil, emptyClips: 0), "valid or older protocol 3 completion was refused")
         let automatic = AppModel.EjectApproval.currentSource(cleared.id)
         require(model.queuedEjectRefusal(queuedCard, identity: identity, approval: automatic) != nil,
                 "an idle volume without the approved job qualified for automatic eject")
@@ -636,6 +786,27 @@ enum ControlInterfaceCheck {
         let parsed = try JSONSerialization.jsonObject(with: Data(result.out.utf8)) as? [String: Any]
         let app = (parsed?["state"] as? [String: Any])?["app"] as? [String: Any]
         require(app?["protocol"] as? Int == AppControl.protocolVersion, "ctl status lost the protocol")
+        // Restart the CLI between reads. Polling must work without a persistent client connection.
+        let snapshotReply = await ctl(["events"])
+        require(snapshotReply.status == 0, "events failed on the control socket: \(snapshotReply.err)")
+        let snapshot = try JSONSerialization.jsonObject(with: Data(snapshotReply.out.utf8)) as? [String: Any]
+        guard let first = snapshot?["cursor"] as? String, let job = model.jobs.first,
+              let rows = snapshot?["jobs"] as? [[String: Any]],
+              rows.first?["runID"] as? String == job.runID.uuidString else {
+            throw ProductionError("events lost the active run or cursor on the control socket")
+        }
+        job.filesFailed = 1
+        let deltaReply = await ctl(["events", "--after", first])
+        require(deltaReply.status == 0, "events --after failed: \(deltaReply.err)")
+        let delta = try JSONSerialization.jsonObject(with: Data(deltaReply.out.utf8)) as? [String: Any]
+        guard let second = delta?["cursor"] as? String, second != first,
+              delta?["type"] as? String == "job", let row = delta?["job"] as? [String: Any],
+              row["id"] as? String == job.id.uuidString, row["filesFailed"] as? Int == 1 else {
+            throw ProductionError("a fresh client missed the job change after its saved cursor")
+        }
+        let idle = await ctl(["events", "--after", second])
+        require(idle.status == 0 && idle.out.isEmpty, "a resumed client received a duplicate event")
+        job.filesFailed = 0
         result = await ctl(["stage", root.appendingPathComponent("NOPE").path])
         require(result.status == 1, "a refused ctl command exited \(result.status)")
         require(result.err.contains("refused: Only an existing folder"), "ctl did not print the reason: \(result.err)")

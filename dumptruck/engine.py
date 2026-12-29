@@ -229,6 +229,7 @@ class OffloadResult:
     revoked_shares: set = field(default_factory=set)
     io_verify_nocache_all: bool = True
     source_grew_after_scan: bool = False  # new files appeared mid-job
+    empty_clip_count: int = 0           # media warning, independent of copy verification
     uncopied_source_objects: int = 0      # symlinks etc. deliberately not copied
     camera_history_failed: bool = False   # camera ascmhl/ preservation failed
     identity_failed_roots: list = field(default_factory=list)  # mount swapped mid-job
@@ -520,6 +521,7 @@ class OffloadResult:
             "source_reread_requested": self.source_reread_requested,
             "source_grew_after_scan": self.source_grew_after_scan,
             "uncopied_source_objects": self.uncopied_source_objects,
+            "empty_clip_count": self.empty_clip_count,
             "codec_validation": "not performed",
             "incoming_manifests": len(self.incoming.scopes),
             "incoming_files": len(self.incoming.expected),
@@ -1001,12 +1003,7 @@ class _DestWriter(threading.Thread):
         self.flush_hard = False    # even the plain fsync failed
 
     def _write_all(self, fd, chunk):
-        mv = memoryview(chunk)
-        while mv:
-            n = os.write(fd, mv)
-            if n <= 0:
-                raise OSError(28, "zero-length write (destination full?)")
-            mv = mv[n:]
+        macio.write_all(fd, chunk)
 
     def run(self):
         # The writer STAGES the file: it never renames into place. The engine
@@ -1591,14 +1588,19 @@ def _drop_vanished_copies(result, cr, root_fd, ev):
             dropped = True
             msg = (f"{rel} -> {cr}: the verified copy went missing or changed "
                    "before the job finished; it does not count as a copy")
+            # Only the first loss changes the job total. Every affected
+            # destination loses a copy, even if a different one failed first.
+            previous = fr.outcome()
             fr.dest_status[cr] = "failed"
             fr.dest_identity.pop(cr, None)
+            fr.seal_identity.pop(cr, None)
             # No longer "already offloaded": the receipt and report must show
             # this file as failed on this drive.
             fr.skipped = False
             fr.errors.append(msg)
             result.errors.append(msg)
-            ev({"event": "file_failed", "path": fr.rel_path, "error": msg})
+            ev({"event": "file_failed", "path": fr.rel_path, "error": msg,
+                "withdrawn": {"root": cr, "status": status, "outcome": previous, "bytes": fr.size}})
     return dropped
 
 
@@ -1696,6 +1698,16 @@ def _seal_manifests(result, card_roots, root_fds, root_pins, ev):
     return bindings
 
 
+def _invalidate_copy_root(result, root):
+    """A failed volume cannot leave positive per-file claims in the receipt."""
+    for fr in result.files:
+        if fr.dest_status.get(root) in ("verified", "trusted", "skipped", "size-only"):
+            fr.dest_status[root] = "failed"
+            fr.dest_identity.pop(root, None)
+            fr.seal_identity.pop(root, None)
+            fr.skipped = False
+
+
 def _check_sealed_copies(result, root_fds, held_locks, bindings, ev):
     """An earlier drive can change while another writes its manifests.
 
@@ -1731,11 +1743,7 @@ def _check_sealed_copies(result, root_fds, held_locks, bindings, ev):
         if (cr in result.identity_failed_roots or cr in lost
                 or not _still_pinned(cr, result.destination_identities[cr])
                 or not _lock_is_named(fd, held_locks[cr])):
-            for fr in result.files:
-                if fr.dest_status.get(cr) in ("verified", "trusted", "skipped", "size-only"):
-                    fr.dest_status[cr] = "failed"
-                    fr.dest_identity.pop(cr, None)
-                    fr.skipped = False
+            _invalidate_copy_root(result, cr)
             if cr in result.identity_failed_roots:
                 continue  # The engine already reported this failure before sealing.
             result.identity_failed_roots.append(cr)
@@ -1878,13 +1886,16 @@ def _check_writes(result, ev):
         ev({"event": "source_warning", "message": watch.SOURCE})
     if watch.changed_devices:
         for root, (device, _) in result.destination_identities.items():
-            if device & 0xFFFFFFFF in watch.changed_devices:
-                if root not in result.identity_failed_roots:
-                    result.identity_failed_roots.append(root)
+            if device & 0xFFFFFFFF in watch.changed_devices and root not in result.identity_failed_roots:
+                # The watcher identifies the volume, even if it has gone
+                # away. Withdraw the same claims as for a disconnected root.
+                _invalidate_copy_root(result, root)
+                result.identity_failed_roots.append(root)
                 result.manifests = [p for p in result.manifests if not p.startswith(root + os.sep)]
-        result.errors.append(watch.COPY)
-        ev({"event": "file_failed", "path": "(backup)", "error": watch.COPY})
-    if issue == watch.UNAVAILABLE:
+        if watch.COPY not in result.errors:
+            result.errors.append(watch.COPY)
+            ev({"event": "file_failed", "path": "(backup)", "error": watch.COPY})
+    if issue == watch.UNAVAILABLE and not result.watch_blocker:
         result.watch_blocker = issue
         result.warnings.append(issue)
         ev({"event": "source_warning", "message": issue})
@@ -2162,8 +2173,8 @@ def offload(
     # still copies as it is; the warning goes to result.warnings, not
     # scan_warnings, so it neither counts as left behind nor trips the rescan.
     from . import media
-    empty = [e.rel_path for e in entries if e.size == 0
-             and os.path.splitext(e.rel_path)[1].lower() in media.MEDIA_EXTS]
+    empty = [e.rel_path for e in entries if media.is_empty_clip(e.rel_path, e.size)]
+    result.empty_clip_count = len(empty)
     if empty:
         shown = ", ".join(empty[:5]) + (f" and {len(empty) - 5} more" if len(empty) > 5 else "")
         what = "1 clip on this card is" if len(empty) == 1 else f"{len(empty)} clips on this card are"
@@ -2171,7 +2182,7 @@ def offload(
                "writing them. They will be copied as they are. Check with the camera "
                "team before clearing this card.")
         result.warnings.append(msg)
-        ev({"event": "source_warning", "message": msg})
+        ev({"event": "source_warning", "message": msg, "empty_clip_count": len(empty)})
     total_bytes = sum(e.size for e in entries)
     ev({"event": "job_started", "label": label, "files": len(entries), "bytes": total_bytes,
         "destinations": card_roots, "verify_mode": verify_mode})
@@ -2533,6 +2544,7 @@ class _VerifyAdmissionGovernor:
         solid_state_by_store = {}
         locks_by_store = {}
         self._stores_by_root = {}
+        self.media = {}
         for cr in card_roots:
             stores = physical_stores_by_root.get(cr, macio.UNKNOWN_DEVICE)
             if stores == macio.UNKNOWN_DEVICE or not stores:
@@ -2549,6 +2561,12 @@ class _VerifyAdmissionGovernor:
                     locks_by_store.setdefault(store, threading.Lock())
                     rotational.append(store)
             self._stores_by_root[cr] = tuple(rotational)
+            if stores == NETWORK_SHARE_STORES:
+                self.media[cr] = "network"
+            elif rotational:
+                self.media[cr] = "rotational"
+            elif all(solid_state_by_store.get(store) is True for store in stores):
+                self.media[cr] = "ssd"
         self._locks_by_store = locks_by_store
         # Use this job's medium probe for both decisions. A second diskutil
         # call on the same whole disk delays even a fully duplicated roll.
@@ -2599,6 +2617,8 @@ class _VerifyCommitWorker(threading.Thread):
         self.card_root = card_root
         self.pin = pin  # (st_dev, st_ino) of the card root at job start
         self.admission = admission
+        self.read_bytes = 0
+        self.read_seconds = 0.0
         self.normal_exit = False
 
     def _root_intact(self):
@@ -2755,8 +2775,12 @@ class _VerifyCommitWorker(threading.Thread):
             pre_read = _stat_identity(tmp, task["leaf_fd"])
             try:
                 with self.admission.verify(cr):
+                    started_read = time.monotonic()
                     ok = _cold_hash(tmp, self.result, progress=_verify_progress,
                                     dir_fd=task["leaf_fd"]) == fr.hashes["xxh64"]
+                    if ok:
+                        self.read_seconds += time.monotonic() - started_read
+                        self.read_bytes += entry.size
             except OSError as e:
                 read_error = e
                 with self.lock:
@@ -3499,6 +3523,36 @@ def _reader_loop(source_root, result, card_roots, entries, hash_formats,
 
 
 
+def _archive_candidate(result, root):
+    """A mixed continuation can verify one drive while trusting another from history.
+    Match the individual file states required by receipts.original_files.
+    The archive still has to read the finished receipt and verify every file.
+    """
+    if (not result.files or result.incoming_failed or result.damaged_roots
+            or root in result.identity_failed_roots or result.secondary_of):
+        return False
+    names = set()
+    for item in result.files:
+        name = item.dest_rel(root)
+        if (item.skipped or not item.hashes.get("xxh64") or name in names
+                or item.dest_status.get(root) not in ("verified", "skipped")):
+            return False
+        names.add(name)
+    return all(name not in names and isinstance(digest, str) and len(digest) == 16
+               for name, (_, digest) in result.retained_files.get(root, {}).items())
+
+
+def _archive_source(worker, network=False):
+    """Only time successful verification reads, never waits for writes or another drive."""
+    info = {"deviceID": str(worker.pin[0]), "folderID": str(worker.pin[1]),
+            "medium": "network" if network else worker.admission.media.get(worker.card_root, "unknown")}
+    # Ignore short bursts and tiny metadata files. The rate describes this
+    # roll's checks, not a benchmark of the drive or a clearance signal.
+    if worker.read_bytes >= 16 * 1024 * 1024 and worker.read_seconds >= 0.25:
+        info["readBps"] = int(worker.read_bytes / worker.read_seconds)
+    return info
+
+
 def _offload_locked(source_root, result, card_roots, entries, hash_formats,
                     verify_mode, source_reread, reverify_existing, ev,
                     initial_dirs, initial_warnings, root_fds, root_pins,
@@ -3912,9 +3966,13 @@ def _offload_locked(source_root, result, card_roots, entries, hash_formats,
     # 100k-file card has that many errors. The receipt keeps the full lists.
     ev({"event": "job_done", "label": label, "ok": result.ok,
         "fully_verified": result.fully_verified,
+        "archive_sources": {cr: _archive_source(w, cr in result.network_roots)
+                            for cr, w in verify_workers.items() if _archive_candidate(result, cr)}
+        if result.fully_verified else {},
         "errors": result.errors[:JOB_DONE_MESSAGE_CAP],
         "errors_total": len(result.errors),
         "warnings": result.warnings[:JOB_DONE_MESSAGE_CAP],
         "warnings_total": len(result.warnings),
+        "empty_clip_count": result.empty_clip_count,
         "seconds": round(result.finished_at - result.started_at, 3)})
     return result

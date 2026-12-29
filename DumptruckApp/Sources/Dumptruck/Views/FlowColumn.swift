@@ -1250,6 +1250,8 @@ struct PlannedLaneGroup: View {
                         // Middle, not head: head truncation ate the
                         // volume name ("…LE_2/Raws/A001"), which is the
                         // one part that tells two shuttles apart.
+                        Text("Preview").typeFont(.caption).foregroundStyle(.secondary)
+                            .help("Start checks the folder name. If another card already uses it, Dumptruck adds a number.")
                         Text(volumeRelativePath(cardFolder))
                             .typeFont(Typo.safetyBody)
                             .lineLimit(1).truncationMode(.middle)
@@ -1552,6 +1554,11 @@ struct JobHeaderBand: View {
                     }
                     VerdictBadge(job: job, liveClearanceNote: liveNote)
                 }
+            }
+            if let warning = job.emptyClipWarning {
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                    .typeFont(Typo.safety).foregroundStyle(Semantics.warningText)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if job.hasCustodyFailure {
                 Label("A later check found a damaged copy. Keep the card.\n"

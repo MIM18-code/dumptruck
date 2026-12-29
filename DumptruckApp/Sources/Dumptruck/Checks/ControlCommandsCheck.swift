@@ -32,6 +32,8 @@ enum ControlCommandsCheck {
         var task = await done(control, request)["task"] as? [String: Any] ?? [:]
         let name = task["name"] ?? "", id = task["id"] ?? ""
         require((id as? String)?.isEmpty == false, "a started check has no id: \(task)")
+        // A delayed stop for the previous check must leave this one alone.
+        await no(control, "result is gone", ["command": "stop-task", "name": name, "id": UUID().uuidString])
         for _ in 0..<600 where task["running"] as? Bool == true {
             try await Task.sleep(nanoseconds: 100_000_000)
             task = await done(control, ["command": "task", "name": name, "id": id])["task"] as? [String: Any] ?? [:]
@@ -67,11 +69,41 @@ enum ControlCommandsCheck {
         let checker = ExistingVerificationModel()
         let control = AppControl(model: model, verification: { checker })
 
+        // Recreating the inspector for another row must leave unfinished edits
+        // with the right clip or roll. An external save may change either field.
+        let library = model.shootBook.library
+        var clipDraft = NoteDraft("Original", false)
+        clipDraft.notes = "Take two"
+        library.drafts["A"] = clipDraft
+        require(library.drafts["B"] == nil, "editing one clip changed another")
+        clipDraft = library.drafts.removeValue(forKey: "A")!
+        clipDraft.update("Original", true)
+        require(clipDraft.notes == "Take two" && clipDraft.option && !clipDraft.conflict, "a flag erased a draft")
+        clipDraft.update("Another note", true)
+        require(clipDraft.notes == "Take two" && clipDraft.conflict, "a competing note went unnoticed")
+        clipDraft.notes = "Original"
+        require(clipDraft.changed && clipDraft.conflict, "the previous value was mistaken for the latest save")
+        clipDraft.update("Original", true)
+        require(!clipDraft.changed && !clipDraft.conflict, "a successful save still looks unsaved")
+        let draftID = UUID()
+        var rollDraft = NoteDraft("Sound", "B")
+        rollDraft.option = "A"
+        model.shootBook.drafts[draftID] = rollDraft
+        rollDraft = model.shootBook.drafts.removeValue(forKey: draftID)!
+        rollDraft.update("Sound roll", "C")
+        require(rollDraft.notes == "Sound roll" && rollDraft.option == "A" && rollDraft.conflict,
+                "changing units erased a roll draft or hid a conflict")
+
         // The app's own list names every command it answers.
         let unknown = await no(control, "Unknown command", ["command": "explode"])["error"] as? String ?? ""
         require(AppControl.handlers.keys.allSatisfy(unknown.contains) && AppControl.handlers.count
-                    == AppControl.setupCommands.count + AppControl.shootDayCommands.count + 19,
+                    == AppControl.setupCommands.count + AppControl.shootDayCommands.count + 20,
                 "a command is missing from the list, or two share a name: \(unknown)")
+
+        let caps = await done(control, ["command": "capabilities"])
+        require(caps["commands"] as? [String] == AppControl.handlers.keys.sorted(), "capabilities omits a command")
+        require(Set(caps["features"] as? [String] ?? []).isSuperset(of: ["clipScope", "stopTaskByID", "pendingApprovals", "backupSource"]),
+                "the client cannot tell if the app honors its limits")
 
         // Settings: read, change, refuse a bad value, and keep the window's rules.
         let all = await done(control, ["command": "settings"])["settings"] as? [[String: Any]] ?? []
@@ -287,6 +319,8 @@ enum ControlCommandsCheck {
         await no(control, "not in the last drive check", ["command": "repair-roll", "path": drive, "from": archive, "confirm": true])
         await no(control, "no folder at", ["command": "verify-copy", "path": root.path + "/nope"])
         await no(control, "is not running", ["command": "stop-task", "name": "drive"])
+        await no(control, "Give the check name", ["command": "task", "id": "stale"])
+        await no(control, "result is gone", ["command": "stop-task", "name": "drive", "id": ""])
         let tasks = await done(control, ["command": "task"])["tasks"] as? [[String: Any]]
         require(tasks?.count == AppControl.taskNames.count && tasks?.allSatisfy { $0["running"] as? Bool == false } == true,
                 "task did not list every check")
@@ -319,6 +353,9 @@ enum ControlCommandsCheck {
         // Start with a held queue says so. Nothing is copying.
         first.phase = .queued
         let waiting = control.launched(model, [first])
+        let queuedJob = (waiting["jobs"] as? [[String: Any]])?.first
+        require(queuedJob?["cardFolders"] as? [String] == model.verdictLaneRoots(first),
+                "Start did not return the job's actual folders")
         require(waiting["ok"] as? Bool == true && waiting["held"] as? Bool == true
                     && waiting["queued"] as? [String] == [first.id.uuidString]
                     && waiting["message"] as? String
@@ -356,6 +393,14 @@ enum ControlCommandsCheck {
         await no(control, "needs no check", ["command": "review", "job": job.id.uuidString])
         // The newest offload of a roll is the only one that can be signed off.
         let roll = model.shootBook.data.rolls.first { $0.runID == job.runID }
+        func awaitingSignOff() async -> Bool {
+            let rows = await done(control, ["command": "rolls", "project": roll!.project, "day": roll!.day,
+                                            "pendingApprovals": true])["rolls"] as? [[String: Any]]
+            return rows?.contains { $0["id"] as? String == roll!.id.uuidString &&
+                $0["pendingApprovals"] as? [String] == ["editorial"] } == true
+        }
+        let pending = await awaitingSignOff()
+        require(pending && !roll!.needsAttention, "a verified roll waiting for sign-off was hidden or marked damaged")
         model.shootBook.editRoll(roll!.id) { $0.runID = UUID() }
         await no(control, "offloaded again", request.merging(["confirm": true]) { $1 })
         require(job.approvals.count == 1 && !job.safeToWipe, "a replaced offload was signed off")
@@ -379,6 +424,8 @@ enum ControlCommandsCheck {
         require(job.approvals.count == 1 && !job.safeToWipe && job.pendingApprovals == [.editorial],
                 "a sign-off that was not recorded released the card")
         let reply = await done(control, request)["job"] as? [String: Any]
+        let stillPending = await awaitingSignOff()
+        require(!stillPending, "the approval list still shows a signed-off roll")
         let entry = model.shootBook.data.rolls.first { $0.runID == job.runID }?.log.last
         require(reply?["safeToClear"] as? Bool == true && job.approvals.last?.reviewer == "Editor"
                     && job.approvals.last?.recordedBy == commandLineOperator() && entry?.by == commandLineOperator(),
@@ -397,6 +444,28 @@ enum ControlCommandsCheck {
         let clips = await done(control, ["command": "clips", "query": "boom"])["clips"] as? [String: Any]
         require(clips?["total"] as? Int ?? 0 >= 1, "clips found nothing: \(String(describing: clips))")
         let named: [String: Any] = ["clip": "Boom.wav", "roll": "S001"]
+        let row = (clips?["rows"] as? [[String: Any]])?.first {
+            $0["label"] as? String == "S001" && $0["secondary"] as? Bool == false
+        }
+        guard let id = row?["id"] as? String, let project = row?["project"] as? String, let day = row?["day"] as? String,
+              let receipt = model.shootBook.data.rolls.first(where: { $0.runID?.uuidString.lowercased() == (row?["run"] as? String) })
+        else { fatalError("ControlCommandsCheck: no S001 receipt") }
+        let other = "Another production"
+        let hidden = await done(control, ["command": "clips", "project": other])["clips"] as? [String: Any]
+        require(hidden?["total"] as? Int == 0, "clips ignored the project")
+        let shown = await done(control, ["command": "clips", "project": project, "day": day, "query": "boom"])["clips"] as? [String: Any]
+        require((shown?["rows"] as? [[String: Any]])?.contains { $0["id"] as? String == id } == true,
+                "the right project and day hid the clip")
+        await no(control, "YYYY-MM-DD", ["command": "clips", "day": "tomorrow"])
+        await no(control, "requested", ["command": "roll-details", "roll": receipt.id.uuidString, "project": other, "notes": "Wrong roll"])
+        await no(control, "requested", ["command": "clip", "clip": id, "day": "1900-01-01"])
+        await no(control, "requested", ["command": "clip-note", "project": other, "clip": id, "notes": "Wrong clip"])
+        await no(control, "No clip is named", ["command": "clip-note", "clip": "Boom.wav", "day": "1900-01-01", "flag": false])
+        await no(control, "No clip is named", ["command": "check-clips", "clip": "Boom.wav", "project": other])
+        await no(control, "requested", ["command": "check-clips", "clip": id, "project": other, "card": true])
+        let intact = await done(control, ["command": "clip", "clip": id, "day": day, "project": project])["clip"] as? [String: Any]
+        require(intact?["notes"] as? String == "Boom track" && (intact?["clip"] as? [String: Any])?["flagged"] as? Bool == true,
+                "an out-of-scope command changed the notes or flag")
         // The clip on screen stays there when a command takes it off the list.
         await done(control, named.merging(["command": "clip-note", "flag": true]) { $1 })
         try await settle()
@@ -441,6 +510,9 @@ enum ControlCommandsCheck {
         var check = try await finish(control, ["command": "check-drive", "path": folder])
         require(check["clean"] as? Bool == false && ((check["rolls"] as? [[String: Any]])?.first)?["canRepair"] as? Bool == true,
                 "a damaged roll was not offered for repair: \(check)")
+        let rowCheck = (check["rolls"] as? [[String: Any]])?.first
+        require(rowCheck?["issueCount"] as? Int == 1 && rowCheck?["issuesTruncated"] as? Bool == false,
+                "the issue count was missing or wrong")
         await no(control, "result is gone", ["command": "task", "name": "drive", "id": UUID().uuidString])
         let repair: [String: Any] = ["command": "repair-roll", "path": "S001", "from": archive.path]
         await no(control, "Restore 1 file", repair)

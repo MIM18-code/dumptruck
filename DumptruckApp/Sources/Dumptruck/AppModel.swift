@@ -367,6 +367,9 @@ final class AppModel: ObservableObject {
     @Published var inspecting = false
     @Published var inspectionError: String?
     @Published var jobs: [Job] = []
+    let jobEvents = JobEvents()
+    let backupDriveCheck = ProductionTask()
+    var backupDriveLookups = BackupDriveLookups()
     /// A corrupt/future journal is safety state, not a recoverable preference:
     /// show it and block new runs rather than replacing the evidence.
     @Published private(set) var journalError: String?
@@ -704,6 +707,7 @@ final class AppModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.jobs.filter { $0.isRunning }.forEach { $0.sampleThroughput() }
+                self.jobEvents.sample(self)
                 self.updateDockTile()
                 self.tickHUD()
             }
@@ -810,7 +814,10 @@ final class AppModel: ObservableObject {
         let queueMode = UserDefaults.standard.string(forKey: Pref.queueMode)
         let wasSingle = lastQueueMode == "single"
         lastQueueMode = queueMode
-        if wasSingle, queueMode != "single" { startNextQueued() }
+        if wasSingle, queueMode != "single" {
+            startNextQueued()
+            scheduleBackupDispatch()
+        }
         return true
     }
 
@@ -1739,7 +1746,8 @@ final class AppModel: ObservableObject {
         }
         // A transfer only reads its source, so name what it is doing. A
         // path that overlaps both reports the write.
-        let running = jobs.filter { $0.isRunning }
+        // A card can go to a drive that an archive is using.
+        let running = jobs.filter { $0.isRunning && !(role == .destination && archiveAllowsDestination($0, path)) }
         if running.contains(where: { $0.destinations.contains { pathsOverlap($0, path) } }) {
             return "\(endpointDisplayName(path)) is being written by a running transfer. "
                  + "Wait for it to finish before using it here."
@@ -1755,6 +1763,17 @@ final class AppModel: ObservableObject {
             return "\(endpointDisplayName(path)) is already a destination for this card."
         }
         return nil
+    }
+
+    /// True when `job` is an archive and `path` is a folder or drive above the
+    /// archive's own folders. A card copied there gets its own folder, so it
+    /// does not have to wait. The archive's folders themselves stay off limits.
+    func archiveAllowsDestination(_ job: Job, _ path: String) -> Bool {
+        guard job.launchPlanSnapshot?.shoot?.parentRun != nil else { return false }
+        let chosen = resolvedPath(path)
+        return ([job.sourcePath] + job.destinations + job.laneRoots).map(resolvedPath).allSatisfy {
+            chosen != $0 && !chosen.hasPrefix($0 + "/")
+        }
     }
 
     @discardableResult
@@ -2346,6 +2365,16 @@ final class AppModel: ObservableObject {
         return false
     }
 
+    /// A retry can write beside an archive on the same drive, but not into the
+    /// folders the archive is reading or writing.
+    private func archiveAllowsRetry(_ job: Job, of historical: Job, _ plan: LaunchPlan) -> Bool {
+        guard plan.rawRoots.allSatisfy({ archiveAllowsDestination(job, $0) }) else { return false }
+        let lanes = historical.laneRoots.isEmpty
+            ? plan.dests.map { ($0 as NSString).appendingPathComponent(plan.cardLabel) } : historical.laneRoots
+        let held = [job.sourcePath] + (job.laneRoots.isEmpty ? job.destinations : job.laneRoots)
+        return !lanes.contains { lane in held.contains { pathsOverlap($0, lane) } }
+    }
+
     private func stageRetryChecked(_ historical: Job) -> Bool {
         // Never leave an older retry armed when a new staging request is
         // refused; otherwise a later Start could launch the wrong card.
@@ -2380,8 +2409,11 @@ final class AppModel: ObservableObject {
                 pathsOverlap(other.sourcePath, plan.src)
                 || other.destinations.contains { destination in
                     pathsOverlap(destination, plan.src)
-                        || plan.rawRoots.contains { root in pathsOverlap(root, destination) }
+                        || (!archiveAllowsRetry(other, of: historical, plan)
+                            && plan.rawRoots.contains { root in pathsOverlap(root, destination) })
                 }
+                    || (other.launchPlanSnapshot?.shoot?.parentRun != nil
+                        && !archiveAllowsRetry(other, of: historical, plan))
             )
         }) {
             let shared = busy.destinations.first { destination in
@@ -2727,12 +2759,14 @@ final class AppModel: ObservableObject {
     func pauseDispatch() {
         guard !isDispatchPaused else { return }
         isDispatchPaused = true
+        jobEvents.sample(self)
         objectWillChange.send()
     }
 
     func resumeDispatch() {
         guard isDispatchPaused else { return }
         isDispatchPaused = false
+        jobEvents.sample(self)
         objectWillChange.send()
         startNextQueued()
         scheduleBackupDispatch()
@@ -3282,6 +3316,7 @@ final class AppModel: ObservableObject {
         switch journal.save(records: journalRecords()) {
         case .success:
             journalError = nil
+            jobEvents.sample(self)
             return true
         case .failure:
             journalError = journal.failure ?? journal.rejection ?? "Job history unavailable"
@@ -3480,6 +3515,7 @@ final class AppModel: ObservableObject {
         job.manifestPaths = record.manifestPaths ?? []
         job.receiptPath = record.receiptPath ?? record.reportPath.map { ($0 as NSString).deletingPathExtension + ".receipt.json" }
         job.laneRoots = record.laneRoots
+        job.archiveSources = record.archiveSources
         job.laterVerification = record.laterVerification
         job.custodyFailures = record.custodyFailures ?? [:]
         if let later = record.laterVerification, !later.isClean {
@@ -3500,6 +3536,7 @@ final class AppModel: ObservableObject {
             JobMessage(severity: message.severity == "error" ? .error : .warning,
                        text: message.text)
         }, errorTotal: record.errorTotal, warningTotal: record.warningTotal)
+        job.emptyClipCount = max(0, record.emptyClipCount ?? 0)
         if interrupted {
             let recoveryBlocker = "transfer interrupted before terminal verification"
             job.stopRequested = false
@@ -3891,7 +3928,7 @@ final class AppModel: ObservableObject {
         batchStagingModel.dropCandidatesAlreadyCopying(appModel: self)
         if mustQueue {
             queuedParams[job.id] = plan
-            _ = persistJournal()
+            persistJournal()
             return
         }
         launch(job: job, plan: plan)
@@ -3902,7 +3939,7 @@ final class AppModel: ObservableObject {
     /// active. "Off" launches every queued job: a batch used to ignore the
     /// preference and always ran its cards one after another (Joshua,
     /// 2026-09-21).
-    private func startNextQueued() {
+    func startNextQueued(drives: [String: BackupDrive]? = nil) {
         guard !isDispatchPaused else { return }
         guard orphanRecoveryError == nil else { return }
         let oneAtATime = UserDefaults.standard.string(forKey: Pref.queueMode) == "single"
@@ -3911,7 +3948,7 @@ final class AppModel: ObservableObject {
         // already launched (or failed) the jobs after it.
         for job in jobs where job.phase == .queued {
             if oneAtATime, jobs.contains(where: { $0.isRunning && $0.phase != .queued }) { return }
-            launchQueued(job)
+            if canLaunchBesideArchive(job, drives: drives) { launchQueued(job) }
         }
     }
 
@@ -4008,6 +4045,16 @@ final class AppModel: ObservableObject {
     /// notification, persist; no safety impact, contract violation only).
     private var finalizedJobIDs: Set<UUID> = []
 
+    func commitTerminalRecord(_ job: Job) {
+        // Never let a reader observe a successful terminal event from a
+        // record that failed to reach the journal.
+        if !persistJournal() {
+            job.enforceJournalPersistenceFailure(journalError ?? "Job history unavailable")
+            jobEvents.sample(self)
+            retireCurrentSourceAuthority(for: job.sourcePath)
+        }
+    }
+
     private func finalizeTerminal(_ job: Job) {
         guard finalizedJobIDs.insert(job.id).inserted else { return }
         // A settled job is not paused, however its engine ended.
@@ -4039,11 +4086,7 @@ final class AppModel: ObservableObject {
             let reason = "a previous check found damage in a copy; run Verify Old Copies before clearing"
             if !job.wipeBlockers.contains(reason) { job.wipeBlockers.append(reason) }
         }
-        if !persistJournal() {
-            let detail = journalError ?? "Job history unavailable"
-            job.enforceJournalPersistenceFailure(detail)
-            retireCurrentSourceAuthority(for: job.sourcePath)
-        }
+        commitTerminalRecord(job)
         // A SAFE batch verdict earns currency only under a live post-terminal
         // watcher on its card; starting it here, after the durable commit and
         // the mutation checks above, keeps every surface fail-closed.
@@ -4088,6 +4131,7 @@ final class AppModel: ObservableObject {
             }
         }
         startNextQueued()
+        scheduleBackupDispatch()
     }
 
     // MARK: dock presence
@@ -4529,7 +4573,8 @@ final class AppModel: ObservableObject {
     }
 
     @discardableResult
-    func queueBatch(plans: [(candidate: BatchSourceCandidate, plan: LaunchPlan)]) -> Result<[Job], BatchQueueError> {
+    func queueBatch(plans: [(candidate: BatchSourceCandidate, plan: LaunchPlan)],
+                    backupDrives: [String: BackupDrive]? = nil) -> Result<[Job], BatchQueueError> {
         guard !plans.isEmpty else { return .failure(.emptyBatch) }
         guard journalError == nil else {
             return .failure(.journalPersistenceFailed(journalError ?? "Job history unavailable"))
@@ -4627,7 +4672,7 @@ final class AppModel: ObservableObject {
         updateDockTile()
         objectWillChange.send()
 
-        startNextQueued()
+        startNextQueued(drives: backupDrives)
 
         return .success(newJobs)
     }
@@ -4947,6 +4992,7 @@ final class AppModel: ObservableObject {
         }
         pauseRefusals[job.id] = nil
         job.markPaused()
+        jobEvents.sample(self)
         objectWillChange.send()
         updateDockTile()
         return true
@@ -4976,6 +5022,8 @@ final class AppModel: ObservableObject {
             if pid > 0 { _ = Darwin.kill(pid, SIGCONT) }
         }
         job.markResumed()
+        scheduleBackupDispatch()
+        jobEvents.sample(self)
         objectWillChange.send()
         updateDockTile()
     }
@@ -5137,6 +5185,7 @@ final class AppModel: ObservableObject {
                         // re-key it under this job's own lane.
                         Self.carryCustodyFailures(into: job,
                                                   from: self.jobs.filter { $0.id != job.id })
+                        self.scheduleBackupDispatch()
                     }
                     // Job is its OWN ObservableObject: views observing the MODEL
                     // (toolbar Start gate, eject locks) never see job mutations
@@ -5551,6 +5600,11 @@ final class AppModel: ObservableObject {
     /// the caller must treat that as a protocol violation and fail closed.
     static func apply(event obj: [String: Any], to job: Job) -> Bool {
         defer { job.publishProgress() }
+        if let raw = obj["empty_clip_count"] {
+            guard eventBool(raw) == nil, let count = raw as? Int, count >= 0 else { return false }
+            // The count is repeated in case the warning list is capped. Never let a later message hide it.
+            job.emptyClipCount = max(job.emptyClipCount, count)
+        }
         switch obj["event"] as? String {
         case "card_recognized", "camera_history_preserved":
             break
@@ -5666,6 +5720,10 @@ final class AppModel: ObservableObject {
             // does not add it again. Path plus destination, because one file
             // can fail on two destinations and both must stay listed.
             let problemPath = obj["path"] as? String ?? ""
+            if let lost = obj["withdrawn"] {
+                guard obj["event"] as? String == "file_failed", let fields = lost as? [String: Any],
+                      job.withdrawFile(path: problemPath, lost: fields) else { return false }
+            }
             if problemPath != "(manifest)" {
                 if let d = obj["destination"] as? String {
                     job.reportedProblemPrefixes.insert("\(problemPath) -> \(d): ")
@@ -5709,6 +5767,8 @@ final class AppModel: ObservableObject {
             job.phase = .reports
             job.stopThroughput()
             job.fullyVerified = obj["fully_verified"] as? Bool ?? false
+            job.archiveSources = job.fullyVerified
+                ? ArchiveReading.readings(obj["archive_sources"], roots: job.laneRoots) : nil
             if let errs = obj["errors"] as? [String] {
                 let seen = Set(job.messages.map(\.text))
                 job.appendMessages(errs.filter { e in
@@ -5823,12 +5883,27 @@ final class AppModel: ObservableObject {
             // terminal event missing them used to skip the pending
             // assignments and leave earlier optimistic values standing —
             // missing authority failed OPEN (round-15 PR review finding 2).
+            if let invalid = obj["invalidated_destinations"] {
+                guard let roots = invalid as? [String], Set(roots).isSubset(of: job.laneRoots),
+                      eventBool(obj["ok"]) == false, eventBool(obj["fully_verified"]) == false,
+                      eventBool(obj["safe_to_wipe_source"]) == false else { return false }
+                job.withdrawDestinations(roots)
+            }
             guard let ok = eventBool(obj["ok"]),
                   let fv = eventBool(obj["fully_verified"]),
-                  let sw = eventBool(obj["safe_to_wipe_source"]),
-                  job.acceptTerminal(ok: ok, fullyVerified: fv, safeToWipe: sw) else {
-                return false
+                  let sw = eventBool(obj["safe_to_wipe_source"]) else { return false }
+            // Older protocol 3 engines report only the attestation. When a final card decision
+            // is present, the app and the command line must agree before the app can clear it.
+            if let raw = obj["safe_to_clear"] {
+                guard eventBool(raw) == (sw && job.emptyClipCount == 0) else { return false }
             }
+            // A share can stop counting after the attestation, so the last
+            // count may only go down. Older engines do not send it.
+            if let raw = obj["distinct_physical_devices"] {
+                guard eventBool(raw) == nil, let devices = raw as? Int, devices >= (sw ? 2 : 0) else { return false }
+                job.physicalDevices = min(job.physicalDevices, devices)
+            }
+            return job.acceptTerminal(ok: ok, fullyVerified: fv, safeToWipe: sw)
         default:
             break
         }
@@ -5975,7 +6050,7 @@ final class AppModel: ObservableObject {
             eject(vol, approval: .currentSource(job.id))
         }
         dispatchWebhookNotification(for: job)
-        postCompletionBanner(for: job)
+        postCompletionBanner(for: job, keepCardMessage: job.verdict == .verifiedKeepCard ? job.emptyClipWarning : nil)
     }
 
     private func postCompletionBanner(for job: Job, keepCardMessage: String? = nil) {

@@ -67,7 +67,7 @@ _ATTESTATION_BOOL_FIELDS = {
 _ATTESTATION_INT_FIELDS = {
     "source_read_count", "independently_verified_destinations",
     "distinct_physical_devices", "files_trusted_from_prior_generations",
-    "uncopied_source_objects",
+    "uncopied_source_objects", "empty_clip_count",
     "incoming_manifests", "incoming_files", "damaged_destinations", "required_copies",
 }
 
@@ -352,7 +352,7 @@ def _blocker_html(b):
     return _esc(plain) + ' <span class="mono" title="engine reason">' + _esc(b) + '</span>'
 
 
-def verdict_display_line(*, ok, fully_verified, safe_to_wipe, blockers=()):
+def verdict_display_line(*, ok, fully_verified, safe_to_wipe, blockers=(), empty_clip_count=0):
     """The report's single terminal verdict vocabulary.
 
     This mirrors Job.verdictLine in the Swift app. Verification and
@@ -363,6 +363,8 @@ def verdict_display_line(*, ok, fully_verified, safe_to_wipe, blockers=()):
         return "FAILED · KEEP CARD", "bad"
     if not fully_verified:
         return "COPIED · NOT VERIFIED", "warn"
+    if empty_clip_count:
+        return "VERIFIED · KEEP CARD", "warn"
     if safe_to_wipe:
         return "VERIFIED · SAFE TO CLEAR", "ok"
     if all(_is_routine_blocker(b) for b in blockers):
@@ -395,6 +397,7 @@ def build_report(result, att, card_info, media_info, dataset=None, *, html=True)
         ok=result.ok,
         fully_verified=result.fully_verified,
         safe_to_wipe=att["safe_to_wipe_source"],
+        empty_clip_count=att.get("empty_clip_count", 0),
         blockers=att.get("safe_to_wipe_blockers", ()))
 
     receipt = {
@@ -678,11 +681,18 @@ def html_to_pdf_detail(html_path, pdf_path):
     # name; as_uri() percent-encodes them.
     import pathlib
     try:
-        r = subprocess.run(
-            [chrome, "--headless=new", "--disable-gpu", "--no-pdf-header-footer",
-             f"--print-to-pdf={pdf_path}", pathlib.Path(os.path.abspath(html_path)).as_uri()],
-            capture_output=True, timeout=120,
-        )
+        # This local print job needs no saved logins. A headless Mac render
+        # can otherwise wait on Keychain until Chrome's shutdown timer fires,
+        # even after it has written the PDF. Never reuse a browser profile.
+        with tempfile.TemporaryDirectory(prefix="dumptruck-print-") as profile:
+            chrome_args = [chrome, "--headless=new", "--disable-gpu", "--no-pdf-header-footer",
+                           "--no-first-run", f"--user-data-dir={profile}"]
+            if platform.system() == "Darwin":
+                chrome_args.append("--use-mock-keychain")
+            r = subprocess.run(
+                [*chrome_args, f"--print-to-pdf={pdf_path}", pathlib.Path(os.path.abspath(html_path)).as_uri()],
+                capture_output=True, timeout=120,
+            )
     except subprocess.TimeoutExpired:
         return False, "Chrome did not finish printing within 120 s"
     except (subprocess.SubprocessError, OSError) as e:
@@ -1164,6 +1174,19 @@ def load_and_validate_receipt(filepath):
     return validate_receipt_dict(data, filepath=norm_path)
 
 
+def _empty_clip_note(att):
+    count = att.get("empty_clip_count")
+    if not count:
+        return ""
+    return (f"{count} empty clip{'' if count == 1 else 's'}. "
+            "Check with the camera team before clearing the card.")
+
+
+def _cleared_card(receipt):
+    att = receipt.get("attestation", {})
+    return att.get("safe_to_wipe_source") is True and not att.get("empty_clip_count")
+
+
 def build_wrap_report(receipts, title=None):
     """Build aggregated shoot-day wrap report HTML from a list of validated receipts.
 
@@ -1204,10 +1227,7 @@ def build_wrap_report(receipts, title=None):
     # safety adjudicator.  Keep the header deliberately neutral and show each
     # receipt's recorded verdict/attestation below without deriving an
     # aggregate "safe" or "verified" result.
-    recorded_safe_attestations = sum(
-        1 for r in receipts
-        if r.get("attestation", {}).get("safe_to_wipe_source") is True
-    )
+    recorded_safe_attestations = sum(map(_cleared_card, receipts))
     verdict_text = "RECORDED RECEIPTS · SAFETY NOT RECOMPUTED"
     vclass = "warn"
 
@@ -1228,6 +1248,8 @@ def build_wrap_report(receipts, title=None):
         wipe_safe = att["safe_to_wipe_source"]
         wipe_text = ("Recorded safe_to_wipe_source=true" if wipe_safe
                      else "Recorded safe_to_wipe_source=false")
+        if note := _empty_clip_note(att):
+            wipe_text = note if wipe_safe else f"{wipe_text}. {note}"
 
         card_rows.append(f"""<tr>
 <td class="mono"><strong>{_esc(label)}</strong></td>
@@ -1276,7 +1298,7 @@ def build_wrap_report(receipts, title=None):
         elif blockers_value:
             blocker_str = "; ".join(_plain_blocker(b) for b in blockers_value)
         else:
-            blocker_str = "Recorded empty blocker list"
+            blocker_str = _empty_clip_note(att) or "Recorded empty blocker list"
 
         att_rows.append(f"""<tr>
 <td class="mono"><strong>{_esc(label)}</strong></td>
@@ -1542,10 +1564,7 @@ def write_wrap_report(receipt_paths, out_dir=None, title=None, no_pdf=False):
 
     total_bytes = sum(r.get("bytes_copied", sum(f.get("size", 0) for f in r.get("files", []))) for r in receipts)
     total_files = sum(r.get("files_copied", len(r.get("files", []))) for r in receipts)
-    recorded_safe_attestations = sum(
-        1 for r in receipts
-        if r.get("attestation", {}).get("safe_to_wipe_source") is True
-    )
+    recorded_safe_attestations = sum(map(_cleared_card, receipts))
 
     return {
         "wrap_id": wrap_id,

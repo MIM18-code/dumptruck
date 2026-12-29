@@ -89,10 +89,10 @@ class CatalogTest(unittest.TestCase):
             stream.writeframes(b"\0\0" * 48000)
         self.db = self.enterContext(closing(catalog.connect()))
 
-    def transfer(self, source, destination, label="S001", day="2026-10-03", *flags, expect=True):
+    def transfer(self, source, destination, label="S001", day="2026-10-03", *flags, expect=True, project="West End"):
         run = str(uuid4())
         arguments = ["offload", str(source), str(destination), "--label", label,
-                     "--gui-run-id", run.upper(), "--project", "West End",
+                     "--gui-run-id", run.upper(), "--project", project,
                      "--shoot-day", day, "--no-report", "--json", *flags]
         out = io.StringIO()
         with redirect_stdout(out):
@@ -103,6 +103,29 @@ class CatalogTest(unittest.TestCase):
             self.assertTrue(events[-1]["fully_verified"])
             self.assertFalse(events[-1]["safe_to_wipe_source"])
         return run
+
+    def test_project_and_day_scope_names_counts_and_edits(self):
+        run = self.transfer(self.card, self.a)
+        self.transfer(self.card, self.b, "S002", "2026-10-04")
+        self.transfer(self.card, self.c, project="West End pickup")
+        self.assertEqual(catalog.refresh(self.db), 0)
+        self.assertEqual(catalog.search(self.db, "Mic 1.wav")["total"], 3)
+        self.assertEqual(catalog.search(self.db, project="West End")["total"], 2)
+        self.assertEqual(catalog.search(self.db, day="2026-10-03")["total"], 2)
+        scope = dict(project="West End", day="2026-10-03")
+        row, = catalog.search(self.db, "Mic 1.wav", **scope)["rows"]
+        self.assertEqual(row["run"], run)
+        self.assertEqual(catalog.search(self.db, offset=1, **scope)["rows"], [])
+        self.assertEqual(catalog.search(self.db, offset=1, **scope)["total"], 1)
+        uid = row["id"]
+        catalog.annotate(self.db, uid, notes="Keep", **scope)
+        for wrong in (dict(project="West End pickup"), dict(day="2026-10-04"), dict(run=str(uuid4()))):
+            with self.assertRaisesRegex(ValueError, "requested"):
+                catalog.annotate(self.db, uid, flag=True, notes="Wrong copy", **wrong)
+            with self.assertRaisesRegex(ValueError, "requested"):
+                catalog.detail(self.db, uid, **wrong)
+        self.assertFalse(catalog.detail(self.db, uid)["clip"]["flagged"])
+        self.assertEqual(catalog.detail(self.db, uid, **scope)["notes"], "Keep")
 
     def test_cross_day_search_copy_locations_and_notes_offline(self):
         run = self.transfer(self.card, self.a)
@@ -459,6 +482,80 @@ class CatalogTest(unittest.TestCase):
         qc.scan(self.db, run, str(root), clip=row_id("A001_C002.mov"))
         self.assertEqual(saved("A001_C002.mov")["clip"]["status"], "Passed")
 
+    def test_damaged_frame_and_notes_survive_a_failed_checksum_read(self):
+        clip = self.a / "take.mov"
+        clip.write_bytes(b"take")
+        row = dict(id="clip", relative=clip.name, bytes=4, probe="{}", metadata="{}",
+                   digest="0123456789abcdef", status="Check", checkedPath=str(clip),
+                   findings=json.dumps([catalog.BAD_ON_CARD, catalog.DIFFERS]))
+        picture = f"{qc.DAMAGED} at 01:00:00:10."
+        note = "Track 2 could not be checked."
+        with patch.object(media, "probe", return_value=None), \
+                patch.object(qc, "prores_streams", return_value=[{"first": True, "index": 0}]), \
+                patch.object(qc, "prores_findings", return_value=([picture], [note], 1)), \
+                patch.object(qc.hasher, "hash_file", side_effect=OSError("Read failed")):
+            result = qc.quick_check(row, str(clip))
+        self.assertEqual(result.status, "Check")
+        self.assertEqual(result.findings[:2], [picture, note])
+        self.assertIn("Read failed", result.findings[2])
+        self.assertFalse(result.compared)
+        self.assertFalse(result.mismatch)
+        with patch.object(qc, "save") as saved:
+            qc.save_quick(self.db, row, result)
+            saved.assert_called_once_with(self.db, result)
+        self.assertNotIn(catalog.BAD_ON_CARD, result.findings)
+        self.assertIn(catalog.DIFFERS, result.findings)
+
+    def test_changed_copy_is_flagged_even_if_the_format_cannot_be_decoded(self):
+        for name, check in [("take.r3d", qc.check), ("sound.wav", qc.quick_check)]:
+            clip = self.a / name
+            clip.write_bytes(b"take")
+            row = dict(id="clip", relative=name, bytes=4, probe="{}", metadata="{}",
+                       digest=qc.hasher.hash_file(clip, ["xxh64"])["xxh64"])
+            with patch.object(media, "probe", return_value=None), \
+                    patch.object(qc, "prores_streams", return_value=[]), \
+                    patch.object(macio.WriteWatch, "issue", return_value=macio.WriteWatch.SOURCE):
+                result = check(row, str(clip))
+            self.assertEqual(result.status, "Check")
+            self.assertIn(catalog.CHANGED, result.findings)
+            self.assertNotIn(catalog.BAD_ON_CARD, result.findings)
+
+    @unittest.skipUnless(macio.IS_MACOS, "vnode notifications")
+    def test_same_size_write_during_picture_check_with_unchanged_timestamps(self):
+        clip = self.a / "small.mov"
+        clip.write_bytes(b"take")
+        row = dict(id="clip", relative=clip.name, bytes=4, probe="{}", metadata="{}",
+                   digest=qc.hasher.hash_file(clip, ["xxh64"])["xxh64"])
+
+        def change_and_restore():
+            # The decoder may have read the changed bytes, even if a later
+            # checksum and both timestamps look just like the first read.
+            with clip.open("r+b") as out:
+                out.write(b"fake")
+                out.flush()
+                out.seek(0)
+                out.write(b"take")
+
+        def quick(*_):
+            change_and_restore()
+            return [qc.DAMAGED], [], 1
+
+        def full(*_, **__):
+            change_and_restore()
+            return [qc.DAMAGED], [], 1, True
+
+        with patch.object(macio, "needs_write_watch", return_value=True), \
+                patch.object(qc.hasher, "file_identity", return_value=(1, 1, 4, 0, 0)), \
+                patch.object(media, "probe", return_value=None), \
+                patch.object(qc, "prores_streams", return_value=[{"first": True, "index": 0}]), \
+                patch.object(qc, "prores_findings", quick), patch.object(qc, "decode", full):
+            for check in (qc.quick_check, qc.check):
+                result = check(row, str(clip))
+                self.assertEqual(result.status, "Check")
+                self.assertIn(catalog.CHANGED, result.findings)
+                self.assertNotIn(catalog.BAD_ON_CARD, result.findings)
+                self.assertFalse(result.compared)
+
     @unittest.skipUnless(shutil.which("cc") and shutil.which("ffmpeg"), "compiler and media tools required")
     def test_reread_tells_recorded_damage_from_a_read_error(self):
         clip, other = self.card / "A001_C001.mov", self.card / "A001_C002.mov"
@@ -585,8 +682,26 @@ class CatalogTest(unittest.TestCase):
                 qc.scan(self.db, run, str(root), clip=None if quick else uid, quick=quick)
             self.assertIn("File changed during the check. Scan it again.", saved()["findings"])
             self.assertFalse(saved()["suspect"])
+        # An old attribution to the camera can't stand in for an unstable
+        # read. A previous warning that the copy differs still matters.
+        for quick in (True, False):
+            for event, expected in [(macio.WriteWatch.SOURCE, catalog.CHANGED),
+                                    (macio.WriteWatch.UNAVAILABLE, catalog.UNWATCHED)]:
+                with self.db:
+                    self.db.execute("UPDATE reviews SET status='Check', findings=?, checkedPath=? WHERE id=?",
+                                    (json.dumps([damage, catalog.DIFFERS, catalog.RECORDED]), str(copy), uid))
+                with patch.object(macio.WriteWatch, "issue", return_value=event):
+                    result, = qc.scan(self.db, run, str(root), clip=uid, quick=quick)
+                self.assertEqual(result.status, "Check")
+                self.assertIn(expected, saved()["findings"])
+                self.assertNotIn(catalog.BAD_ON_CARD, saved()["findings"])
+                self.assertNotIn(catalog.RECORDED, saved()["findings"])
+                if quick:
+                    self.assertIn(catalog.DIFFERS, saved()["findings"])
+                self.assertFalse(saved()["suspect"])
+
         # A later check that compares the checksum replaces what older ones said about it.
-        for stale in (catalog.CHANGED, catalog.DIFFERS):
+        for stale in (catalog.CHANGED, catalog.UNWATCHED, catalog.DIFFERS):
             with self.db:
                 self.db.execute("UPDATE reviews SET status='Check', findings=?, checkedPath=? WHERE id=?",
                                 (json.dumps([damage, catalog.BAD_ON_CARD, stale]), str(copy), uid))

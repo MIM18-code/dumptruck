@@ -5,6 +5,8 @@ DumptruckApp/Sources/ProResCheck/main.c
 DumptruckApp/Sources/Dumptruck/AppDelegate.swift
 DumptruckApp/Sources/Dumptruck/AppModel+IngestPresets.swift
 DumptruckApp/Sources/Dumptruck/AppModel.swift
+DumptruckApp/Sources/Dumptruck/BackupDrives.swift
+DumptruckApp/Sources/Dumptruck/BackupSources.swift
 DumptruckApp/Sources/Dumptruck/Arcade/ArcadeArt.swift
 DumptruckApp/Sources/Dumptruck/Arcade/ArcadeKit.swift
 DumptruckApp/Sources/Dumptruck/Arcade/ArcadeMenu.swift
@@ -58,6 +60,7 @@ DumptruckApp/Sources/Dumptruck/ExistingVerificationProtocol.swift
 DumptruckApp/Sources/Dumptruck/HistoryExport.swift
 DumptruckApp/Sources/Dumptruck/IngestPresetStore.swift
 DumptruckApp/Sources/Dumptruck/JobEvidence.swift
+DumptruckApp/Sources/Dumptruck/JobEvents.swift
 DumptruckApp/Sources/Dumptruck/JobJournal.swift
 DumptruckApp/Sources/Dumptruck/LaunchPlanValidation.swift
 DumptruckApp/Sources/Dumptruck/LooseSourceStaging.swift
@@ -130,6 +133,7 @@ assets/sfx/offload_done.mp3
 assets/sfx/offload_failed.mp3
 assets/sfx/offload_start.mp3
 dumptruck/__init__.py
+dumptruck/backup_drives.py
 dumptruck/cards.py
 dumptruck/catalog.py
 dumptruck/cli.py
@@ -152,6 +156,7 @@ legal/CAMERA_COMPONENT_TERMS.txt
 legal/PUBLIC_RELEASE.md
 packaging/PUBLIC_RELEASE.md
 packaging/build_ffmpeg.sh
+packaging/dumptruck-ctl
 packaging/entitlements/camera-helper.plist
 packaging/make_public_dmg.sh
 packaging/make_source_release.py
@@ -165,6 +170,10 @@ packaging/verify_runtime.py
 tests/adversarial.py
 tests/bundle_smoke.py
 tests/cards_and_identity.py
+tests/test_agent_events.py
+tests/test_backup_sources.py
 tests/test_catalog.py
+tests/test_ctl_wait.py
 tests/test_custody.py
+tests/test_report.py
 xsd/ASCMHL.xsd

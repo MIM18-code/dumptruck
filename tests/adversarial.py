@@ -776,8 +776,9 @@ def scenario_verify_normalizes_unicode_names(base):
         return
     image = os.path.join(base, "hfs86.sparseimage")
     volname = f"DTR3_02_{os.getpid()}"
-    mountpoint = os.path.join(base, "hfs86-mount")
-    os.mkdir(mountpoint)
+    # macOS can refuse a mount point on an external disk. Keep the image
+    # and generated footage in the test arena, only the mount point local.
+    mountpoint = tempfile.mkdtemp(prefix="dumptruck-hfs-", dir="/private/tmp")
     attach_attempted = False
     try:
         # Sparse: the engine's free-space margin refuses tiny volumes.
@@ -829,7 +830,8 @@ def scenario_verify_normalizes_unicode_names(base):
                     raise RuntimeError("HFS+ test image is attached without a detachable device")
                 subprocess.run([hdiutil, "detach", devices[0], "-force"],
                                capture_output=True, text=True, timeout=60, check=True)
-
+        if os.path.isdir(mountpoint):
+            os.rmdir(mountpoint)
 
 
 def scenario_report_limits_and_pdf_failure(base):
@@ -2331,8 +2333,7 @@ def scenario_case_sensitive_destinations(base):
         return
     import plistlib
     image = os.path.join(base, "cs93.sparseimage")
-    mountpoint = os.path.join(base, "cs93-mount")
-    os.mkdir(mountpoint)
+    mountpoint = tempfile.mkdtemp(prefix="dumptruck-case-", dir="/private/tmp")
     attach_attempted = False
     try:
         subprocess.run([hdiutil, "create", "-size", "1g", "-type", "SPARSE",
@@ -2388,6 +2389,8 @@ def scenario_case_sensitive_destinations(base):
                 if devices:
                     subprocess.run([hdiutil, "detach", devices[0], "-force"],
                                    capture_output=True, text=True, timeout=60, check=True)
+        if os.path.isdir(mountpoint):
+            os.rmdir(mountpoint)
 
 
 def _ctl_listener(path, replies):
@@ -2437,6 +2440,9 @@ def scenario_ctl_client(base):
     checking = ctl.job_line(dict(job, liveClearanceNote="Checking copies. Keep the card."))
     check("ctl uses live clearance guidance while the app checks copies",
           "Checking copies" in checking and "SAFE TO CLEAR" not in checking, checking)
+    media_warning = "1 empty clip. Check with the camera team before clearing the card."
+    check("ctl shows the media warning even after a verified copy",
+          media_warning in ctl.job_line(dict(job, verdictCurrent=True, mediaWarning=media_warning)))
     check("ctl retains current clearance", "SAFE TO CLEAR" in ctl.job_line(dict(job, verdictCurrent=True)))
     kept = {"id": "deadbeef", "label": "A001", "verdict": "verified", "verdictLine": "VERIFIED"}
     note = "Keep the card. Clearing it requires two independent backups."
@@ -2517,7 +2523,36 @@ def scenario_ctl_client(base):
         code, out, err = say(["--socket", "slow.sock", "--json", "wait", "A001", "--interval", "0.2", "--timeout", "0.3"])
         check("a wait that times out still prints JSON",
               code == ctl.EXIT_TIMEOUT and json.loads(out)["job"]["clearanceChecking"] is True
+              and json.loads(out)["ok"] is False and json.loads(out)["error"] == err.strip()
               and "still checking copies" in err, f"{code} {out} {err}")
+
+        # Old apps ignore the new flags. Never send them a scoped write or stop.
+        for limits in (["clip-note", "A.mov", "--project", "Second", "--notes", "wrong"],
+                       ["stop-task", "drive", "--id", "old"], ["rolls", "--pending-approvals"]):
+            with patch.object(ctl, "request", return_value={"ok": False}) as ask:
+                code, out, err = say(["--json", *limits])
+                check(f"an old app never receives {limits}", code == ctl.EXIT_REFUSED and ask.call_count == 1
+                      and ask.call_args.args[1] == {"command": "capabilities"}, str(ask.call_args_list))
+
+        # A long interval cannot extend a short wait, even when replies are instant.
+        with patch.object(ctl, "time") as clock, patch.object(ctl, "request") as ask:
+            now = [0.0]
+            clock.monotonic.side_effect = lambda: now[0]
+            clock.sleep.side_effect = lambda seconds: now.__setitem__(0, now[0] + seconds)
+            ask.return_value = json.loads(pending)
+            code, out, err = say(["--json", "wait", "A001", "--interval", "120", "--timeout", "1"])
+            check("a one-second deadline limits sleep and each request",
+                  code == ctl.EXIT_TIMEOUT and now[0] == 1 and all(0 < call.args[2] <= 1 for call in ask.call_args_list)
+                  and json.loads(out)["job"]["clearanceChecking"], f"{code} {now} {ask.call_args_list}")
+            ask.reset_mock()
+            ask.return_value = json.loads(reading)
+            code, out, err = say(["--json", "start", "--wait", "0.1"])
+            check("no late Start after the read deadline", code == ctl.EXIT_REFUSED and ask.call_count == 1
+                  and now[0] <= 1.1, f"{code} {now} {ask.call_args_list}")
+            ask.reset_mock()
+            ask.return_value = json.loads(reply(**safe_line))
+            code, out, err = say(["--json", "wait", "A001"])
+            check("a settled job needs one request", code == ctl.EXIT_OK and ask.call_count == 1, str(ask.call_args_list))
 
         # Ctrl-C ends the wait with a sentence, not a traceback.
         real_request = ctl.request
@@ -2596,6 +2631,7 @@ def scenario_ctl_client(base):
 
 # One real command line for every dumptruck-ctl command.
 CTL_SAMPLES = """
+capabilities
 status --all | status --json | stage A001 --label A001 | stage A001 B001 | add-dest X9 X8 | messages A001 --out m.txt | stage-files a.mov b.mov --add | label A001 | reread | unstage
 add-dest X9 | add-folder X9/Extra | remove-dest X9 | clear-dests | last-dests | mirror X9/Raws | clear-mirror
 batch | batch list | batch add A001 B001 | batch label A001 A002 | batch remove A001 | batch clear --confirm | batch recheck
@@ -2605,10 +2641,14 @@ stop A001 --confirm | retry A001 --settings saved | queue | queue list | queue h
 queue earlier A001 | queue later A001 | queue remove A001 | eject-check A001 | eject A001 --confirm | eject-dumped
 approve A001 qc --by Ann --confirm | review A001
 project --name Show --day today --copies 3 --qc on --editorial off --fps 23.976 --archive off
-rolls --day all --issues --csv out.csv | roll A001 | expect A001 A002 --unit Sound | unexpect A001 | received A001
+rolls --day all --issues --csv out.csv | rolls --pending-approvals | roll A001 | expect A001 A002 --unit Sound | unexpect A001 | received A001
 handoff A001 --to Ann | card-return A001 --to Ann | roll-note A001 --unit Sound --notes Hiss
 backup | backup list | backup add A001 | backup retry A001 | backup cancel A001 --confirm | backup check
+backup sources A001 | backup add A001 --from X9/A001
+events | events --after 0F806457-0F84-4A8B-960D-53AFFF70DB1B:7 --follow
 clips day --roll A001 --flagged --page 2 | clip C1.mov --roll A001 | clip-note C1.mov --flag on --notes Best
+clips --project Show --day 2026-10-02 | clip-note C1.mov --project Show --day 2026-10-02 --notes Best
+task drive --id run-123 | stop-task drive --id run-123
 check-clip C1.mov --copy X9/C1.mov | check-roll A001 --quick --copy X9/A001 | reread-clip C1.mov | reread-roll A001
 check-drive X9 | repair X9/A001 --from X8/A001 --confirm | verify-copy X9/A001 | task | task drive | stop-task drive
 history --search A --status attention --when 7d --from 2026-01-01 --to 2026-01-02 --sort size --csv out.csv
@@ -2660,6 +2700,13 @@ def scenario_ctl_covers_the_app(base):
           all(re.search(rf"(?<![\w-]){re.escape(path[0])}(?![\w-])", listed) for path in known),
           str([p[0] for p in known if not re.search(rf"(?<![\w-]){re.escape(p[0])}(?![\w-])", listed)]))
 
+    check("pending approvals are separate from copy issues", any(r["pendingApprovals"] and not r["issues"] for r in sent["rolls"]))
+    for name in ("task", "stop-task"):
+        check(f"{name} can name the exact check", {"command": name, "name": "drive", "id": "run-123"} in sent[name])
+    for name in ("clips", "clip-note"):
+        check(f"{name} can limit the day and project without a roll",
+              any(r.get("project") == "Show" and r.get("day") == "2026-10-02" and "roll" not in r for r in sent[name]))
+
     # What a person confirmed reaches the app, and only when they said so.
     needs = {"approve A001 qc --by Ann": "approve", "preset delete Day": "delete-preset",
              "backup cancel A001": "cancel-backup", "repair X9/A --from X8/A": "repair-roll",
@@ -2683,6 +2730,9 @@ def scenario_ctl_covers_the_app(base):
                 return ctl.main(["--socket", "/nonexistent/dumptruck.sock", *argv]), err.getvalue()
             except SystemExit as exc:
                 return exc.code, err.getvalue()
+    for argv in (["wait", "A001", "--timeout", "-1"], ["wait", "A001", "--interval", "nan"],
+                 ["start", "--wait", "inf"], ["--timeout", "0", "status"], ["task", "--id", "run-123"]):
+        check(f"reject invalid arguments: {argv}", blank(*argv)[0] == ctl.EXIT_USAGE)
     for argv in (["check-roll", "A001", "--copy", ""], ["check-clip", "C1", "--copy", " "], ["rolls", "--csv", ""],
                  ["add-dest", "X9", ""], ["project", "--archive", ""], ["handoff", "A001", "--to", ""]):
         code, text = blank(*argv)
@@ -3816,8 +3866,14 @@ def main():
         r17f = engine.offload(src17f, dests17f, label="CARD17F", source_reread=False,
                               event=evs17f.append)
         att17f[with_empty] = r17f.attestation()
+        check("receipt and completion event count empty camera clips and ignore sidecars",
+              att17f[with_empty]["empty_clip_count"] == int(with_empty)
+              and [e.get("empty_clip_count") for e in evs17f if e.get("event") == "job_done"]
+              == [int(with_empty)])
         if with_empty:
             warned17f = [e["message"] for e in evs17f if e.get("event") == "source_warning"]
+            check("the app gets the count before copying starts",
+                  [e.get("empty_clip_count") for e in evs17f if e.get("event") == "source_warning"] == [1])
             check("one warning names the empty clip and not the empty sidecar",
                   len(warned17f) == 1 and "1 clip on this card is empty" in warned17f[0]
                   and "A001C001.MOV" in warned17f[0] and "sidecar.XML" not in warned17f[0]
@@ -5285,7 +5341,7 @@ except OSError:
           and terminal59 == {"event": "offload_complete", "ok": False,
                              "protocol": PROTOCOL_VERSION,
                              "fully_verified": False,
-                             "safe_to_wipe_source": False},
+                             "safe_to_wipe_source": False, "safe_to_clear": False},
           f"exit={p59.returncode} events={events59}")
     # K229: an unknown --hash is refused before any card folder or lock is made.
     make_card(src59, {"A.mov": 1024})

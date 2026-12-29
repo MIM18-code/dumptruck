@@ -412,7 +412,7 @@ struct WebhookPayload: Codable, Equatable, Sendable {
                 : (job.stoppedByOperator ? VerdictBadge.stoppedLine : job.verdictLine),
             phase: job.phase.rawValue,
             fullyVerified: job.fullyVerified,
-            safeToWipe: withheldSafe ? false : job.safeToWipe,
+            safeToWipe: !withheldSafe && job.verdict == .safeToWipe,
             startedAt: started,
             finishedAt: finished,
             counts: counts

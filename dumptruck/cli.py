@@ -127,7 +127,7 @@ def _emit_failed_terminal():
     print(json.dumps({"event": "offload_complete", "ok": False,
                       "protocol": PROTOCOL_VERSION,
                       "fully_verified": False,
-                      "safe_to_wipe_source": False}), flush=True)
+                      "safe_to_wipe_source": False, "safe_to_clear": False}), flush=True)
 
 
 def _verify_item(value):
@@ -620,21 +620,25 @@ def _run_offload(args, watch):
         # Analysis and PDF rendering can take minutes. Published receipts
         # describe the check at their timestamp. The live terminal verdict
         # must also account for changes since then, even if reporting failed.
-        if not proof["eligible_for_approval"]:
-            return proof
         try:
-            result.clearance_check.confirm(result, ev)
+            if proof["eligible_for_approval"]:
+                result.clearance_check.confirm(result, ev)
+            elif result.write_watch is not None:
+                # A single-drive job never clears a card, but its receipt
+                # and final file counts still need to catch later writes.
+                engine._check_writes(result, ev)
         except Exception as exc:  # no unexpected failure can leave permission standing
             message = f"Could not finish checking the card and backups ({exc}). Keep the card."
             result.errors.append(message)
             ev({"event": "file_failed", "path": "(final check)", "error": message})
         current = result.attestation()
-        if args.json and not current["eligible_for_approval"]:
-            # Protocol 3 accepts a revised attestation before the terminal
-            # event. A blocked result is never reconsidered in this run.
+        # A backup drive can stop counting while the card still clears on the
+        # others. The app takes one clearance per run, so send only a withdrawal.
+        if args.json and current != proof and not current["eligible_for_approval"]:
             ev({"event": "attestation", **current})
-            if manifests != result.manifests:
-                ev({"event": "manifests_written", "paths": result.manifests})
+        if args.json and manifests != result.manifests:
+            manifests[:] = result.manifests
+            ev({"event": "manifests_written", "paths": result.manifests})
         return current
 
     # Media metadata and previews are optional. A failed probe should not
@@ -695,12 +699,28 @@ def _run_offload(args, watch):
                   "verified-copy state is unaffected.", file=sys.stderr)
 
     att = confirm_clearance(att)
+    if dataset and not result.ok:
+        try:
+            identity.revise_failed_offload(dataset, result)
+        except Exception as exc:
+            ev({"event": "source_warning",
+                "message": f"Could not correct this card’s last copy in history ({exc}). Keep the card."})
     ok = result.ok
+    # Protocol 3 requires safe_to_wipe_source to match the last attestation.
+    # Give scripts the same decision as the operator, including media holds.
+    attested = att["safe_to_wipe_source"] and ok
+    safe_to_clear = attested and att.get("empty_clip_count") == 0
     if args.json:
         print(json.dumps({"event": "offload_complete", "ok": ok,
+                          **({"invalidated_destinations": result.identity_failed_roots}
+                             if not ok and result.identity_failed_roots else {}),
                           "protocol": PROTOCOL_VERSION,
                           "fully_verified": result.fully_verified and ok,
-                          "safe_to_wipe_source": att["safe_to_wipe_source"] and ok}),
+                          "empty_clip_count": att.get("empty_clip_count", 0),
+                          # A share can stop counting after the attestation went out.
+                          "distinct_physical_devices": att["distinct_physical_devices"],
+                          "safe_to_wipe_source": attested,
+                          "safe_to_clear": safe_to_clear}),
               flush=True)
     else:
         for m in result.manifests:
@@ -721,11 +741,14 @@ def _run_offload(args, watch):
               f"codec validation=not performed{trusted_note}")
         print("RESULT: " + ("FULLY VERIFIED" if result.fully_verified and ok
                             else "OK (not fully verified)" if ok else "FAILED"))
-        if att["safe_to_wipe_source"] and ok:
+        if safe_to_clear:
             print(f"SAFE TO WIPE SOURCE: yes ({att['independently_verified_destinations']} verified "
                   f"copies on {att['distinct_physical_devices']} separate physical devices)")
         else:
-            reasons = att["safe_to_wipe_blockers"]
+            reasons = list(att["safe_to_wipe_blockers"])
+            if count := att.get("empty_clip_count"):
+                clips = "1 empty clip" if count == 1 else f"{count} empty clips"
+                reasons.insert(0, f"{clips}. Check with the camera team before clearing the card.")
             print("SAFE TO WIPE SOURCE: NO — " + "; ".join(reasons or ["unknown"]))
     return 0 if ok else 1
 

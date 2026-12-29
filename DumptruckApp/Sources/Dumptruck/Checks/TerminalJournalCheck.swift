@@ -36,6 +36,39 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
                 "finished job must show every byte: \(shown)")
     }
 
+    @MainActor
+    static func checkWithdrawalAfterFileDone() {
+        let a = "/tmp/a/CARD", b = "/tmp/b/CARD"
+        let job = Job(label: "CARD", sourcePath: "/tmp/card", destinations: ["/tmp/a", "/tmp/b"])
+        func apply(_ event: [String: Any]) -> Bool { AppModel.apply(event: event, to: job) }
+        require(apply(["event": "job_started", "bytes": 10, "files": 2,
+                       "destinations": [a, b]]), "job start")
+        for path in ["A.mov", "B.mov"] {
+            require(apply(["event": "file_done", "path": path, "bytes": 5, "outcome": "verified",
+                           "status": [a: "verified", b: "verified"]]), "file done")
+        }
+        require(job.filesCopied == 2 && job.destProgress[a]?.filesVerified == 2, "initial counts")
+        for (root, outcome) in [(a, "verified"), (b, "failed")] {
+            require(apply(["event": "file_failed", "path": "A.mov", "error": "missing",
+                           "withdrawn": ["root": root, "status": "verified", "bytes": Int64(5), "outcome": outcome]]),
+                    "loss of one file was rejected")
+        }
+        require(job.filesCopied == 1 && job.filesFailed == 1 && job.destProgress[b]?.filesFailed == 1,
+                "one file lost on two drives must only count once")
+        var end: [String: Any] = ["event": "offload_complete", "protocol": 3, "ok": false,
+                                  "fully_verified": false, "safe_to_wipe_source": false,
+                                  "invalidated_destinations": ["/tmp/unknown"]]
+        require(!apply(end) && !job.sawOffloadComplete, "foreign lane accepted")
+        end["invalidated_destinations"] = [a]
+        require(apply(end), "late withdrawal rejected")
+        let saved = JobJournalRecord(job: job, plan: nil)
+        require(saved.filesCopied == 0 && saved.filesSkipped == 0 && saved.filesFailed == 2,
+                "saved progress kept withdrawn files")
+        require(saved.destinationSummary[a]?.filesFailed == 2 && saved.destinationSummary[a]?.bytesVerified == 0
+                && saved.destinationSummary[b]?.filesVerified == 1 && saved.destinationSummary[b]?.bytesVerified == 5,
+                "late withdrawal should affect only the damaged volume")
+    }
+
     /// job_done carries only the first errors of a large failing card; the
     /// app says how many more the receipt holds.
     @MainActor
@@ -164,6 +197,16 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
                                           "protocol": 3], to: card)
                 && card.pendingSafeToWipe == false,
                 "the last manifest or report check must be able to withdraw clearance permanently")
+        let shared = Job(label: "CARD", sourcePath: "/tmp/CARD", destinations: ["/tmp/A", "/tmp/B", "/tmp/C"])
+        var three = proof
+        three["distinct_physical_devices"] = 3
+        var end: [String: Any] = ["event": "offload_complete", "ok": true, "fully_verified": true,
+                                  "safe_to_wipe_source": true, "protocol": 3, "distinct_physical_devices": 1]
+        require(AppModel.apply(event: three, to: shared) && !AppModel.apply(event: end, to: shared),
+                "one remaining drive must not clear a card")
+        end["distinct_physical_devices"] = 2
+        require(AppModel.apply(event: end, to: shared) && shared.physicalDevices == 2,
+                "a share that stopped counting still showed as an independent backup")
         let blocker = "selected folder: this run copied a folder, not a whole card"
         require(AppModel.apply(event: ["event": "attestation", "safe_to_wipe_source": false,
                                        "source_scope": "folder", "safe_to_wipe_blockers": [blocker],
@@ -185,6 +228,7 @@ static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
     @MainActor
     static func run() throws {
         checkOverlapProgressNeverFalls()
+        checkWithdrawalAfterFileDone()
         checkCappedJobDoneSaysHowManyMore()
         checkFileProblemLinesNameTheCause()
         checkSourceReadCountFromAttestation()

@@ -83,6 +83,7 @@ class Cards(unittest.TestCase):
         att = next(e for e in events if e["event"] == "attestation")
         self.assertEqual(att["source_scope"], "folder")
         self.assertEqual(att["safe_to_wipe_source"], events[-1]["safe_to_wipe_source"])
+        self.assertIs(events[-1].get("safe_to_clear"), False)
 
     def test_card_changes_while_last_manifest_is_written(self):
         write = mhl.write_mhl_v11
@@ -151,6 +152,26 @@ class Cards(unittest.TestCase):
             self.assertFalse(proof["eligible_for_approval"])
             with patch.object(macio, "share_on_this_mac", return_value=False):
                 self.assertTrue(self.copy(label="REMOTE").attestation()["eligible_for_approval"])
+
+    def test_last_manifest_loss_withdraws_a_file_once_across_two_destinations(self):
+        write = mhl.write_mhl_v11
+
+        def lose_clip(root, *args, **kwargs):
+            path = write(root, *args, **kwargs)
+            if Path(root).parent == self.b:
+                for drive in [self.a, self.b]:
+                    (drive / "A001/FIRST/take.wav").unlink()
+            return path
+
+        with patch.object(mhl, "write_mhl_v11", side_effect=lose_clip):
+            events = self.command("offload", self.card, self.a, self.b, "--no-report",
+                                  "--label", "A001", success=False)
+        corrections = [e["withdrawn"] for e in events if "withdrawn" in e]
+        self.assertEqual([c["outcome"] for c in corrections], ["verified", "failed"])
+        self.assertEqual({c["root"] for c in corrections}, {str(self.a / "A001"), str(self.b / "A001")})
+        self.assertEqual({c["status"] for c in corrections}, {"verified"})
+        self.assertEqual({c["bytes"] for c in corrections}, {(self.card / "FIRST/take.wav").stat().st_size})
+        self.assertFalse(events[-1]["ok"])
 
     def test_history_files_must_survive_the_last_manifest_write(self):
         write = mhl.write_mhl_v11
@@ -278,6 +299,86 @@ class Cards(unittest.TestCase):
         with patch.object(macio, "setup_source_fd", return_value=False):
             self.refuses("source read")
 
+    def test_resume_counts_an_empty_clip_the_old_receipt_never_mentioned(self):
+        (self.card / "FIRST/short.mov").touch()
+        self.held()
+        self.assertEqual(self.resume()[-1]["attestation"]["empty_clip_count"], 1)
+
+    @patch.object(engine, "_is_volume_root", return_value=True)
+    def test_a_share_that_stops_counting_does_not_send_a_second_clearance(self, _root):
+        confirm = engine._ClearanceCheck.confirm
+
+        def share_drops(check, result, ev):
+            confirm(check, result, ev)
+            result.physical_stores_by_root[str(self.c / "A001")] = frozenset(["A"])
+
+        with patch.object(engine._ClearanceCheck, "confirm", share_drops):
+            events = self.command("offload", self.card, self.a, self.b, self.c, "--label", "A001", "--no-report")
+        proof, = [e for e in events if e["event"] == "attestation"]
+        self.assertTrue(proof["safe_to_wipe_source"])
+        self.assertEqual(proof["distinct_physical_devices"], 3)
+        self.assertTrue(events[-1]["safe_to_clear"])
+        self.assertEqual(events[-1]["distinct_physical_devices"], 2)
+
+    def test_wrap_report_does_not_count_a_card_held_for_an_empty_clip(self):
+        (self.card / "FIRST/short.mov").touch()
+        with patch.object(engine, "_is_volume_root", return_value=True):
+            result = self.copy()
+        proof = result.attestation()
+        self.assertTrue(proof["safe_to_wipe_source"])
+        _, receipt = cli.report.build_report(result, proof, Mock(format_name="Camera", reel_name=None, format_id="camera"), {})
+        wrap, _ = cli.report.build_wrap_report([receipt])
+        self.assertIn("0 of 1", wrap)
+        self.assertEqual(wrap.count("1 empty clip. Check with the camera team"), 2)
+        self.assertNotIn("empty blocker list", wrap)
+        self.assertNotIn("safe_to_wipe_source=true", wrap)
+        receipt["attestation"]["safe_to_wipe_source"] = False
+        wrap, _ = cli.report.build_wrap_report([receipt])
+        self.assertIn("Recorded safe_to_wipe_source=false. 1 empty clip.", wrap)
+
+    @patch.object(engine, "_is_volume_root", return_value=True)
+    def test_empty_clip_report_keeps_the_card_without_changing_the_copy_proof(self, _root):
+        (self.card / "FIRST/short.mov").touch()
+        result = self.copy()
+        proof = result.attestation()
+        self.assertTrue(proof["safe_to_wipe_source"])
+        self.assertEqual(proof["empty_clip_count"], 1)
+        card = Mock(format_name="Camera", reel_name=None, format_id="camera")
+        html, receipt = cli.report.build_report(result, proof, card, {})
+        self.assertTrue(receipt["attestation"]["safe_to_wipe_source"])
+        self.assertEqual(receipt["verdict"], "VERIFIED · KEEP CARD")
+        self.assertNotIn("SAFE TO CLEAR", html)
+        self.assertIn('class="badge warn">VERIFIED · KEEP CARD', html)
+        self.assertIn("short.mov", html)
+
+    @patch.object(engine, "_is_volume_root", return_value=True)
+    def test_final_clearance_includes_media_checks_and_ignores_empty_sidecars(self, _root):
+        (self.card / "FIRST/sidecar.xml").touch()
+        for has_empty, label in ((False, "C001"), (True, "C002")):
+            if has_empty:
+                (self.card / "FIRST/short.mov").touch()
+            events = self.command("offload", self.card, self.a, self.b, "--label", label, "--no-report")
+            done = events[-1]
+            self.assertEqual(done["event"], "offload_complete")
+            self.assertTrue(done["fully_verified"])
+            self.assertTrue(done["safe_to_wipe_source"])
+            self.assertEqual(done["empty_clip_count"], int(has_empty))
+            self.assertIs(done.get("safe_to_clear"), not has_empty)
+            self.assertFalse(any("safe_to_clear" in event for event in events[:-1]))
+
+    @patch.object(engine, "_is_volume_root", return_value=True)
+    def test_empty_clip_terminal_summary_warns_even_when_copies_match(self, _root):
+        (self.card / "FIRST/short.mov").touch()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            status = cli.main(["offload", str(self.card), str(self.a), str(self.b),
+                               "--label", "B001", "--no-report"])
+        self.assertEqual(status, 0, buf.getvalue())
+        self.assertIn("RESULT: FULLY VERIFIED", buf.getvalue())
+        self.assertNotIn("SAFE TO WIPE SOURCE: yes", buf.getvalue())
+        self.assertIn("SAFE TO WIPE SOURCE: NO", buf.getvalue())
+        self.assertIn("1 empty clip", buf.getvalue())
+
     def test_report_phase_can_withdraw_but_never_grant_clearance(self):
         deliver = cli.report.write_receipts_and_report
 
@@ -318,6 +419,34 @@ class Cards(unittest.TestCase):
             self.assertEqual(watch.issue(), watch.SOURCE)
             self.assertEqual(watch.issue(), watch.SOURCE)
 
+    @unittest.skipUnless(macio.IS_MACOS, "macOS cache eviction")
+    def test_cache_eviction_rechecks_residency_once_and_never_assumes_success(self):
+        path = self.card / "FIRST/take.wav"
+        for states, expected in [([1, 0], True), ([1, 1], False), ([0], True)]:
+            answers = iter(states)
+            def residency(at, size, pages):
+                pages[0] = next(answers)
+                return 0
+
+            with self.subTest(states=states), path.open("rb") as stream, \
+                    patch.object(macio, "_mapping_libc") as mapping:
+                libc = mapping.return_value
+                libc.msync.return_value = 0
+                libc.mincore.side_effect = residency
+                self.assertEqual(macio._drop_cached(stream.fileno()), expected)
+                self.assertEqual(libc.msync.call_count, len(states))
+                self.assertEqual(libc.mincore.call_count, len(states))
+                libc.munmap.assert_called_once()
+        for failed in ("msync", "mincore"):
+            with self.subTest(failed=failed), path.open("rb") as stream, \
+                    patch.object(macio, "_mapping_libc") as mapping:
+                libc = mapping.return_value
+                libc.msync.return_value = libc.mincore.return_value = 0
+                getattr(libc, failed).return_value = -1
+                self.assertFalse(macio._drop_cached(stream.fileno()))
+                libc.msync.assert_called_once()
+                libc.munmap.assert_called_once()
+
     @unittest.skipUnless(macio.IS_MACOS, "macOS file notifications")
     def test_coarse_clock_watch_survives_sealing_and_reporting(self):
         self.enterContext(patch.object(macio, "needs_write_watch", return_value=True))
@@ -350,6 +479,106 @@ class Cards(unittest.TestCase):
                     if label != "SOURCE":
                         # Both scratch destinations are on this one filesystem.
                         self.assertEqual(final["independently_verified_destinations"], 0)
+
+    def test_write_alert_withdraws_only_the_affected_volume(self):
+        roots = ["/a/card", "/b/card", "/c/card"]
+        result = engine.OffloadResult("card", "/src", ["/a", "/b", "/c"])
+        result.destination_identities = dict(zip(roots, [(-1, 1), (-1, 2), (2, 3)]))
+        result.manifests = [root + "/card.mhl" for root in roots]
+        for status in ("verified", "skipped", "trusted", "size-only"):
+            result.files.append(engine.FileResult(status, 42, 0, skipped=status == "trusted",
+                dest_status=dict.fromkeys(roots, status), dest_identity=dict.fromkeys(roots, {}),
+                seal_identity=dict.fromkeys(roots, {})))
+        watch = result.write_watch = macio.WriteWatch()
+        watch.changed_devices.add(0xFFFFFFFF)
+        with patch.object(watch, "issue", return_value=watch.COPY):
+            engine._check_writes(result, lambda _: None)
+        self.assertEqual(result.identity_failed_roots, roots[:2])
+        self.assertEqual(result.manifests, ["/c/card/card.mhl"])
+        for row in result.files:
+            self.assertFalse(row.skipped)
+            self.assertEqual(list(row.dest_status.values()), ["failed", "failed", row.rel_path])
+            self.assertEqual(list(row.dest_identity), ["/c/card"])
+            self.assertEqual(list(row.seal_identity), ["/c/card"])
+
+    @unittest.skipUnless(macio.IS_MACOS, "macOS file notifications")
+    def test_single_drive_rewrite_during_analysis_revises_receipt_and_history(self):
+        self.enterContext(patch.object(macio, "needs_write_watch", return_value=True))
+        self.enterContext(patch.object(cli.report, "_write_pdfs", return_value=None))
+        root = self.a / "A001"
+
+        def damage(*args, **kwargs):
+            self.change(root / "FIRST/take.wav")
+            return {}
+
+        with patch.object(cli.media, "analyze_card", side_effect=damage) as analyze:
+            events = self.command("offload", self.card, self.a, "--label", "A001", success=False)
+        analyze.assert_called_once()
+        self.assertEqual(events[-1]["invalidated_destinations"], [str(root)])
+        self.assertEqual(sum(e.get("error") == macio.WriteWatch.COPY for e in events), 1)
+        self.assertEqual([e["paths"] for e in events if e["event"] == "manifests_written"][-1], [])
+        paths = next(e["receipt_paths"] for e in events if e["event"] == "report_written")
+        self.assertTrue(paths)
+        for path in paths:
+            receipt = json.loads(Path(path).read_text())
+            self.assertFalse(receipt["manifests"])
+            self.assertEqual([r["outcome"] for r in receipt["files"]], ["failed", "failed"])
+        dataset, = cli.identity.all_datasets()
+        self.assertEqual(dataset["mounts"], 1)
+        self.assertFalse(dataset["last_offload"]["fully_verified"])
+        self.assertEqual(dataset["last_offload"]["files_copied"], 0)
+
+    @unittest.skipUnless(macio.IS_MACOS, "macOS file notifications")
+    def test_late_backup_write_after_card_warning_still_reaches_terminal(self):
+        self.enterContext(patch.object(macio, "needs_write_watch", return_value=True))
+        self.enterContext(patch.object(engine, "_is_volume_root", return_value=True))
+
+        def edit_card(*args, **kwargs):
+            self.change(self.card / "FIRST/take.wav")
+            return {}
+
+        def damage(*args, **kwargs):
+            self.change(self.a / "A001/SECOND/take.wav")
+
+        with patch.object(cli.media, "analyze_card", side_effect=edit_card), \
+                patch.object(cli.report, "_write_pdfs", side_effect=damage):
+            events = self.command("offload", self.card, self.a, "--label", "A001", success=False)
+        self.assertEqual(events[-1]["invalidated_destinations"], [str(self.a / "A001")])
+        self.assertFalse(events[-1]["ok"])
+        self.assertFalse(events[-1]["safe_to_wipe_source"])
+        self.assertTrue(any(e.get("message") == macio.WriteWatch.SOURCE for e in events))
+        self.assertTrue(any(e.get("error") == macio.WriteWatch.COPY for e in events))
+
+    @unittest.skipUnless(macio.IS_MACOS, "macOS file notifications")
+    def test_rewrite_during_last_manifest_invalidates_receipt_rows(self):
+        self.enterContext(patch.object(macio, "needs_write_watch", return_value=True))
+        self.enterContext(patch.object(engine, "_is_volume_root", return_value=True))
+        write = mhl.write_mhl_v11
+        victim = self.a / "A001/FIRST/take.wav"
+
+        def rewrite(root, *args, **kwargs):
+            if Path(root) == self.b / "A001":
+                self.change(victim)
+            return write(root, *args, **kwargs)
+
+        # Keep the stat check blind to the write, as on a coarse clock.
+        with patch.object(mhl, "write_mhl_v11", side_effect=rewrite), \
+                patch.object(engine, "_drop_vanished_copies", return_value=False):
+            events = self.command("offload", self.card, self.a, self.b, "--label", "A001",
+                                  "--no-report", success=False)
+        self.assertFalse(events[-1]["safe_to_wipe_source"])
+        self.assertTrue(any(e.get("error") == macio.WriteWatch.COPY for e in events))
+        paths = next(e["receipt_paths"] for e in events if e["event"] == "report_written")
+        self.assertTrue(paths)
+        for path in paths:
+            receipt = json.loads(Path(path).read_text())
+            self.assertFalse(receipt["attestation"]["safe_to_wipe_source"])
+            self.assertFalse(receipt["manifests"])
+            self.assertEqual(len(receipt["files"]), 2)
+            for row in receipt["files"]:
+                self.assertEqual(row["outcome"], "failed")
+                # Both test folders live on this one volume.
+                self.assertEqual(list(row["status"].values()), ["failed", "failed"])
 
     @unittest.skipUnless(macio.IS_MACOS, "macOS file notifications")
     def test_watch_limit_keeps_copies_but_withholds_clearance(self):
@@ -688,6 +917,27 @@ class Cards(unittest.TestCase):
             self.assertEqual(checked, [str(target), str(target)])
             self.assertEqual(broken.read_bytes(), (self.card / "FIRST/take.wav").read_bytes())
             self.assertTrue(self.audit(root / "Backup", success=True))
+
+    def test_repair_retries_partial_writes_and_never_publishes_a_short_copy(self):
+        self.copy()
+        roll = self.a / "A001"
+        rel = "FIRST/take.wav"  # 7,200 bytes, a partial final block on HFS+
+        broken = roll / rel
+        self.change(broken)
+        old = broken.read_bytes()
+        token = self.audit(roll)[0]["confirmation"]
+        direct = os.write
+        with patch.object(os, "write", return_value=0):
+            with self.assertRaisesRegex(OSError, "zero-length write"):
+                self.repair(roll, self.b / "A001", token)
+        self.assertEqual(broken.read_bytes(), old)
+        token = self.audit(roll)[0]["confirmation"]
+        with patch.object(os, "write", side_effect=lambda fd, data: direct(fd, data[:4096])) as short:
+            folder = self.repair(roll, self.b / "A001", token)
+        self.assertGreaterEqual(short.call_count, 2)
+        self.assertEqual((Path(folder) / rel).read_bytes(), old)
+        self.assertEqual(broken.read_bytes(), (self.card / rel).read_bytes())
+        self.assertTrue(self.audit(roll, success=True))
 
     def test_whole_drive_and_atomic_repair(self):
         self.assertFalse(self.audit(self.c))

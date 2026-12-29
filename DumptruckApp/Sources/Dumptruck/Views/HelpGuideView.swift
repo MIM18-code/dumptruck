@@ -75,6 +75,11 @@ struct HelpGuideView: View {
                     changing files means you need a new offload. History shows \
                     the result at the time of each job.
 
+                    An empty camera clip can match its backup exactly. \
+                    Dumptruck copies the file, shows a warning and leaves the \
+                    card mounted even when automatic eject is on. Check with \
+                    the camera team before clearing the card.
+
                     FOLDER VERIFIED · KEEP CARD covers only the selected folder. \
                     To back up the rest, use the folder menu on the source \
                     and choose Use All of followed by the card name.
@@ -89,12 +94,11 @@ struct HelpGuideView: View {
                     """)
 
                     section("Same card, more footage", """
-                    You can shoot, offload, keep shooting on the same card \
-                    without formatting, and offload again. Dumptruck recognizes \
-                    the card and copies only the new clips into the same \
-                    destination folders. Files it already verified in an earlier \
-                    run are listed as "trusted" and skipped instead of copied \
-                    twice.
+                    When you shoot more on a card without formatting, Dumptruck \
+                    reuses an earlier folder only when its records confirm the \
+                    card and no other card claims that folder. If it can’t confirm \
+                    both, it picks a free name such as A001_2. Files it already \
+                    verified may be marked trusted and skipped.
 
                     Nothing already on a destination is overwritten. If a \
                     different file with the same name is there, the card's \
@@ -133,10 +137,12 @@ struct HelpGuideView: View {
                     saves a set of destinations so tomorrow's setup is one \
                     click. The folder template in Settings > Organize controls \
                     where cards land on each drive, for example \
-                    Project/Raws/CardName. To copy into an existing folder \
-                    instead, click the folder button on a destination drive's \
-                    card (or press ⇧⌘O) and pick it; the same folder is \
-                    used on every destination.
+                    Project/Raws/CardName. Click the folder button on a \
+                    destination drive (or press ⇧⌘O) to mirror a folder on \
+                    every drive. That folder comes before the Organize \
+                    template. If the folder ends with Raws and the template \
+                    starts with Raws, pick the parent to avoid Raws/Raws. \
+                    A path with {JobID} is a preview until Start assigns an ID.
                     """)
 
                     section("Shoot Day", """
@@ -148,6 +154,11 @@ struct HelpGuideView: View {
                     Enter the expected camera and sound rolls in Roll call. \
                     Use the same labels on the workbench. Mark arrivals and \
                     record the names of the people who take the backups.
+
+                    Choose Awaiting approval to find verified whole cards that \
+                    still need QC or editorial sign-off. Only issues lists problems \
+                    with rolls and archive copies. Export CSV includes only the \
+                    rolls shown, with their notes, locations and handoffs.
 
                     Keep the card and backup drives connected while recording \
                     QC or editorial approval. Each reviewer can sign off \
@@ -164,6 +175,11 @@ struct HelpGuideView: View {
                     Clips searches local receipts across all shoot days. \
                     Choose a mounted copy for playback. Flag a take and save \
                     your notes, or check a clip or roll against its receipt.
+
+                    Unsaved clip and roll notes stay in place while you switch \
+                    rows. Use Save Notes or Save Details before quitting. If \
+                    someone changed the notes elsewhere, compare both versions \
+                    before replacing the saved text.
 
                     Technical QC scans supported audio and video for decode \
                     errors, timing gaps and changes in format or frame rate. \
@@ -202,25 +218,72 @@ struct HelpGuideView: View {
                     Verify and repair finds ASC MHL rolls in a project folder \
                     or mounted drive. To restore missing or damaged files, \
                     select a roll and choose Repair from Another Copy. \
-                    Dumptruck reads only the replacement files from that copy \
-                    and checks each one against the recorded originals. \
-                    Displaced files stay in a recovery folder outside the \
-                    outermost roll. Leave room for the new files and check the \
-                    entire roll after any interruption.
+                    \(AuditRow.repairAdvice)
+
+                    Leave room for the new files. On exFAT or FAT, keep the \
+                    damaged roll and make a fresh copy in another folder.
+                    """)
+
+                    section("Run commands from Terminal", """
+                    Keep Dumptruck open. If you installed it in Applications, \
+                    paste this command into Terminal to list the commands in \
+                    your copy of the app.
+
+                    /Applications/Dumptruck.app/Contents/Resources/bin/dumptruck-ctl --help
+
+                    Use capabilities --json to check the running app. Start \
+                    with a read-only command like rolls --pending-approvals \
+                    or clips --project "My film". Each command follows the \
+                    same rules as the window.
+
+                    Card labels can repeat. Follow each job by the ID in jobs \
+                    from start --json. The wait command reports the transfer \
+                    result. Check the current verdict before returning a card.
                     """)
 
                     section("Secondary backups", """
                     In Shoot Day > Backup queue, choose an archive folder on \
-                    another drive or a mounted share. New verified rolls wait \
-                    for the saved drives and an idle queue. Leave Dumptruck \
-                    open. A secondary copy does not release the card. Turn \
-                    off automatic backups to stop adding jobs. Cancel existing \
-                    requests individually.
+                    another drive or a mounted share. Leave Dumptruck open. \
+                    Newly verified rolls queue automatically. Each backup \
+                    checks the original receipt and verifies the new copy. \
+                    It never clears a card.
+
+                    To back up an earlier roll, choose Earlier roll. From \
+                    shows the copy Auto recommends. Auto prefers a separate \
+                    volume and an SSD. When it can compare read speeds, it \
+                    uses a faster copy if the difference exceeds 10%. To \
+                    choose a copy yourself, pick its folder in From, then \
+                    click Queue Backup. Retry waits for the same folders.
+
+                    For new transfers, Dumptruck offers only copies fully \
+                    checked during the original run. Choose an archive \
+                    folder outside every verified roll.
+
+                    A camera card never waits for an archive backup, even on \
+                    the same drive. An archive can start beside a card when \
+                    they use known separate local drives. If they share a \
+                    drive, use a network share, read a selection of files or \
+                    use an unidentified drive, the archive waits.
+
+                    Choose One transfer at a time to run jobs in order. \
+                    Turn off automatic backups to stop adding jobs. \
+                    Cancel existing requests individually.
 
                     At wrap, check Archives left in Roll call. It counts \
                     archive copies that are waiting, copying or failed. The \
                     CSV lists them too. If you no longer need a failed copy, \
                     cancel it to remove it from the count.
+                    """)
+
+                    section("Follow jobs from an agent", """
+                    Choose Help > Show Agent Command in Finder and give \
+                    your agent the path to dumptruck-ctl. Keep Dumptruck \
+                    open and start with status.
+
+                    Use events --follow to track every job. Save the cursor \
+                    after processing each complete line. If the feed returns \
+                    a reset, replace your saved list with the jobs in that \
+                    line. Check the current verdict before returning a card.
                     """)
 
                     section("Ejecting drives and cards", """
@@ -297,10 +360,9 @@ struct HelpGuideView: View {
                     and C4 to the receipt alongside xxHash64. Adjust individual \
                     settings to switch to Custom.
 
-                    Queueing. "Off" runs every transfer at the same time. "One \
-                    at a time" makes later cards wait their turn, which keeps a \
-                    spinning backup drive from thrashing between two write \
-                    streams. SSDs are usually fine either way.
+                    Queueing. Off lets cards run together. One transfer at a \
+                    time makes later cards and backups wait their turn. \
+                    Use it when multiple writes slow down a hard drive.
 
                     Full reads back each new copy and compares it with the \
                     source. Fast checks sizes only and skips the checksum \
@@ -443,6 +505,13 @@ struct HelpMenuCommand: View {
     var body: some View {
         Button("Dumptruck Help") { openWindow(id: "help") }
             .keyboardShortcut("?", modifiers: [.command])
+        let command = AppControl.bundledCommand()
+        Button("Show Agent Command in Finder") {
+            guard let command else { return }
+            NSWorkspace.shared.activateFileViewerSelecting([command])
+        }
+        .disabled(command == nil)
+        .help(command?.path ?? "The command ships in the packaged app. In a checkout, use python3 dumptruck/ctl.py.")
         Divider()
         // The notices live inside the bundle, where nobody browses; this
         // opens Finder there. A dev build has no legal folder, so the item

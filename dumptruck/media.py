@@ -25,6 +25,12 @@ MEDIA_EXTS = {
     ".ari", ".arx", ".arri", ".crm", ".nev", ".krw", ".insv", ".insp",
     ".wav", ".bwf", ".aif", ".aiff", ".mp3", ".m4a", ".flac",
 }
+
+
+def is_empty_clip(path, size):
+    return size == 0 and os.path.splitext(path)[1].lower() in MEDIA_EXTS
+
+
 VIDEO_THUMB_POSITIONS = (0.02, 0.5, 0.98)  # slate mode swaps the first for 0.0
 BRAW_PROBE = os.path.abspath(os.path.join(
     os.path.dirname(__file__), os.pardir, "tools", "braw-probe"))

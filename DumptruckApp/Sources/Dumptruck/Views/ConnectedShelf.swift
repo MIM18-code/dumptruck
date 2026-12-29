@@ -34,21 +34,24 @@ struct ConnectedShelf: View {
     private var entries: [ShelfEntry] {
         // A path a running transfer reads or writes is offered in neither
         // role, the same overlap assignmentBlockedReason refuses, so the
-        // shelf never shows a button that can only be refused.
+        // shelf never shows a button that can only be refused. A drive an
+        // archive is using can still take a card.
         // Snapshots, not the computed lists: candidate computation resolves
         // symlinks and must stay off the render path (codex review F5). The
         // running-job filter below is pure string work.
         let runningJobs = model.jobs.filter { $0.isRunning }
-        func usedByRunningJob(_ c: Endpoint) -> Bool {
+        func usedByRunningJob(_ c: Endpoint, as role: EndpointRole) -> Bool {
             runningJobs.contains { job in
+                let besideArchive = role == .destination && job.launchPlanSnapshot?.shoot?.parentRun != nil
                 // Lexical only: this runs from body (codex verify F2).
-                ([job.sourcePath] + job.destinations).contains {
-                    pathIsAtOrInsideLexically($0, root: c.path) || pathIsAtOrInsideLexically(c.path, root: $0)
+                return ([job.sourcePath] + job.destinations).contains {
+                    (!besideArchive && pathIsAtOrInsideLexically($0, root: c.path))
+                        || pathIsAtOrInsideLexically(c.path, root: $0)
                 }
             }
         }
-        let sourceEligible = model.sourceCandidatesSnapshot.filter { !usedByRunningJob($0) }
-        let destEligible = model.destinationCandidatesSnapshot.filter { !usedByRunningJob($0) }
+        let sourceEligible = model.sourceCandidatesSnapshot.filter { !usedByRunningJob($0, as: .source) }
+        let destEligible = model.destinationCandidatesSnapshot.filter { !usedByRunningJob($0, as: .destination) }
         let srcPaths = Set(sourceEligible.map(\.path))
         let dstPaths = Set(destEligible.map(\.path))
         var seen = Set<String>()

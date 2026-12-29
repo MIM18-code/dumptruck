@@ -31,6 +31,7 @@ extension AppControl {
         },
         "queue": { $0.queue($1, $2) },
         "eject-dumped": { control, model, _ in await control.ejectDumped(model) },
+        "events": { _, model, request in model.jobEvents.read(model, after: request["after"]) },
         "history": { $0.history($1, $2) },
         "wrap-report": { await $0.wrapReport($1, $2) },
         "recovery-check": { control, model, _ in
@@ -339,7 +340,7 @@ extension AppControl {
                 defaults.set(names.sorted().joined(separator: ","), forKey: Pref.extraHashes)
                 return nil
             }),
-            toggle("auto-eject", Pref.autoEjectWhenSafe, false, "Eject the card when it is SAFE TO CLEAR"),
+            toggle("auto-eject", Pref.autoEjectWhenSafe, false, "Eject the card when it is SAFE TO CLEAR and has no empty clips"),
             Setting(name: "project", about: "Project name", values: "text, or none", get: {
                 defaults.string(forKey: Pref.projectName) ?? ""
             }, set: { value in

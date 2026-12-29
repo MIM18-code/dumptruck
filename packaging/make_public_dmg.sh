@@ -33,7 +33,8 @@ DumptruckApp/make_app.sh
 BUILT_VERSION="$(defaults read "$REPO/DumptruckApp/build/Dumptruck.app/Contents/Info.plist" CFBundleShortVersionString)"
 [ "$BUILT_VERSION" = "$VERSION" ] \
     || { echo "app bundle says $BUILT_VERSION but the engine is $VERSION" >&2; exit 1; }
-STAGE="$(mktemp -d -t dumptruck-candidate)"
+# On macOS, mktemp -t ignores an external TMPDIR. Stage the whole app on the requested volume.
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/dumptruck-candidate.XXXXXXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 APP="$STAGE/Dumptruck.app"
 cp -R DumptruckApp/build/Dumptruck.app "$APP"
@@ -42,6 +43,8 @@ cp -R "$RUNTIME" "$ENGINE"
 # The manifest describes pre-signing inputs, not final code-signed bytes.
 mv "$ENGINE/MANIFEST.json" "$ENGINE/legal/BUILD_INPUT_MANIFEST.json"
 python3 packaging/make_source_release.py --stage-engine "$ENGINE/dumptruck"
+mkdir -p "$APP/Contents/Resources/bin"
+install -m 755 packaging/dumptruck-ctl "$APP/Contents/Resources/bin/dumptruck-ctl"
 cp DumptruckApp/.build/release/prores-check "$ENGINE/.venv/bin/prores-check"
 # The ARRI runtime joins the public candidate only after ARRI approves the
 # Licensed Product (Partner Program agreement, section 3.3). Before that,

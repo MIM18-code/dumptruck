@@ -282,17 +282,38 @@ def _record_locked(source_root, label, card_info, result, known_id, vol,
         card_root = os.path.join(dest, label)
         if card_root not in rec["destinations"]:
             rec["destinations"].append(card_root)
+    rec["last_offload"] = _offload_summary(result, now)
+    db.pop("recovered_from", None)  # the first job after a reset has shown the notice
+    _save(db)
+    return rec
+
+
+def _offload_summary(result, now):
     copied = [f for f in result.files if f.outcome() in ("verified", "size-only")]
-    rec["last_offload"] = {
+    return {
         "when": now,
         "files_total": len(result.files),
         "files_copied": len(copied),
         "bytes_copied": sum(f.size for f in copied),
         "fully_verified": result.fully_verified,
     }
-    db.pop("recovered_from", None)  # the first job after a reset has shown the notice
-    _save(db)
-    return rec
+
+
+def revise_failed_offload(dataset, result):
+    """Withdraw an earlier success without changing a newer mount or counting a second visit."""
+    previous = dataset["last_offload"]
+    if result.ok:
+        return
+    revised = _offload_summary(result, previous["when"])
+    if previous == revised:
+        return
+    with _registry_lock():
+        db = _load()
+        for row in db["datasets"]:
+            if row["id"] == dataset["id"] and row.get("last_offload") == previous:
+                row["last_offload"] = revised
+                _save(db)
+                return
 
 
 def all_datasets():

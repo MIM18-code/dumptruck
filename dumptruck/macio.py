@@ -77,7 +77,8 @@ class WriteWatch:
     so the transfer can finish, but never certify an unobserved interval.
     """
     SOURCE = "A file on the card changed during the check. Keep the card and offload again."
-    COPY = "A backup file changed during the check. Keep the card and verify the copies again."
+    COPY = ("A backup file changed during the check. No copies on that volume count. "
+            "Keep the card and verify the copies again.")
     UNAVAILABLE = ("Dumptruck could not watch every file for changes. Keep the card. "
                    "Write-protect the card or use APFS backup drives and try again.")
 
@@ -133,7 +134,9 @@ class WriteWatch:
                 self.close()
 
     def issue(self):
-        if self._queue is not None and not self._issue:
+        # A card edit or a first failed drive must not hide a later write
+        # on a different volume while media analysis or PDF generation runs.
+        if self._queue is not None and self._issue != self.UNAVAILABLE:
             try:
                 # One event per file bounds this loop even on a busy drive.
                 # A card edit must not mask damage to a backup (or vice versa).
@@ -190,6 +193,16 @@ def setup_dest_write_fd(fd) -> bool:
     return _set(fd, F_NOCACHE_EXT) or _set(fd, fcntl.F_NOCACHE)
 
 
+def write_all(fd, chunk):
+    """Write a block directly, including any remainder after a short write."""
+    remaining = memoryview(chunk)
+    while remaining:
+        written = os.write(fd, remaining)
+        if written <= 0:
+            raise OSError(28, "zero-length write (destination full?)")
+        remaining = remaining[written:]
+
+
 def setup_verify_fd(fd) -> bool:
     if not IS_MACOS:
         return False
@@ -239,6 +252,7 @@ def _drop_cached(fd, window=1 << 30):
     import ctypes
     import mmap
     import os
+    import time
 
     libc = _mapping_libc()
     MS_INVALIDATE = 2  # sys/mman.h
@@ -251,9 +265,17 @@ def _drop_cached(fd, window=1 << 30):
         if at == ctypes.c_void_p(-1).value:
             return False
         try:
-            if (libc.msync(at, length, MS_INVALIDATE) != 0
-                    or libc.mincore(at, length, resident) != 0
-                    or any(page & 1 for page in resident.raw)):
+            # A just-written block can still be resident after a successful
+            # invalidate. Give it one more try, then require the same proof.
+            for attempt in range(2):
+                if attempt:
+                    time.sleep(0.01)
+                if (libc.msync(at, length, MS_INVALIDATE) != 0
+                        or libc.mincore(at, length, resident) != 0):
+                    return False
+                if not any(page & 1 for page in resident.raw):
+                    break
+            else:
                 return False
         finally:
             libc.munmap(at, length)

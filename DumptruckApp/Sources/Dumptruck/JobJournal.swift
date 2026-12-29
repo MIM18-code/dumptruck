@@ -85,6 +85,8 @@ struct JobJournalRecord: Codable, Identifiable, Hashable {
     let receiptPath: String?
     let laneRoots: [String]
     let destinationSummary: [String: JournalDestinationSummary]
+    // Empty means no eligible source. Only older engines omitted the map.
+    let archiveSources: [String: ArchiveReading]?
     let startedDate: Date?
     let finishedDate: Date?
     /// True once this record was ever recovered from a live interruption —
@@ -109,6 +111,7 @@ struct JobJournalRecord: Codable, Identifiable, Hashable {
     /// unchanged and count their stored messages instead.
     let errorTotal: Int?
     let warningTotal: Int?
+    let emptyClipCount: Int?
 
     static let withdrawalPrefix = "current clearing permission withdrawn: "
 
@@ -190,6 +193,7 @@ struct JobJournalRecord: Codable, Identifiable, Hashable {
                                         warningTotal: job.warningCount)
         errorTotal = job.errorCount
         warningTotal = job.warningCount
+        emptyClipCount = job.emptyClipCount
         reportPath = job.reportPath
         reportFailed = job.reportFailed
         reportPaths = job.reportPaths.isEmpty ? nil : job.reportPaths
@@ -197,6 +201,7 @@ struct JobJournalRecord: Codable, Identifiable, Hashable {
         receiptPath = job.receiptPath
         laneRoots = job.laneRoots
         destinationSummary = job.destProgress.mapValues(JournalDestinationSummary.init)
+        archiveSources = job.archiveSources
         startedDate = job.startedDate
         finishedDate = job.finishedDate
         interrupted = (job.restoredInterrupted && job.unresolvedRecoveryPhase == nil) ? true : nil

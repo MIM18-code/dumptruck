@@ -30,6 +30,7 @@ extension AppControl {
                                          by: commandLineOperator()), "Saved the details of \(roll.label).") } },
         "project": { $0.project($1, $2) },
         "backups": { control, model, _ in control.ok("", ["backups": control.backups(model)]) },
+        "backup-sources": { $0.backupSources($1, $2) },
         "add-backup": { $0.addBackup($1, $2) },
         "retry-backup": { $0.changeBackup($1, $2, cancel: false) },
         "cancel-backup": { $0.changeBackup($1, $2, cancel: true) },
@@ -135,15 +136,22 @@ extension AppControl {
         guard let key = string(request, "roll")?.trimmingCharacters(in: .whitespacesAndNewlines) else {
             return .failure(Refusal(reason: "Name the roll: its label, or its id from `rolls`."))
         }
-        let all = model.shootBook.data.rolls
-        if key.count >= 8 {
-            let byID = all.filter { $0.id.uuidString.lowercased().hasPrefix(key.lowercased()) }
-            if byID.count == 1 { return .success(byID[0]) }
-        }
         let context: ShootContext
         switch self.context(model, request) {
         case .failure(let refusal): return .failure(refusal)
         case .success(let made): context = made
+        }
+        let all = model.shootBook.data.rolls
+        if key.count >= 8 {
+            let byID = all.filter { $0.id.uuidString.lowercased().hasPrefix(key.lowercased()) }
+            if byID.count == 1 {
+                let roll = byID[0]
+                guard (request["project"] == nil || roll.project == context.project),
+                      (request["day"] == nil || roll.day == context.day) else {
+                    return .failure(Refusal(reason: "This roll is outside the requested project or day."))
+                }
+                return .success(roll)
+            }
         }
         if let roll = all.first(where: { $0.matches(context, label: key) }) { return .success(roll) }
         let other = string(request, "day") != nil ? [] : all.filter {
@@ -166,9 +174,11 @@ extension AppControl {
             "approvals": roll.approvals.map(Self.approval), "notes": roll.notes, "releaseRecorded": roll.releaseRecorded,
         ]
         if let run = roll.runID { out["run"] = run.uuidString }
-        if let id = roll.jobID, let job = model.jobs.first(where: { $0.id == id }) {
+        if let id = roll.jobID, let job = model.jobs.first(where: { $0.id == id && $0.runID == roll.runID }) {
             out["job"] = id.uuidString
             if !job.pendingApprovals.isEmpty { out["pendingApprovals"] = job.pendingApprovals.map(\.rawValue) }
+        } else if !roll.pendingApprovals.isEmpty {
+            out["pendingApprovals"] = roll.pendingApprovals.map(\.rawValue)
         }
         let unfinished = book.unfinishedBackups(roll)
         if !unfinished.isEmpty { out["unfinishedBackups"] = unfinished.map { backup($0, model) } }
@@ -192,10 +202,12 @@ extension AppControl {
         case .failure(let refusal): return refused(refusal.reason)
         case .success(let made): context = made
         }
-        let rows = model.shootBook.data.rolls.filter {
+        let issues = flag(request, "issues"), pending = flag(request, "pendingApprovals")
+        guard !issues || !pending else { return refused("Choose either issues or pending approvals.") }
+        let matching = model.shootBook.data.rolls.filter {
             $0.project == context.project && (everyDay || $0.day == context.day)
-                && (!flag(request, "issues") || model.shootBook.isIssue($0))
         }
+        let rows = model.shootBook.filtered(matching, by: pending ? .approvals : issues ? .issues : .all)
         var extra: [String: Any] = ["project": context.project, "day": everyDay ? "all" : context.day,
                                     "rolls": rows.map { rollReply(model, $0) }]
         if let warning = model.shootBook.storageWarning { extra["note"] = warning }
@@ -318,6 +330,15 @@ extension AppControl {
         var out: [String: Any] = ["id": item.id.uuidString, "label": item.label, "project": item.context.project,
                                   "day": item.context.day, "state": item.state.rawValue, "folder": item.roll,
                                   "source": item.source.path, "message": item.message, "created": Self.iso(item.created)]
+        out["parentRun"] = item.context.parentRun?.uuidString
+        out["concurrent"] = item.concurrent
+        if let choice = item.sourceChoice {
+            out["sourceChoice"] = choice.method
+            out["sourceReason"] = choice.description
+            out["sourceMedium"] = choice.reading?.medium
+            out["sourceReadBps"] = choice.reading?.readBps
+        }
+        if item.state == .waiting { out["waitReason"] = model.backupWaitReason(item) }
         if let id = item.jobID, let job = model.jobs.first(where: { $0.id == id }) {
             out["job"] = id.uuidString
             out["progress"] = job.fraction
@@ -329,6 +350,30 @@ extension AppControl {
         model.shootBook.data.backups.map { backup($0, model) }
     }
 
+    private func backupSources(_ model: AppModel, _ request: [String: Any]) -> [String: Any] {
+        switch resolveRoll(model, request) {
+        case .failure(let refusal): return refused(refusal.reason)
+        case .success(let roll):
+            guard let target = model.shootBook.settings(roll.project).secondary else {
+                return refused("Choose an archive folder first (dumptruck-ctl project --archive FOLDER).")
+            }
+            guard let run = roll.runID, roll.hasCopy else { return refused("Choose a verified roll.") }
+            if let problem = model.backupParentProblem(run) { return refused(problem) }
+            let sources = model.backupSources(roll, to: target)
+            let choice = BackupSource.choose(sources, to: target)
+            let rows = sources.map { source -> [String: Any] in
+                var row: [String: Any] = ["path": source.location.path, "recommended": source == choice?.source]
+                row["medium"] = source.reading?.medium
+                row["readBps"] = source.reading?.readBps
+                row["detail"] = source.reading?.description
+                if source == choice?.source { row["reason"] = choice?.choice.description }
+                return row
+            }
+            return ok(rows.isEmpty ? model.unavailableBackupSource(roll, to: target) : "",
+                      ["backupSources": rows, "parentRun": run.uuidString, "destination": target.path])
+        }
+    }
+
     private func addBackup(_ model: AppModel, _ request: [String: Any]) -> [String: Any] {
         switch resolveRoll(model, request) {
         case .failure(let refusal): return refused(refusal.reason)
@@ -336,7 +381,9 @@ extension AppControl {
             guard let target = model.shootBook.settings(roll.project).secondary else {
                 return refused("Choose an archive folder first (dumptruck-ctl project --archive FOLDER).")
             }
-            if let reason = model.queueBackup(roll, to: target) { return refused(reason) }
+            let source = string(request, "from")
+            if request["from"] != nil && source == nil { return refused("Choose a verified source folder.") }
+            if let reason = model.queueBackup(roll, to: target, from: source) { return refused(reason) }
             return ok("Queued an archive copy of \(roll.label) to \(target.path).", ["backups": backups(model)])
         }
     }
@@ -376,7 +423,7 @@ extension AppControl {
 
     private func checkBackupConnections(_ model: AppModel) -> [String: Any] {
         model.refreshVolumes()
-        model.dispatchBackupIfIdle()
+        model.dispatchNextBackup()
         return ok("Checked the connected drives.", ["backups": backups(model)])
     }
 
@@ -401,21 +448,46 @@ extension AppControl {
         (try? JSONEncoder().encode(value)).flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? [String: Any]()
     }
 
-    private func clips(_ model: AppModel, _ request: [String: Any]) async -> [String: Any] {
-        var run: UUID?
-        if string(request, "roll") != nil {
+    /// Search the whole catalog by default. An explicit filter also applies to
+    /// a clip ID, even when the request doesn't name a roll.
+    private func clipScope(_ model: AppModel, _ request: [String: Any]) -> Result<[String], Refusal> {
+        var args: [String] = []
+        if request["roll"] != nil {
             switch resolveRoll(model, request) {
-            case .failure(let refusal): return refused(refusal.reason)
+            case .failure(let refusal): return .failure(refusal)
             case .success(let roll):
-                guard let id = roll.runID else { return refused("\(roll.label) has not been offloaded yet.") }
-                run = id
+                guard let id = roll.runID else {
+                    return .failure(Refusal(reason: "\(roll.label) has not been offloaded yet."))
+                }
+                args.append("--run=\(id.uuidString)")
             }
+        }
+        if request["project"] != nil {
+            guard let project = request["project"] as? String else {
+                return .failure(Refusal(reason: "Give the project name."))
+            }
+            args.append("--project=\(project)")
+        }
+        if request["day"] != nil {
+            guard let raw = string(request, "day"), let day = Self.day(raw) else {
+                return .failure(Refusal(reason: "Give the shoot day as YYYY-MM-DD or today."))
+            }
+            args.append("--day=\(day)")
+        }
+        return .success(args)
+    }
+
+    private func clips(_ model: AppModel, _ request: [String: Any]) async -> [String: Any] {
+        let scope: [String]
+        switch clipScope(model, request) {
+        case .failure(let refusal): return refused(refusal.reason)
+        case .success(let args): scope = args
         }
         let page = max(1, request["page"] as? Int ?? 1)
         guard page <= 100_000 else { return refused("There is no page \(page).") }
         let filter: ClipFilter = flag(request, "flagged") ? .flagged : flag(request, "issues") ? .issues : .all
         switch await catalog(model, ClipLibrary.searchArguments(query: request["query"] as? String ?? "", filter: filter,
-                                                                run: run, offset: (page - 1) * 60), as: ClipPage.self) {
+                                                                run: nil, offset: (page - 1) * 60) + scope, as: ClipPage.self) {
         case .failure(let refusal): return refused(refusal.reason)
         case .success(let found): return ok("", ["page": page, "clips": Self.json(found)])
         }
@@ -426,23 +498,15 @@ extension AppControl {
         guard let key = string(request, "clip") else {
             return .failure(Refusal(reason: "Name the clip: its id from `clips`, or its file name."))
         }
-        var run: UUID?
-        if string(request, "roll") != nil {
-            switch resolveRoll(model, request) {
-            case .failure(let refusal): return .failure(refusal)
-            case .success(let roll):
-                guard let id = roll.runID else {
-                    return .failure(Refusal(reason: "\(roll.label) has not been offloaded yet."))
-                }
-                run = id
-            }
+        let scope: [String]
+        switch clipScope(model, request) {
+        case .failure(let refusal): return .failure(refusal)
+        case .success(let args): scope = args
         }
         if let id = UUID(uuidString: key) {
-            let found = await catalog(model, ["show", id.uuidString.lowercased()], as: ClipDetails.self)
-            guard let run, case .success(let details) = found, UUID(uuidString: details.clip.run) != run else { return found }
-            return .failure(Refusal(reason: "\(details.clip.name) is not on \(string(request, "roll") ?? "that roll")."))
+            return await catalog(model, ["show", id.uuidString.lowercased()] + scope, as: ClipDetails.self)
         }
-        switch await catalog(model, ClipLibrary.searchArguments(query: key, filter: .all, run: run, offset: 0),
+        switch await catalog(model, ClipLibrary.searchArguments(query: key, filter: .all, run: nil, offset: 0) + scope,
                              as: ClipPage.self) {
         case .failure(let refusal): return .failure(refusal)
         case .success(let page):
@@ -455,7 +519,7 @@ extension AppControl {
                     : "\(named.count) clips are named \"\(key)\". Name one by id: "
                         + named.prefix(8).map { "\($0.id) (\($0.heading))" }.joined(separator: "; ")))
             }
-            return await catalog(model, ["show", named[0].id], as: ClipDetails.self)
+            return await catalog(model, ["show", named[0].id] + scope, as: ClipDetails.self)
         }
     }
 
@@ -474,7 +538,9 @@ extension AppControl {
         }
         let flag = request["flag"] as? Bool, notes = request["notes"] as? String
         guard flag != nil || notes != nil else { return refused("Give notes, a flag or both.") }
-        let arguments = ClipLibrary.noteArguments(details.clip.id, flag: flag, notes: notes)
+        let clip = details.clip
+        let arguments = ClipLibrary.noteArguments(clip.id, flag: flag, notes: notes)
+            + ["--run=\(clip.run)", "--project=\(clip.project)", "--day=\(clip.day)"]
         switch await catalog(model, arguments, as: ClipDetails.self) {
         case .failure(let refusal): return refused(refusal.reason)
         case .success(let saved):
@@ -592,9 +658,7 @@ extension AppControl {
         guard flag(request, "confirm") else {
             let count = row.summary.failedCount + row.summary.missingCount
             return refused("Restore \(count) \(count == 1 ? "file" : "files") in \(row.path) from \(donor)? "
-                + "Dumptruck checks each replacement file against the target’s original checksums. Other files "
-                + "on the backup are not checked. Replaced files are moved to a separate recovery folder. Stopping early can leave a "
-                + "partially repaired roll. Pass confirm (dumptruck-ctl repair … --confirm) to repair it.",
+                + AuditRow.repairAdvice + " Pass confirm (dumptruck-ctl repair … --confirm) to repair it.",
                 ["needs": "confirm"])
         }
         audit.run(model, repair: row, donor: donor)
@@ -651,8 +715,10 @@ extension AppControl {
             describe(audit.task, error: audit.task.error, result: audit.result, clean: audit.clean)
             if !audit.task.running {
                 out["rolls"] = audit.rows.map { row -> [String: Any] in
-                    ["path": row.path, "clean": row.summary.isClean, "matched": row.summary.passed,
-                     "issues": Array(row.details.prefix(50)), "canRepair": row.confirmation != nil]
+                    var info: [String: Any] = ["path": row.path, "clean": row.summary.isClean,
+                                              "matched": row.summary.passed, "canRepair": row.confirmation != nil]
+                    describeIssues(row, in: &info)
+                    return info
                 }
                 out["problems"] = audit.problems
             }
@@ -679,7 +745,7 @@ extension AppControl {
                     out["result"] = "\(check.status.label). \(summary.passed) matched, \(summary.issueCount) "
                         + (summary.issueCount == 1 ? "issue." : "issues.")
                     let row = AuditRow(path: "", summary: summary, confirmation: nil)
-                    out["issues"] = Array(row.details.prefix(50))
+                    describeIssues(row, in: &out)
                     out["reports"] = check.reportPaths + check.custodyPaths
                 }
             }
@@ -687,15 +753,29 @@ extension AppControl {
         return out
     }
 
+    private func describeIssues(_ row: AuditRow, in reply: inout [String: Any]) {
+        let details = row.details
+        reply["issues"] = Array(details.prefix(50))
+        reply["issueCount"] = row.summary.issueCount
+        reply["issuesTruncated"] = details.count > 50 || row.summary.issueCount > details.count
+    }
+
+    private func matchesCheck(_ request: [String: Any], _ state: [String: Any]) -> Bool {
+        if request["id"] == nil { return true }
+        guard let expected = string(request, "id") else { return false }
+        return state["id"] as? String == expected
+    }
+
     private func task(_ model: AppModel, _ request: [String: Any]) -> [String: Any] {
         guard let name = string(request, "name") else {
+            if request["id"] != nil { return refused("Give the check name with its ID.") }
             return ok("", ["tasks": Self.taskNames.map { taskState(model, $0) }])
         }
         guard Self.taskNames.contains(name) else {
             return refused("Unknown check \"\(name)\". Use \(Self.taskNames.joined(separator: ", ")).")
         }
         let state = taskState(model, name)
-        if let expected = string(request, "id"), state["id"] as? String != expected {
+        if !matchesCheck(request, state) {
             return refused("That check’s result is gone. Run it again.")
         }
         return ok("", ["task": state])
@@ -705,7 +785,11 @@ extension AppControl {
         guard let name = string(request, "name"), Self.taskNames.contains(name) else {
             return refused("Name the check to stop: \(Self.taskNames.joined(separator: ", ")).")
         }
-        guard taskState(model, name)["running"] as? Bool == true else { return refused("That check is not running.") }
+        let state = taskState(model, name)
+        guard matchesCheck(request, state) else {
+            return refused("That check’s result is gone. Nothing was stopped.")
+        }
+        guard state["running"] as? Bool == true else { return refused("That check is not running.") }
         switch name {
         case "clips": model.shootBook.library.qcTask.stop()
         case "drive": model.shootBook.audit.task.stop()

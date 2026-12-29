@@ -273,7 +273,8 @@ enum HistoryExport {
         return Job.Verdict.from(phase: phase,
                                 fullyVerified: record.fullyVerified,
                                 safeToWipe: record.safeToWipe,
-                                filesFailed: record.filesFailed)
+                                filesFailed: record.filesFailed,
+                                emptyClipCount: record.emptyClipCount ?? 0)
     }
 
     /// Same rule as Job.verifiedNeedsAttention, for a record on disk. A
@@ -281,7 +282,8 @@ enum HistoryExport {
     static func needsAttention(_ record: JobJournalRecord) -> Bool {
         if record.recordedWithdrawal?.ejected == false { return true }
         return verdict(for: record) == .verifiedKeepCard
-            && (!(record.custodyFailures ?? [:]).isEmpty
+            && ((record.emptyClipCount ?? 0) > 0
+                || !(record.custodyFailures ?? [:]).isEmpty
                 || !(record.laterVerification?.isClean ?? true)
                 || record.wipeBlockers.contains { !Job.isRoutineWipeBlocker($0) })
     }

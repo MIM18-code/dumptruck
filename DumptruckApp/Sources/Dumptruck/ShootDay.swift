@@ -101,6 +101,7 @@ struct DayRoll: Identifiable, Codable, Hashable {
     var scope: TransferScope?
     var sourcePath: String?
     var volumeIDs: [String: String]?
+    var archiveSources: [String: ArchiveReading]?
     var bytes: Int64 = 0
     var copies = 0
     var destinations: [String] = []
@@ -127,6 +128,13 @@ struct DayRoll: Identifiable, Codable, Hashable {
     }
     var copyFolders: [String] {
         destinations.map { ($0 as NSString).appendingPathComponent(label) }
+    }
+    /// Use the rules saved for this transfer, even after it leaves Job History.
+    var pendingApprovals: [ApprovalKind] {
+        guard wholeCardVerified, let rules, let runID else { return [] }
+        return rules.approvals.filter { kind in
+            !approvals.contains { $0.kind == kind && $0.runID == runID }
+        }
     }
     var approvalSummary: String {
         approvals.map { "\($0.kind.title) by \($0.reviewer) at \($0.timestamp.ISO8601Format())" }
@@ -179,12 +187,52 @@ struct BackupRequest: Identifiable, Codable, Hashable {
     var context: ShootContext
     var label: String
     var source: BackupLocation
+    var sourceChoice: BackupSource.Choice?
+    var concurrent: Bool?
     var destination: BackupLocation
     var scope: TransferScope?
     var jobID: UUID?
     var state: State = .waiting
     var message = ""
     var created = Date()
+}
+
+/// A roll's unit or a clip's flag can change independently of the notes.
+/// Keep unfinished edits in memory while browsing, never in the saved log.
+struct NoteDraft<Option: Equatable> {
+    var notes: String
+    var option: Option
+    private var savedNotes: String
+    private var savedOption: Option
+    private var notesChangedElsewhere = false
+    private var optionChangedElsewhere = false
+
+    init(_ notes: String, _ option: Option) {
+        self.notes = notes
+        self.option = option
+        savedNotes = notes
+        savedOption = option
+    }
+
+    var changed: Bool { notes != savedNotes || option != savedOption }
+
+    var conflict: Bool {
+        (notesChangedElsewhere && notes != savedNotes) || (optionChangedElsewhere && option != savedOption)
+    }
+
+    mutating func update(_ text: String, _ value: Option) {
+        // Adopt an external save only in a field the operator left alone.
+        if text != savedNotes {
+            if notes == savedNotes { notes = text }
+            notesChangedElsewhere = notes != text
+            savedNotes = text
+        }
+        if value != savedOption {
+            if option == savedOption { option = value }
+            optionChangedElsewhere = option != value
+            savedOption = value
+        }
+    }
 }
 
 /// A durable roll call and operator log, independent of the bounded list
@@ -211,6 +259,7 @@ final class ShootBook: ObservableObject {
     @Published var verifyPath: String?
     let audit = DriveAudit()
     let library = ClipLibrary()
+    var drafts: [UUID: NoteDraft<String>] = [:]
     let review = ReviewResume()
     struct Ledger: Codable {
         var version = 1
@@ -302,6 +351,16 @@ final class ShootBook: ObservableObject {
 
     func isIssue(_ roll: DayRoll) -> Bool { roll.needsAttention || !unfinishedBackups(roll).isEmpty }
 
+    enum RollFilter { case all, issues, approvals }
+
+    func filtered(_ rows: [DayRoll], by filter: RollFilter) -> [DayRoll] {
+        switch filter {
+        case .all: return rows
+        case .issues: return rows.filter(isIssue)
+        case .approvals: return rows.filter { !$0.pendingApprovals.isEmpty }
+        }
+    }
+
     @discardableResult
     func editRoll(_ id: UUID, _ change: (inout DayRoll) -> Void) -> Bool {
         save { book in
@@ -331,14 +390,18 @@ final class ShootBook: ObservableObject {
         if let previous, previous.runID != job.runID,
            previous.log.last.map({ $0.at > job.createdDate }) == true,
            previous.runID != nil, !job.isRunning { return true }
-        let released = job.safeToWipe && !job.safeWithdrawnByCopyChange && !job.hasCustodyFailure
+        let released = job.verdict == .safeToWipe && !job.safeWithdrawnByCopyChange && !job.hasCustodyFailure
         if let previous, previous.runID == job.runID, previous.approvals == job.approvals,
            previous.releaseRecorded == released,
+           job.archiveSources == nil || previous.archiveSources == job.archiveSources,
            previous.stage == stage || (previous.isDelivered && stage == .verified) { return true }
         var row = previous ?? DayRoll(project: context.project, day: context.day,
                                       department: "Unassigned", label: job.label)
         let retainDelivery = row.isDelivered && stage == .verified && row.runID == job.runID
         row.jobID = job.id
+        if row.runID != job.runID || job.archiveSources != nil {
+            row.archiveSources = job.archiveSources
+        }
         row.runID = job.runID
         row.sourcePath = job.sourcePath
         row.scope = job.transferScope
@@ -440,7 +503,7 @@ final class ShootBook: ObservableObject {
         let header = ["Project", "Shoot day", "Department", "Roll", "Status", "Scope", "Transfer ID",
                       "Independent drives", "Bytes", "Destinations", "Verified secondary backups",
                       "Unfinished archive copies",
-                      "Release rules", "Approvals", "Notes", "Log"]
+                      "Release rules", "Approvals", "Notes", "Log", "Pending approvals"]
         let archives = Dictionary(grouping: data.backups.filter { $0.state == .done },
                                   by: { $0.context.parentRun })
         let body = rows.map { row -> [String] in
@@ -452,7 +515,7 @@ final class ShootBook: ObservableObject {
             return [row.project, row.day, row.department, row.label, row.stage.rawValue, row.scope?.title ?? "",
                     row.runID?.uuidString ?? "", String(row.copies), String(row.bytes),
                     row.copyFolders.joined(separator: "\n"), copies, unfinished, row.rules?.summary ?? "",
-                    row.approvalSummary, row.notes, log]
+                    row.approvalSummary, row.notes, log, row.pendingApprovals.map(\.title).joined(separator: ", ")]
         }
         return "\u{feff}" + ([header] + body).map { fields in
             fields.map { HistoryExport.escapeCSVField($0, maxLength: 32000) }.joined(separator: ",")

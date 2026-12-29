@@ -13,6 +13,9 @@
 #   xcrun notarytool store-credentials dumptruck-notary \
 #       --apple-id <account> --team-id <TEAMID>
 # The password is typed at that prompt and never appears in these scripts.
+# An App Store Connect API key comes first when APPLE_API_KEY (a path),
+# APPLE_API_KEY_ID and APPLE_API_ISSUER are all set. It is a file, so it
+# works while the Mac's screen is locked. A keychain profile does not.
 
 RELEASE_SIGNING_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HELPER_ENTITLEMENTS="$RELEASE_SIGNING_DIR/entitlements/camera-helper.plist"
@@ -82,14 +85,22 @@ sign_if_no_vendor_signature() {
     fi
 }
 
-# Sets NOTARY_PROFILE to the first notarytool keychain profile that answers.
+# Sets NOTARY_LOGIN to the API key, or else to the first notarytool keychain
+# profile that answers, and NOTARY_PROFILE to a name for it.
 pick_notary_profile() {
     local candidate
+    if [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
+        NOTARY_PROFILE="App Store Connect API key"
+        NOTARY_LOGIN=(--key "$APPLE_API_KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
+        return 0
+    fi
     NOTARY_PROFILE="${DUMPTRUCK_NOTARY_PROFILE:-}"
+    NOTARY_LOGIN=(--keychain-profile "$NOTARY_PROFILE")
     [ -z "$NOTARY_PROFILE" ] || return 0
     for candidate in dumptruck-notary backlot-notary; do
         if xcrun notarytool history --keychain-profile "$candidate" >/dev/null 2>&1; then
             NOTARY_PROFILE="$candidate"
+            NOTARY_LOGIN=(--keychain-profile "$candidate")
             return 0
         fi
     done
@@ -101,13 +112,13 @@ pick_notary_profile() {
 # unless the answer is Accepted.
 notary_submit() {
     local file="$1" result status submission
-    result="$(xcrun notarytool submit "$file" --keychain-profile "$NOTARY_PROFILE" --wait --output-format json)" \
-        || { echo "notarytool submit failed; check the '$NOTARY_PROFILE' keychain profile" >&2; return 1; }
+    result="$(xcrun notarytool submit "$file" "${NOTARY_LOGIN[@]}" --wait --output-format json)" \
+        || { echo "notarytool submit failed; check the login ($NOTARY_PROFILE)" >&2; return 1; }
     status="$(/usr/bin/plutil -extract status raw -o - - <<< "$result")"
     submission="$(/usr/bin/plutil -extract id raw -o - - <<< "$result")"
     if [ "$status" != "Accepted" ]; then
         echo "Notarization $status (submission $submission). Apple's log:" >&2
-        xcrun notarytool log "$submission" --keychain-profile "$NOTARY_PROFILE" >&2 || true
+        xcrun notarytool log "$submission" "${NOTARY_LOGIN[@]}" >&2 || true
         return 1
     fi
     printf '%s\n' "$submission"
@@ -133,7 +144,7 @@ notarize_app() {
     pick_notary_profile || return 1
     archive="$(mktemp -d -t dumptruck-notary)/Dumptruck.zip"
     /usr/bin/ditto -c -k --keepParent "$app" "$archive"
-    echo "== notarizing the app with profile $NOTARY_PROFILE (usually a few minutes)"
+    echo "== notarizing the app with $NOTARY_PROFILE (usually a few minutes)"
     submission="$(notary_submit "$archive")" || { rm -rf "$(dirname "$archive")"; return 1; }
     rm -rf "$(dirname "$archive")"
     xcrun stapler staple "$app"
@@ -159,7 +170,7 @@ notarize_dmg() {
         return 0
     fi
     pick_notary_profile || return 1
-    echo "== notarizing the DMG with profile $NOTARY_PROFILE (usually a few minutes)"
+    echo "== notarizing the DMG with $NOTARY_PROFILE (usually a few minutes)"
     submission="$(notary_submit "$dmg")" || return 1
     xcrun stapler staple "$dmg"
     xcrun stapler validate "$dmg"

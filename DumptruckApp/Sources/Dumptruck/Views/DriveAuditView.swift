@@ -8,6 +8,12 @@ struct AuditRow: Identifiable {
     var repairUnavailable: String?
     var id: String { path }
 
+    static let repairAdvice = """
+        Dumptruck checks each replacement against the original checksums and moves displaced files to a recovery folder. \
+        If it can’t read the backup record or a replacement fails, it may check that whole backup roll and withdraw clearance. \
+        If you stop early, check the whole roll before using it.
+        """
+
     var details: [String] {
         let groups = [("Checksum mismatch", summary.failedCount, summary.failed),
                       ("Missing", summary.missingCount, summary.missing),
@@ -234,7 +240,7 @@ struct DriveAuditView: View {
             let count = row.summary.failedCount + row.summary.missingCount
             return Alert(
                 title: Text("Restore \(count) \(count == 1 ? "file" : "files")?"),
-                message: Text("Target\n\(row.path)\n\nSource\n\(donor ?? "")\n\nDumptruck checks each replacement file against the target’s original checksums. Other files on the backup are not checked. Replaced files are moved to a separate recovery folder. Stopping early can leave a partially repaired roll."),
+                message: Text("Target\n\(row.path)\n\nSource\n\(donor ?? "")\n\n\(AuditRow.repairAdvice)"),
                 primaryButton: .default(Text("Verify and Repair")) { audit.run(model, repair: row, donor: donor) },
                 secondaryButton: .cancel())
         }

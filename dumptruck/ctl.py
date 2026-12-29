@@ -1,7 +1,9 @@
 """dumptruck-ctl: drive the running Dumptruck app from a shell or an agent.
 
   Offload
+    capabilities                              commands and options the running app understands
     status [--all]                            volumes, bench, jobs, eject answers
+    events [--after CURSOR] [--follow]        job changes, one JSON object per line
     stage SOURCE... [--label NAME] | stage-files FILE... [--add] | label NAME | reread | unstage
     add-dest PATH... | add-folder FOLDER | remove-dest PATH | clear-dests | last-dests
     mirror FOLDER | clear-mirror              /Volumes/X9/Raws, X9/Raws, or a folder in the staged drive
@@ -10,7 +12,7 @@
     start [--wait SECONDS] [--verify fast|full] | continue      --wait is for the card read, not the copy
   Jobs
     job JOB [--messages] | messages JOB --out FILE [--overwrite]
-    wait JOB [--timeout SECONDS] [--accept-copied]
+    wait JOB [--timeout SECONDS] [--accept-copied] [--events]
     pause JOB|--all | resume JOB|--all | stop JOB --confirm | retry JOB [--settings current|saved]
     queue [list | hold | release | earlier JOB | later JOB | remove JOB]
     eject-check VOLUME | eject VOLUME [--confirm | --force] | eject-dumped
@@ -20,16 +22,16 @@
   Shoot Day
     project [--name N] [--day DATE|today] [--copies 2|3] [--qc on|off] [--editorial on|off]
             [--fps RATE|clip] [--archive FOLDER|off]
-    rolls [--day DATE|all] [--issues] [--csv FILE] | roll ROLL
+    rolls [--day DATE|all] [--issues | --pending-approvals] [--csv FILE] | roll ROLL
     expect ROLL... [--unit UNIT] | unexpect ROLL | received ROLL
     handoff ROLL --to NAME | card-return ROLL --to NAME | roll-note ROLL [--unit U] [--notes TEXT]
-    backup [list | add ROLL | retry BACKUP | cancel BACKUP --confirm | check]
+    backup [list | sources ROLL | add ROLL [--from FOLDER] | retry BACKUP | cancel BACKUP --confirm | check]
   Clips and checks
-    clips [QUERY] [--roll ROLL] [--flagged | --issues] [--page N] | clip CLIP
+    clips [QUERY] [--roll ROLL] [--project NAME] [--day DATE] [--flagged | --issues] [--page N] | clip CLIP
     clip-note CLIP [--notes TEXT] [--flag on|off]
     check-clip CLIP | check-roll ROLL [--quick] [--copy FOLDER] | reread-clip CLIP | reread-roll ROLL
     check-drive FOLDER | repair ROLL_FOLDER --from FOLDER --confirm | verify-copy FOLDER
-    task [NAME] | stop-task NAME              clips, drive, review or verify
+    task [NAME] [--id ID] | stop-task NAME [--id ID]     clips, drive, review or verify
   Records and app
     history [--search TEXT] [--status S] [--when W] [--from DATE] [--to DATE] [--csv FILE]
     wrap-report JOB... --out FOLDER
@@ -43,6 +45,8 @@ so jobs started here show in the window, Job History and the verdicts, and
 a refusal prints the reason the window would show. JOB is a job id (or its
 first 8+ characters) or a card label. ROLL is a roll id or label; --day and
 --project pick another day or project. CLIP is a clip id or a file name.
+Clip commands search all days and projects unless you limit them with
+--project, --day or --roll. These limits also apply to an exact id.
 
 approve signs for the person named with --by. An agent may run it only after
 that person has said they approve that card. The log records that the
@@ -68,11 +72,13 @@ so any python3 runs it.
 
 import argparse
 import json
+import math
 import os
 import socket
 import struct
 import sys
 import time
+from threading import TIMEOUT_MAX
 
 EXIT_OK, EXIT_REFUSED, EXIT_USAGE, EXIT_UNREACHABLE, EXIT_TIMEOUT, EXIT_COPIED = 0, 1, 2, 3, 4, 5
 EXIT_INTERRUPTED = 130
@@ -107,8 +113,16 @@ def request(path, payload, timeout=90.0):
     """Send one request, return the reply as a dict."""
     data = (json.dumps(payload) + "\n").encode("utf-8")
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(timeout)
+    deadline = time.monotonic() + timeout
+
+    def set_remaining():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout()
+        sock.settimeout(remaining)
+
     try:
+        set_remaining()
         try:
             sock.connect(path)
         except socket.timeout:
@@ -132,9 +146,11 @@ def request(path, payload, timeout=90.0):
                 f"Something run by another user (uid {owner}) answers on {path}, not your Dumptruck. "
                 "Move the socket to a folder only you can write to (unset DUMPTRUCK_CONTROL_SOCKET "
                 "to use the default).")
+        set_remaining()
         sock.sendall(data)
         chunks = []
         while True:
+            set_remaining()
             chunk = sock.recv(65536)
             if not chunk:
                 break
@@ -219,6 +235,8 @@ def job_line(job):
             elif (job.get("verdict") in ("verified", "verified_attention", "unverified")
                     and "KEEP CARD" not in line):
                 line += "  Keep the card."
+    if job.get("mediaWarning"):
+        line += "  " + job["mediaWarning"]
     if job.get("verifyMode") == "fast":
         line += "  [fast: size check only]"
     lanes = job.get("perDestination") or []
@@ -303,6 +321,13 @@ def print_project(project):
 def print_backups(items):
     for item in items:
         print(f"{item['label']}  [{item['id'][:8]}]  {item['day']}  {item['state']}  {item['folder']}")
+        if item.get("source"):
+            reason = f" ({item['sourceReason']})" if item.get("sourceReason") else ""
+            print(f"      From {item['source']}{reason}")
+        if item.get("concurrent"):
+            print("      Started alongside another transfer on separate drives.")
+        if item.get("waitReason"):
+            print(f"      {item['waitReason']}")
         if item.get("message") and item["message"] != item["folder"]:
             print(f"      {item['message']}")
     if not items:
@@ -345,6 +370,8 @@ def print_clip(details):
 def print_task(task):
     if task.get("running"):
         print(f"{task['name']}: running  {task.get('detail', '')}".rstrip())
+        if task.get("id"):
+            print(f"  dumptruck-ctl task {task['name']} --id {task['id']}")
         return
     if not task.get("id"):
         print(f"{task['name']}: not run")
@@ -355,10 +382,14 @@ def print_task(task):
         print(f"  {'ok ' if roll['clean'] else 'BAD'} {roll['path']}  {roll['matched']} matched")
         for issue in roll["issues"]:
             print(f"      {issue}")
+        if roll.get("issuesTruncated"):
+            print(f"      Showing part of the list. {roll['issueCount']} issues in all.")
         if roll["canRepair"] and not roll["clean"]:
             print("      dumptruck-ctl repair can restore it from another copy")
     for line in task.get("problems", []) + task.get("issues", []):
         print(f"  {line}")
+    if task.get("issuesTruncated"):
+        print(f"  Showing part of the list. {task['issueCount']} issues in all.")
     if task.get("recoveryFolder"):
         print(f"  replaced files: {task['recoveryFolder']}")
     for path in task.get("reports", []):
@@ -377,6 +408,10 @@ def print_update(update):
 
 def print_details(reply):
     """Whatever a reply carries besides its message."""
+    if "commands" in reply:
+        print(f"Protocol {reply['protocol']}")
+        print("App commands: " + ", ".join(reply["commands"]))
+        print("Features: " + ", ".join(reply["features"]))
     if reply.get("batch"):
         print_batch(reply["batch"])
     for roll in reply.get("rolls", []):
@@ -387,6 +422,10 @@ def print_details(reply):
         print_project(reply["project"])
     if "backups" in reply:
         print_backups(reply["backups"])
+    for source in reply.get("backupSources", []):
+        prefix = "Recommended" if source["recommended"] else "Available"
+        detail = source.get("reason") or source.get("detail")
+        print(f"{prefix}  {source['path']}" + (f"  ({detail})" if detail else ""))
     if reply.get("clips"):
         print_clips(reply["clips"], reply.get("page", 1))
     if reply.get("clip"):
@@ -531,8 +570,14 @@ def build_parser():
         p.add_argument("job", help="job id or card label")
 
     # Offload
+    command("capabilities", "list the running app's commands and features", lambda a: {"command": "capabilities"})
     p = command("status", "volumes, bench, jobs, eject answers", lambda a: {"command": "status"})
     p.add_argument("--all", action="store_true", help="list every job, not the last 10")
+    p = command("events", "read queue and job changes as JSON lines. Never use progress to clear a card.",
+                lambda a: dict({"command": "events"}, **_given(a, after="after")))
+    p.add_argument("--after", metavar="CURSOR", help="resume after the last complete line you processed")
+    p.add_argument("--follow", action="store_true", help="keep reading, including after a disconnect")
+
     def places(values):
         """One path is staged alone; several together, like a selection on the shelf."""
         found = [path_arg(v) for v in values]
@@ -621,6 +666,8 @@ def build_parser():
     p.add_argument("--timeout", dest="wait_timeout", type=float, default=0.0,
                    help="give up after SECONDS (default: never)")
     p.add_argument("--interval", type=float, default=2.0)
+    p.add_argument("--events", action="store_true",
+                   help="stream a JSON line for each progress update and one final result with exitCode")
     p.add_argument("--accept-copied", action="store_true",
                    help="exit 0 on a clean COPIED · NOT VERIFIED (Fast mode) too")
     for name in ("pause", "resume"):
@@ -703,11 +750,13 @@ def build_parser():
     p.add_argument("--fps", help="expected frame rate, or clip for each clip's own rate")
     p.add_argument("--archive", metavar="FOLDER|off", help="folder for automatic archive copies")
     p = command("rolls", "the roll call", lambda a: dict(
-        {"command": "rolls", "issues": a.issues, "overwrite": a.overwrite}, **_given(a, day="day", project="project"),
+        {"command": "rolls", "issues": a.issues, "pendingApprovals": a.pending_approvals, "overwrite": a.overwrite}, **_given(a, day="day", project="project"),
         **({"csv": file_arg(a.csv)} if a.csv else {})))
     p.add_argument("--day", help="YYYY-MM-DD, today or all (default: the active shoot day)")
     p.add_argument("--project", help="project name (default: the active project)")
-    p.add_argument("--issues", action="store_true", help="only rolls that need attention")
+    filters = p.add_mutually_exclusive_group()
+    filters.add_argument("--issues", action="store_true", help="only rolls that need attention")
+    filters.add_argument("--pending-approvals", action="store_true", help="verified whole cards that still need sign-off")
     p.add_argument("--csv", metavar="FILE", help="save the list as CSV")
     p.add_argument("--overwrite", action="store_true", help="replace the CSV file")
     roll(command("roll", "one roll and its log", lambda a: dict({"command": "roll"}, **about(a))))
@@ -733,8 +782,18 @@ def build_parser():
     p.add_argument("--notes")
     backup = group("backup", "archive copies", {"command": "backups"})
     command("list", "queued and finished archive copies", lambda a: {"command": "backups"}, backup)
-    roll(command("add", "queue an archive copy of a verified roll",
-                 lambda a: dict({"command": "add-backup"}, **about(a)), backup))
+    roll(command("sources", "show connected verified sources for an archive copy",
+                 lambda a: dict({"command": "backup-sources"}, **about(a)), backup))
+    def add_backup(a):
+        payload = {"command": "add-backup", **about(a)}
+        if a.source is not None:
+            payload["from"] = file_arg(a.source)
+        return payload
+
+    p = command("add", "queue an archive copy of a verified roll", add_backup, backup)
+    roll(p)
+    p.add_argument("--from", dest="source", metavar="FOLDER",
+                   help="use this exact roll folder from backup sources instead of the recommended copy")
     p = command("retry", "queue a failed or cancelled archive copy again",
                 lambda a: {"command": "retry-backup", "backup": a.backup}, backup)
     p.add_argument("backup", help="archive copy id or roll label")
@@ -798,10 +857,10 @@ def build_parser():
               lambda a: {"command": "verify-copy", "path": path_arg(a.path)})
     p.add_argument("path", metavar="FOLDER")
     tasks = ["clips", "drive", "review", "verify"]
-    p = command("task", "the running or last checks", lambda a: dict({"command": "task"}, **_given(a, name="name")))
-    p.add_argument("name", nargs="?", choices=tasks)
-    p = command("stop-task", "stop a check", lambda a: {"command": "stop-task", "name": a.name})
-    p.add_argument("name", choices=tasks)
+    for name, help_text in (("task", "show running or last checks"), ("stop-task", "stop a check")):
+        p = command(name, help_text, lambda a: dict({"command": a.cmd}, **_given(a, name="name", id="id")))
+        p.add_argument("name", nargs="?" if name == "task" else None, choices=tasks)
+        p.add_argument("--id", help="only this run (task.id from --no-wait --json)")
 
     # Records and app
     p = command("history", "search job history", lambda a: dict(
@@ -892,7 +951,7 @@ def run_check(args, path, reply):
                 print(line, flush=True)
                 last = line
     except KeyboardInterrupt:
-        print(f"\nThe check is still running. Stop it with dumptruck-ctl stop-task {task['name']}.", file=sys.stderr)
+        print(f"\nThe check is still running. Stop it with dumptruck-ctl stop-task {task['name']} --id {task['id']}", file=sys.stderr)
         return EXIT_INTERRUPTED
     if args.json:
         print(json.dumps(reply, indent=2, sort_keys=True))
@@ -909,51 +968,131 @@ def run_download(args, path, reply):
     return code if (reply.get("update") or {}).get("phase") == "ready" else EXIT_REFUSED
 
 
+def _progress(job):
+    # While a check is pending the job may still carry a previous verdict.
+    # Expose counts and activity, never a provisional clearance.
+    return {key: job[key] for key in (
+        "id", "label", "phase", "activity", "running", "paused", "stopRequested",
+        "progress", "bytesTotal", "bytesDone", "filesTotal", "filesCopied",
+        "filesSkipped", "filesFailed", "clearanceChecking") if key in job}
+
+
+def _wait_result(args, code, **details):
+    if getattr(args, "events", False):
+        print(json.dumps({"event": "result", "exitCode": code, "ok": code == EXIT_OK, **details}),
+              flush=True)
+    return code
+
+
 def run_wait(args, path):
     deadline = time.monotonic() + args.wait_timeout if args.wait_timeout > 0 else None
     last = None
     # Resolve the label once: a retry shares its card label with the run it
     # replaces, and every later poll must read the same run.
-    first = request(path, {"command": "job", "job": args.job}, args.timeout)
-    if not first.get("ok"):
-        return report(args, first)
-    job_id = first["job"]["id"]
+    job_id, reply = args.job, None
+    state = "waiting for a reply"
     while True:
-        reply = request(path, {"command": "job", "job": job_id}, args.timeout)
+        budget = args.timeout if deadline is None else min(args.timeout, deadline - time.monotonic())
+        if budget <= 0:
+            break
+        try:
+            current = request(path, {"command": "job", "job": job_id}, budget)
+        except Unreachable as exc:
+            if deadline is not None and isinstance(exc.__cause__, socket.timeout) and time.monotonic() >= deadline:
+                break
+            raise
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        reply = current
         if not reply.get("ok"):
+            if args.events:
+                return _wait_result(args, EXIT_REFUSED, error=reply.get("error", "Job unavailable."))
             return report(args, reply)
         job = reply["job"]
+        job_id = job["id"]
         # A verified run is still being settled while the app rechecks its
         # copies: that check can withdraw clearance.
         checking = not job.get("running") and job.get("clearanceChecking")
         if not job.get("running") and not checking:
             if args.json:
                 print(json.dumps(reply, indent=2, sort_keys=True))
-            else:
+            elif not args.events:
                 print(job_line(job))
             if (job.get("verdict") in ("verified", "safe_to_clear")
                     and not job.get("needsAttention")
                     and not job.get("verdictWithdrawn")
                     # The card left the workbench before its copies were rechecked.
                     and not job.get("clearanceCheckAbandoned")):
-                return EXIT_OK
+                return _wait_result(args, EXIT_OK, job=job)
             if job.get("copiedClean"):
-                if not args.accept_copied and not args.json:
+                if not args.accept_copied and not args.json and not args.events:
                     print("copied, not verified (exit 5; --accept-copied counts this as done)",
                           file=sys.stderr)
-                return EXIT_OK if args.accept_copied else EXIT_COPIED
+                return _wait_result(args, EXIT_OK if args.accept_copied else EXIT_COPIED, job=job)
+            return _wait_result(args, EXIT_REFUSED, job=job)
+        if args.events:
+            progress = _progress(job)
+            if last != progress:
+                print(json.dumps({"event": "progress", "job": progress}), flush=True)
+                last = progress
+        elif not args.json:
+            line = f"{job['label']} Checking copies. Keep the card." if checking else job_line(job).split("\n")[0]
+            if line != last:
+                print(line, flush=True)
+                last = line
+        state = "checking copies" if checking else job["activity"]
+        pause = max(0.2, args.interval)
+        if deadline is not None:
+            pause = min(pause, max(0, deadline - time.monotonic()))
+        time.sleep(pause)
+
+    reason = f"{reply['job']['label']} is still {state}" if reply else state
+    message = f"Wait timed out. {reason}."
+    if args.json:
+        print(json.dumps({**(reply or {}), "ok": False, "error": message}, indent=2, sort_keys=True))
+    print(message, file=sys.stderr)
+    return _wait_result(args, EXIT_TIMEOUT, error=message, **({"job": last} if args.events and last else {}))
+
+
+def run_events(args, path):
+    payload = args.make(args)
+    disconnected = False
+    while True:
+        try:
+            reply = request(path, payload, args.timeout)
+        except Unreachable as exc:
+            if not args.follow or "after" not in payload:
+                raise
+            if not disconnected:
+                print(f"{exc} Retrying from the last cursor.", file=sys.stderr)
+            disconnected = True
+            time.sleep(1)
+            continue
+        disconnected = False
+        if not isinstance(reply, dict) or not isinstance(reply.get("ok"), bool):
+            raise Unreachable("Dumptruck did not return an events reply.")
+        if not reply["ok"]:
+            print(f"refused: {reply.get('error', 'events unavailable')}", file=sys.stderr)
             return EXIT_REFUSED
-        line = f"{job['label']} Checking copies. Keep the card." if checking else job_line(job).split("\n")[0]
-        if line != last and not args.json:
-            print(line, flush=True)
-            last = line
-        if deadline is not None and time.monotonic() >= deadline:
-            if args.json:
-                print(json.dumps(reply, indent=2, sort_keys=True))
-            state = "checking copies" if checking else job["activity"]
-            print(f"timed out; {job['label']} is still {state}", file=sys.stderr)
-            return EXIT_TIMEOUT
-        time.sleep(max(0.2, args.interval))
+        events = reply.get("events")
+        if not isinstance(events, list) or ("after" not in payload and not events):
+            raise Unreachable("Dumptruck did not return an events list.")
+        for event in events:
+            if not isinstance(event, dict) or not isinstance(event.get("cursor"), str) or not event["cursor"]:
+                raise Unreachable("Dumptruck returned an event without a cursor.")
+            try:
+                print(json.dumps(event, separators=(",", ":")), flush=True)
+            except BrokenPipeError:
+                # The consumer stopped reading (for example, head -n 1).
+                # Don't retry the socket or flush this partial line again at exit.
+                if sys.stdout is sys.__stdout__:
+                    with open(os.devnull, "wb") as sink:
+                        os.dup2(sink.fileno(), sys.stdout.fileno())
+                return EXIT_OK
+            payload["after"] = event["cursor"]
+        if not args.follow:
+            return EXIT_OK
+        time.sleep(1)
 
 
 def _empty(args):
@@ -978,14 +1117,26 @@ def main(argv=None):
         flag = {"donor": "from", "since": "from"}.get(empty, empty)
         given = argv if argv is not None else sys.argv[1:]
         parser.error(f"{'--' if any(str(v).split('=')[0] == '--' + flag for v in given) else ''}{flag} cannot be empty")
+    if args.cmd == "wait" and args.events and args.json:
+        parser.error("Choose --events for a stream or --json for a single reply.")
+    if args.cmd == "task" and args.id is not None and not args.name:
+        parser.error("--id needs the check name")
     if args.timeout is None:
         args.timeout = getattr(args, "reply", 90.0)
+    for attr, flag in (("timeout", "--timeout"), ("wait_timeout", "wait --timeout"),
+                       ("start_wait", "--wait"), ("interval", "--interval")):
+        value = getattr(args, attr, 0)
+        if not math.isfinite(value) or value < 0 or value > TIMEOUT_MAX or (attr == "timeout" and value == 0):
+            parser.error(f"{flag} needs a valid duration in seconds")
     path = args.socket or default_socket_path()
     if path == "off":
         # The app reads "off" as no socket at all; it is not a path to try.
-        print("The control socket is turned off (DUMPTRUCK_CONTROL_SOCKET=off).", file=sys.stderr)
-        return EXIT_UNREACHABLE
+        message = "The control socket is turned off (DUMPTRUCK_CONTROL_SOCKET=off)."
+        print(message, file=sys.stderr)
+        return _wait_result(args, EXIT_UNREACHABLE, error=message)
     try:
+        if args.cmd == "events":
+            return run_events(args, path)
         if args.cmd == "wait":
             return run_wait(args, path)
         try:
@@ -993,6 +1144,24 @@ def main(argv=None):
         except json.JSONDecodeError as exc:
             print(f"raw: not JSON ({exc})", file=sys.stderr)
             return EXIT_USAGE
+        # An older app accepts these commands but ignores the newer limits.
+        # Never send the action if we can't verify it will honor them.
+        required = set()
+        if args.cmd == "stop-task" and args.id is not None:
+            required.add("stopTaskByID")
+        if getattr(args, "pending_approvals", False):
+            required.add("pendingApprovals")
+        if (hasattr(args, "clip") or hasattr(args, "roll") or args.cmd == "clips") and (
+                "project" in payload or "day" in payload):
+            required.add("clipScope")
+        if isinstance(payload, dict) and payload.get("command") == "add-backup" and "from" in payload:
+            required.add("backupSource")
+        if required:
+            app = request(path, {"command": "capabilities"}, args.timeout)
+            features = app.get("features")
+            if not app.get("ok") or not isinstance(features, list) or not all(name in features for name in required):
+                return report(args, {"ok": False, "error": "The running app doesn't support this option. "
+                                     "Open the matching version of Dumptruck and try again."})
         reply = request(path, payload, args.timeout)
         if getattr(args, "start_wait", 0) > 0:
             deadline = time.monotonic() + args.start_wait
@@ -1007,8 +1176,13 @@ def main(argv=None):
                                expectMirrorFolder=bench.get("mirrorFolder") or "",
                                expectExtraFolders=bench.get("extraFolders", []),
                                expectPins=reply.get("pins"))
-            while not reply.get("ok") and reply.get("retryable") and time.monotonic() < deadline:
-                time.sleep(1.0)
+            while not reply.get("ok") and reply.get("retryable"):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(1.0, remaining))
+                if time.monotonic() >= deadline:
+                    break
                 reply = request(path, payload, args.timeout)
         if reply.get("ok") and getattr(args, "polls", False) and not args.no_wait:
             return run_check(args, path, reply)
@@ -1017,11 +1191,11 @@ def main(argv=None):
         return report(args, reply)
     except Unreachable as exc:
         print(str(exc), file=sys.stderr)
-        return EXIT_UNREACHABLE
+        return _wait_result(args, EXIT_UNREACHABLE, error=str(exc))
     except KeyboardInterrupt:
         print("\nStopped waiting. The transfer goes on; dumptruck-ctl stop JOB --confirm ends it." if args.cmd == "wait"
               else "\nInterrupted. The app may still be working; check dumptruck-ctl status.", file=sys.stderr)
-        return EXIT_INTERRUPTED
+        return _wait_result(args, EXIT_INTERRUPTED, error="Stopped waiting.")
 
 
 if __name__ == "__main__":

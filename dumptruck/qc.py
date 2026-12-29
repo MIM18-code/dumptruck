@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 
-from . import catalog, hasher, media
+from . import catalog, hasher, macio, media
 
 
 def timecode_frames(value, fps):
@@ -428,6 +428,7 @@ class Result:
     frames: int = 0
     mismatch: bool = False
     compared: bool = False  # a quick check read the checksum of a file that held still
+    comparison_failed: bool = False
 
     def flag(self, note):
         self.findings.append(note)
@@ -435,8 +436,44 @@ class Result:
             self.status = "Check"
 
     @property
+    def unstable(self):
+        return catalog.CHANGED in self.findings or catalog.UNWATCHED in self.findings
+
+    @property
     def fps(self):
         return _number((self.probe.get("video") or {}).get("fps"))
+
+
+def _begin_check(path, watch):
+    # HFS+ and FAT can keep both timestamps across a change. Keep a vnode
+    # watch alive from the first read through the final checksum comparison.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        watch.include(fd)
+        watch.track(fd, source=True)
+        return os.fstat(fd)
+    finally:
+        os.close(fd)
+
+
+def _file_warning(before, path, watch):
+    try:
+        after = os.stat(path)
+    except OSError:
+        return catalog.CHANGED
+    if hasher.file_identity(before) != hasher.file_identity(after):
+        return catalog.CHANGED
+    issue = watch.issue()
+    if issue == watch.UNAVAILABLE:
+        return catalog.UNWATCHED
+    return catalog.CHANGED if issue else None
+
+
+def _finish_check(result, before, path, watch):
+    if warning := _file_warning(before, path, watch):
+        result.status = "Check"
+        result.flag(warning)
+    return result
 
 
 def check(row, path, expected_fps=None):
@@ -445,8 +482,9 @@ def check(row, path, expected_fps=None):
         result.status = "Offline"
         result.flag("The recorded copy is offline or missing.")
         return result
+    watch = macio.WriteWatch()
     try:
-        before = os.stat(path)
+        before = _begin_check(path, watch)
         if (before.st_size != row["bytes"] or (row["digest"]
                 and hasher.hash_file(path, ["xxh64"])["xxh64"] != row["digest"])):
             result.status = "Check"
@@ -459,7 +497,7 @@ def check(row, path, expected_fps=None):
         fps = result.fps
         if os.path.splitext(path)[1].lower() in (".r3d", ".braw", ".ari", ".arx", ".arri"):
             result.flag("Use the camera decoder for a full RAW check. Only the recorded bytes were checked.")
-            return result
+            return _finish_check(result, before, path, watch)
         findings, notes, result.frames, decoded = decode(
             path, fps, result.probe.get("timecode"),
             video_codec=((probe or {}).get("video") or {}).get("codec"))
@@ -467,8 +505,8 @@ def check(row, path, expected_fps=None):
             result.status = "Passed"
         for issue in findings:
             result.flag(issue)
-        changed = hasher.file_identity(before) != hasher.file_identity(os.stat(path))
-        if row["digest"] and not changed and any(REJECTED in issue or DAMAGED in issue for issue in findings):
+        _finish_check(result, before, path, watch)
+        if row["digest"] and not result.unstable and any(REJECTED in issue or DAMAGED in issue for issue in findings):
             result.flag(catalog.BAD_ON_CARD)
         result.findings.extend(notes)
         if not row["digest"]:
@@ -478,10 +516,10 @@ def check(row, path, expected_fps=None):
         tc = result.probe.get("timecode")
         if tc and fps and timecode_frames(tc, fps) is None:
             result.flag(f"Invalid starting timecode {tc}.")
-        if changed:
-            result.flag(catalog.CHANGED)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         result.flag(f"Could not finish the media check. {exc}")
+    finally:
+        watch.close()
     return result
 
 
@@ -496,8 +534,9 @@ def quick_check(row, path):
         result.flag("The recorded copy is offline or missing.")
         return result
     result.status = "Untested"
+    watch = macio.WriteWatch()
     try:
-        before = os.stat(path)
+        before = _begin_check(path, watch)
         if before.st_size != row["bytes"]:
             result.status, result.mismatch = "Check", True
             result.flag(catalog.DIFFERS)
@@ -508,7 +547,7 @@ def quick_check(row, path):
         # A movie file nobody can open might be ProRes, so it is not skipped.
         if not streams and (probe or os.path.splitext(path)[1].lower() not in (".mov", ".mxf")):
             result.status = ""
-            return result
+            return _finish_check(result, before, path, watch)
         issues, notes, total = [], [], 0
         for info in streams:
             found, unchecked, frames = prores_findings(
@@ -519,29 +558,37 @@ def quick_check(row, path):
             declared = int(_number(info.get("nb_frames")))
             if not unchecked and declared > frames:
                 issues.append(f"Video stream {info['index']} holds {frames} of {declared} declared frames.")
+        # Keep the decoder's findings even when the next read hits a bad sector.
+        result.findings = issues + notes
+        if issues:
+            result.status = "Check"
         if not total and not notes:
             result.flag("No readable frames. Check the media in the camera software.")
-            return result
-        changed = hasher.file_identity(before) != hasher.file_identity(os.stat(path))
-        if changed:
-            issues.append(catalog.CHANGED)
-        if notes:
-            result.findings.extend(notes)
-        else:
+            return _finish_check(result, before, path, watch)
+        matches = None
+        if issues and row["digest"]:
+            try:
+                matches = hasher.hash_file(path, ["xxh64"])["xxh64"] == row["digest"]
+            except OSError as exc:
+                result.comparison_failed = True
+                result.flag(f"Could not compare the checksum. {exc}")
+                return _finish_check(result, before, path, watch)
+        _finish_check(result, before, path, watch)
+        if matches is not None:
+            result.compared = not result.unstable
+            if not matches:
+                result.mismatch = True
+                result.flag(catalog.DIFFERS)
+            elif result.compared and any(REJECTED in issue or DAMAGED in issue for issue in issues):
+                result.flag(catalog.BAD_ON_CARD)
+        if not result.findings:
             result.status = "Quick pass"
             result.findings.append("Picture only. Sound, timecode and checksums were not checked.")
-        if issues:
-            result.status, result.findings = "Check", issues + notes
-            if row["digest"]:
-                matches = hasher.hash_file(path, ["xxh64"])["xxh64"] == row["digest"]
-                result.compared = not changed
-                if not matches:
-                    result.mismatch = True
-                    result.flag(catalog.DIFFERS)
-                elif not changed and any(REJECTED in issue or DAMAGED in issue for issue in issues):
-                    result.flag(catalog.BAD_ON_CARD)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        result.status = "Check"
         result.flag(f"Could not finish the quick check. {exc}")
+    finally:
+        watch.close()
     return result
 
 
@@ -551,9 +598,15 @@ def save_quick(db, row, result):
         return
     if result.status == "Check":
         if row["status"] == "Check" and row["checkedPath"] == result.path:
-            checksum = (catalog.DIFFERS, catalog.BAD_ON_CARD, catalog.CHANGED)
-            result.findings += [note for note in json.loads(row["findings"]) if note not in result.findings
-                                and not (result.compared and note in checksum)]
+            stale = set()
+            if result.compared:
+                stale.update((catalog.DIFFERS, catalog.BAD_ON_CARD, catalog.CHANGED, catalog.UNWATCHED))
+            if result.unstable or result.mismatch or result.comparison_failed:
+                # Don't carry an earlier attribution to the camera into a check
+                # that couldn't establish what was read from this copy.
+                stale.update((catalog.BAD_ON_CARD, catalog.RECORDED, catalog.READ_ONCE_WRONG, catalog.READ_ERROR))
+            result.findings += [note for note in json.loads(row["findings"])
+                                if note not in result.findings and note not in stale]
     elif row["status"] not in ("", "Offline", "Quick pass"):
         return
     save(db, result)
@@ -642,7 +695,7 @@ def scan(db, run, root, clip=None, expected_fps=None, notify=None, *, selected_p
         result = quick_check(row, path) if quick else check(row, path, expected_fps)
         # What the card said still stands unless this copy changed or its frames are fine.
         if (answer := catalog.reread_answer(row)) and not result.mismatch \
-                and result.status in ("Check", "Untested", "Offline"):
+                and not result.unstable and result.status in ("Check", "Untested", "Offline"):
             result.findings = [f for f in result.findings if f != catalog.BAD_ON_CARD] + [answer]
         if notify and result.mismatch:
             notify("mismatch", os.path.relpath(result.path, root))

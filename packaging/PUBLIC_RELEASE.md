@@ -60,7 +60,11 @@ the DMG that holds it, so a copy that Homebrew or a drag takes out of the DMG
 still opens without asking Apple's servers. Both go through
 the first notarytool keychain profile that answers: `DUMPTRUCK_NOTARY_PROFILE`
 if set, else `dumptruck-notary`, else `backlot-notary` (the shared MindInMotion
-profile). Create a profile once:
+profile). A keychain profile stops working while the screen is locked. An App Store
+Connect API key keeps working: set `APPLE_API_KEY` (path to the `.p8` file),
+`APPLE_API_KEY_ID` and `APPLE_API_ISSUER`, and the scripts use the key first.
+Run a release build under `caffeinate -dims` so the Mac stays awake.
+Without a key, create a profile once:
 
 ```sh
 xcrun notarytool store-credentials dumptruck-notary \

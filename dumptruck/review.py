@@ -24,7 +24,7 @@ import threading
 import time
 import unicodedata
 
-from . import engine, hasher, macio, mhl, receipts
+from . import engine, hasher, macio, media, mhl, receipts
 from .ignore import is_junk
 from .maintenance import emit
 
@@ -292,7 +292,9 @@ def review(run, label, source, notify=emit):
     result = engine.OffloadResult(
         label=label, source=source, destinations=list(receipt["destinations"]),
         required_copies=att["required_copies"], require_qc=att["requires_qc"],
-        require_editorial=att["requires_editorial"])
+        require_editorial=att["requires_editorial"],
+        # Receipts from before 0.8.4 have no count. Take it from the file sizes.
+        empty_clip_count=sum(media.is_empty_clip(path, item["size"]) for path, item in planned.items()))
     with ExitStack() as stack:
         fds, pins = {}, {}
         for root in (source, *copies):

@@ -213,7 +213,9 @@ def _stage(donor, rel, staging, record):
                 with suppress(OSError):
                     os.unlink(leaf, dir_fd=out)
         stack.push(discard)
-        with os.fdopen(target, "wb") as stream:
+        # F_NOCACHE_EXT on HFS+ can reject a buffered flush of a partial block
+        # with ERANGE. Use the same direct writes as a card offload.
+        with os.fdopen(target, "wb", buffering=0):
             macio.setup_dest_write_fd(target)
             while True:
                 try:
@@ -222,8 +224,7 @@ def _stage(donor, rel, staging, record):
                     raise unreadable(exc) from exc
                 if not chunk:
                     break
-                stream.write(chunk)
-            stream.flush()
+                macio.write_all(target, chunk)
             os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
             os.fchmod(target, info.st_mode & 0o666)
             _, error = macio.flush_to_media(target)

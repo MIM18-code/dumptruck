@@ -224,7 +224,14 @@ try:
  # The agent CLI ships in the engine and runs on the bundled Python. With no
  # app answering on the socket it must say so and exit 3. The path is short
  # because macOS caps socket paths at 103 bytes, which a deep checkout exceeds.
- ctl=subprocess.run([str(bin/'python'),str(engine/'dumptruck/ctl.py'),'--socket',f'/tmp/dumptruck-smoke-{os.getpid()}.sock','status'],env=env,capture_output=True,text=True)
+ launcher=app/'Contents/Resources/bin/dumptruck-ctl'
+ if match_source:
+  assert launcher.read_bytes()==(Path(__file__).resolve().parents[1]/'packaging/dumptruck-ctl').read_bytes()
+ alias=work/'Dumptruck control'
+ alias.symlink_to(launcher)
+ commands=subprocess.check_output([str(alias),'--help'],cwd=work,env=env,text=True)
+ assert 'events' in commands and 'backup' in commands, 'The launcher did not find the bundled controls'
+ ctl=subprocess.run([str(launcher),'--socket',f'/tmp/dumptruck-smoke-{os.getpid()}.sock','status'],env=env,capture_output=True,text=True)
  assert ctl.returncode==3 and 'not answering' in ctl.stderr,('dumptruck-ctl',ctl.returncode,ctl.stderr)
  check_engine(engine,work,env,movie)
  if helpers:

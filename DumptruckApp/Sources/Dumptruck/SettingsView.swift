@@ -288,10 +288,10 @@ private struct TransferSettings: View {
     var body: some View {
         Form {
             Section {
-                settingRow(caption: "One-at-a-time keeps a spinning backup drive from thrashing between two write streams.") {
+                settingRow(caption: "An archive can start during a transfer only when it uses separate local drives.") {
                     Picker("Queueing", selection: $queueMode) {
-                        Text("Off: all transfers run at the same time").tag("off")
-                        Text("One transfer at a time: later cards wait their turn").tag("single")
+                        Text("Off: cards can run together").tag("off")
+                        Text("One transfer at a time: cards and backups wait their turn").tag("single")
                     }
                     .pickerStyle(.radioGroup)
                 }
@@ -345,7 +345,7 @@ private struct TransferSettings: View {
             }
 
             Section {
-                settingRow(caption: "Never after a lesser result.") {
+                settingRow(caption: "A card with an empty clip stays mounted for inspection.") {
                     Toggle("Eject the card automatically when it's safe to clear",
                            isOn: $autoEjectWhenSafe)
                 }

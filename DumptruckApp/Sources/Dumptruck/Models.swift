@@ -505,6 +505,14 @@ final class Job: ObservableObject, Identifiable {
     var reportedProblemPrefixes: Set<String> = []
     private(set) var errorCount = 0
     private(set) var warningCount = 0
+
+    /// A matching copy of an empty clip is still empty. Leave the original for inspection.
+    @Published var emptyClipCount = 0
+    var emptyClipWarning: String? {
+        guard emptyClipCount > 0 else { return nil }
+        let clips = emptyClipCount == 1 ? "1 empty clip" : "\(emptyClipCount) empty clips"
+        return "\(clips). Check with the camera team before clearing the card."
+    }
     @Published var reportPath: String?
     @Published var reportFailed = false
     @Published var reportPaths: [String] = []
@@ -513,6 +521,7 @@ final class Job: ObservableObject, Identifiable {
     // Lane model (two-sided workbench): ordered card roots from job_started,
     // and verified-progress per root from file_done's status map.
     @Published var laneRoots: [String] = []
+    var archiveSources: [String: ArchiveReading]?
     var destProgress: [String: DestProgress] = [:]
     /// A later Verify Old Copies run over one of this job's lanes. The
     /// offload verdict stays what the offload proved; this is a separate,
@@ -558,7 +567,7 @@ final class Job: ObservableObject, Identifiable {
     /// check found damage (which demotes SAFE to this verdict), the source
     /// changed mid-copy, a file was left behind, a flush failed.
     var verifiedNeedsAttention: Bool {
-        verdict == .verifiedKeepCard && (hasCustodyFailure || destinationWithdrawal?.ejected == false
+        verdict == .verifiedKeepCard && (emptyClipCount > 0 || hasCustodyFailure || destinationWithdrawal?.ejected == false
                                         || !attentionBlockers.isEmpty)
     }
 
@@ -589,7 +598,8 @@ final class Job: ObservableObject, Identifiable {
 
     /// What VoiceOver says when this job finishes.
     var spokenResult: String {
-        "\(label): " + displayVerdictLine.lowercased().replacingOccurrences(of: " · ", with: ", ")
+        let verdict = displayVerdictLine.lowercased().replacingOccurrences(of: " · ", with: ", ")
+        return "\(label): " + verdict + (emptyClipWarning.map { ". " + $0 } ?? "")
     }
 
     /// A routine reason in plain words. The engine's wording stays in the
@@ -1012,6 +1022,62 @@ final class Job: ObservableObject, Identifiable {
         destProgress[root] = p
     }
 
+    /// Every file required each destination. Keep unaffected lane counts intact.
+    func withdrawDestinations(_ roots: [String]) {
+        guard !roots.isEmpty else { return }
+        for root in roots {
+            var progress = DestProgress()
+            progress.filesFailed = filesTotal
+            destProgress[root] = progress
+            verifiedFileIdentities.removeValue(forKey: root)
+        }
+        fullyVerified = false
+        filesFailed = filesTotal
+        filesCopied = 0
+        filesSkipped = 0
+    }
+
+    /// The engine can find a missing file after its file_done event.
+    /// Retain completed work in the progress bar. Withdraw only the result.
+    func withdrawFile(path: String, lost: [String: Any]) -> Bool {
+        guard let root = lost["root"] as? String, let status = lost["status"] as? String,
+              let outcome = lost["outcome"] as? String, let size = lost["bytes"] as? Int64,
+              size >= 0, var p = destProgress[root], laneRoots.contains(root),
+              p.filesFailed < filesTotal else { return false }
+        switch status {
+        case "verified", "skipped":
+            guard p.filesVerified > 0, p.bytesVerified >= size else { return false }
+            p.filesVerified -= 1
+            p.bytesVerified -= size
+        case "trusted":
+            guard p.filesTrusted > 0, p.bytesTrusted >= size else { return false }
+            p.filesTrusted -= 1
+            p.bytesTrusted -= size
+        case "size-only":
+            guard p.sizeOnly > 0, p.bytesSizeOnly >= size else { return false }
+            p.sizeOnly -= 1
+            p.bytesSizeOnly -= size
+        default: return false
+        }
+        switch outcome {
+        case "verified", "size-only":
+            guard filesCopied > 0, filesFailed < filesTotal else { return false }
+            filesCopied -= 1
+            filesFailed += 1
+        case "skipped":
+            guard filesSkipped > 0, filesFailed < filesTotal else { return false }
+            filesSkipped -= 1
+            filesFailed += 1
+        case "failed", "conflict": break
+        default: return false
+        }
+        p.filesFailed += 1
+        destProgress[root] = p
+        verifiedFileIdentities[root]?.removeValue(forKey: path)
+        fullyVerified = false
+        return true
+    }
+
     /// A pure trusted skip has no `file_done` event because the source was not
     /// opened at all. It is trusted at every lane root by construction.
     func recordTrustedSkipForAllDestinations(bytes: Int64) {
@@ -1314,13 +1380,14 @@ final class Job: ObservableObject, Identifiable {
         /// reimplementing (and potentially drifting from) Job's authority
         /// mapping.
         static func from(phase: JobPhase, fullyVerified: Bool,
-                         safeToWipe: Bool, filesFailed: Int) -> Verdict {
+                         safeToWipe: Bool, filesFailed: Int, emptyClipCount: Int = 0) -> Verdict {
             switch phase {
             case .failed, .refused:
                 return .failed
             case .done:
                 if !fullyVerified || filesFailed > 0 { return .unverified }
-                return safeToWipe ? .safeToWipe : .verifiedKeepCard
+                // The receipt records what copied. An empty clip still needs a camera check.
+                return safeToWipe && emptyClipCount == 0 ? .safeToWipe : .verifiedKeepCard
             default:
                 return .running
             }
@@ -1355,7 +1422,7 @@ final class Job: ObservableObject, Identifiable {
 
     var verdict: Verdict {
         Verdict.from(phase: phase, fullyVerified: fullyVerified,
-                     safeToWipe: safeToWipe, filesFailed: filesFailed)
+                     safeToWipe: safeToWipe, filesFailed: filesFailed, emptyClipCount: emptyClipCount)
     }
 
     /// Display-only observation derived from the consecutive zero-byte

@@ -16,6 +16,13 @@ final class AppControl {
     /// `status` so an agent can tell which app it is talking to.
     nonisolated static let protocolVersion = 2
 
+    /// A self-contained app carries its own control client. A development build may use a separate checkout.
+    static func bundledCommand(in resources: URL? = Bundle.main.resourceURL) -> URL? {
+        guard let command = resources?.appendingPathComponent("bin/dumptruck-ctl"),
+              FileManager.default.isExecutableFile(atPath: command.path) else { return nil }
+        return command
+    }
+
     private weak var model: AppModel?
     /// Verify Old Copies belongs to the app, not to the model.
     let verification: @MainActor () -> ExistingVerificationModel?
@@ -63,6 +70,10 @@ final class AppControl {
         // The model's own mount notifications and 30-second timer keep the
         // volume list current; a status poll only reads it.
         "status": { control, model, _ in ["ok": true, "state": control.state(model, landing: true)] },
+        "capabilities": { _, _, _ in
+            ["ok": true, "protocol": AppControl.protocolVersion, "commands": AppControl.handlers.keys.sorted(),
+             "features": ["clipScope", "stopTaskByID", "pendingApprovals", "backupSource"]]
+        },
         "stage-source": { $0.stageSource($1, $2) },
         "export-messages": { await $0.exportMessages($1, $2) },
         "set-label": { $0.setLabel($1, $2) },
@@ -509,7 +520,11 @@ final class AppControl {
             "\(job.label) did not start. \(job.messages.last { $0.severity == .error }?.text ?? "")"
                 .trimmingCharacters(in: .whitespaces)
         }
-        var reply: [String: Any] = ["jobs": added.map { job(model, $0) }]
+        var reply: [String: Any] = ["jobs": added.map { addedJob in
+            var record = job(model, addedJob)
+            record["cardFolders"] = model.verdictLaneRoots(addedJob)
+            return record
+        }]
         guard failed.count < added.count else { return refused(why.joined(separator: " "), reply) }
         let notes = why + [model.lastSetupError].compactMap { $0 } + model.destinationWarnings
         if !notes.isEmpty { reply["note"] = notes.joined(separator: " ") }
@@ -834,6 +849,7 @@ final class AppControl {
             "engineRoot": model.engineRoot,
             "dispatchPaused": model.isDispatchPaused,
         ]
+        app["controlExecutable"] = Self.bundledCommand()?.path
         if let error = model.journalError { app["journalError"] = error }
         if let error = model.lastSetupError { app["lastSetupError"] = error }
         if let notice = model.destinationsRemovedNotice { app["destinationsRemovedNotice"] = notice }
@@ -926,13 +942,14 @@ final class AppControl {
             "filesSkipped": job.filesSkipped,
             "filesFailed": job.filesFailed,
             "verdict": Self.verdictKey(job),
-            "needsAttention": job.verifiedNeedsAttention || job.safeWithdrawnByCopyChange,
+            "needsAttention": job.verifiedNeedsAttention || job.safeWithdrawnByCopyChange || job.emptyClipCount > 0,
+            "emptyClipCount": job.emptyClipCount,
             "verdictLine": Self.badgeLine(job),
             "stopped": job.stoppedByOperator,
             "fullyVerified": job.fullyVerified,
             // SAFE TO CLEAR only while the verdict still covers the mounted
             // card; `verdict` keeps what the run itself proved.
-            "safeToClear": job.safeToWipe && !job.isRunning && model.isCurrentSourceVerdict(job),
+            "safeToClear": job.verdict == .safeToWipe && model.isCurrentSourceVerdict(job),
             "canPause": model.canPause(job),
             "canRetry": job.launchPlanSnapshot != nil,
             "restored": job.restoredFromJournal,
@@ -949,6 +966,7 @@ final class AppControl {
             out["verifyMode"] = args.contains("--fast") ? "fast" : "full"
         }
         out["copiedClean"] = Self.copiedClean(job)
+        if let warning = job.emptyClipWarning { out["mediaWarning"] = warning }
         if let note = model.liveClearanceNote(for: job) { out["liveClearanceNote"] = note }
         // `wait` holds on this: the check can still withdraw clearance.
         out["clearanceChecking"] = !job.isRunning && job.destinationCheckPending
@@ -981,6 +999,7 @@ final class AppControl {
                 if full, let why = model.reviewRefusal(job) { out["reviewRefusal"] = why }
             }
         }
+        if full { out["cardFolders"] = model.verdictLaneRoots(job) }
         if full, !job.isRunning, let receipt = JobEvidenceParser.findReceiptURL(for: job) {
             out["receiptPath"] = receipt.path
         }
@@ -1007,7 +1026,12 @@ final class AppControl {
         // being read, no name, or a refusal) it is the template's preview,
         // and says so: the read can change the camera folders and the name.
         var resolved = false
-        if !label.isEmpty, !model.inspecting {
+        let template = UserDefaults.standard.string(forKey: Pref.folderTemplate) ?? ""
+        if template.contains("{JobID}"), model.stagedRetryLabel == nil, model.continuationFreeze == nil {
+            // A trial plan gets its own UUID. Show the same placeholder as the workbench.
+            folders = []
+            notes.append("Preview only. Start assigns the job ID and returns the actual card folders.")
+        } else if !label.isEmpty, !model.inspecting {
             switch model.planUnderFreeName(src: src, rawRoots: model.destinationPaths, base: label) {
             case .success(let named):
                 resolved = true
@@ -1051,7 +1075,7 @@ final class AppControl {
     /// it as its own outcome so a script can wait on Fast jobs.
     static func copiedClean(_ job: Job) -> Bool {
         !job.isRunning && job.phase == .done && job.verdict == .unverified
-            && job.filesFailed == 0 && !job.stoppedByOperator
+            && job.filesFailed == 0 && !job.stoppedByOperator && job.emptyClipCount == 0
             && !job.messages.contains { $0.severity == .error }
             // Fast mode's own blocker is expected. Anything else the app
             // would show amber is not a clean copy: objects the engine

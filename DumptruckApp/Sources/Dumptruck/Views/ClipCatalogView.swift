@@ -75,6 +75,7 @@ final class ClipLibrary: ObservableObject {
     @Published var page: ClipPage?
     @Published var detail: ClipDetails?
     @Published var selected: String?
+    var drafts: [String: NoteDraft<Bool>] = [:]
     @Published var offset = 0
     @Published var outcome = ""
     /// Whether the last finished check found nothing to look at.
@@ -132,6 +133,7 @@ final class ClipLibrary: ObservableObject {
     }
 
     func show(_ model: AppModel, save: (flag: Bool?, notes: String?)? = nil) {
+        if save != nil && detail?.clip.id != selected { return }
         if detail?.clip.id != selected { detail = nil }
         guard let selected, !detailsTask.running else { return }
         var args = ["show", selected]
@@ -337,8 +339,7 @@ private struct ClipInspector: View {
     @State private var player: AVPlayer?
     @State private var preview: URL?
     @State private var playbackError: String?
-    @State private var notes = ""
-    @State private var flagged = false
+    @State private var draft = NoteDraft("", false)
 
     private static let checkedParser = ISO8601DateFormatter()
 
@@ -410,17 +411,25 @@ private struct ClipInspector: View {
                 Text("Technical checks never approve a card for reuse.")
                     .typeFont(.caption).foregroundStyle(.secondary)
                 Divider()
+                if draft.conflict {
+                    Text("Someone changed the notes. Saved notes: \(data.notes)")
+                        .foregroundStyle(Semantics.warningText).textSelection(.enabled)
+                }
                 HStack {
-                    Toggle("Flag take", isOn: $flagged).toggleStyle(.checkbox)
+                    Toggle("Flag take", isOn: $draft.option).toggleStyle(.checkbox)
+                    if draft.changed {
+                        Text("Unsaved. Save before quitting.").typeFont(.caption).foregroundStyle(.secondary)
+                    }
                     Spacer()
                     // Only what was edited here: the command line may have changed the rest.
-                    Button("Save Notes") {
-                        library.show(model, save: (flagged == clip.flagged ? nil : flagged,
-                                                   notes == data.notes ? nil : notes))
+                    Button(draft.conflict ? "Replace Saved Notes" : "Save Notes") {
+                        guard library.selected == clip.id else { return }
+                        library.show(model, save: (draft.option == clip.flagged ? nil : draft.option,
+                                                   draft.notes == data.notes ? nil : draft.notes))
                     }
-                        .disabled(busy || (flagged == clip.flagged && notes == data.notes))
+                    .disabled(busy || !draft.changed)
                 }
-                TextField("Notes for editorial", text: $notes, axis: .vertical)
+                TextField("Notes for editorial", text: $draft.notes, axis: .vertical)
                     .textFieldStyle(.roundedBorder).lineLimit(2...6)
                 Divider()
                 Text("Recorded copies").typeFont(.headline)
@@ -435,15 +444,20 @@ private struct ClipInspector: View {
                 }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16)
         }
-        .onAppear { notes = data.notes; flagged = clip.flagged }
-        // Notes saved from the command line replace text nobody has edited here.
-        .onChange(of: data.notes) { old, new in if notes == old { notes = new } }
-        .onChange(of: clip.flagged) { old, new in if flagged == old { flagged = new } }
+        .onAppear {
+            draft = library.drafts.removeValue(forKey: clip.id) ?? NoteDraft(data.notes, clip.flagged)
+            draft.update(data.notes, clip.flagged)
+        }
+        .onChange(of: data.notes) { draft.update(data.notes, clip.flagged) }
+        .onChange(of: clip.flagged) { draft.update(data.notes, clip.flagged) }
         .onChange(of: current?.path) { _, _ in
             stopPlayback()
             playbackError = nil
         }
-        .onDisappear(perform: stopPlayback)
+        .onDisappear {
+            library.drafts[clip.id] = draft.changed ? draft : nil
+            stopPlayback()
+        }
         .quickLookPreview($preview)
     }
 

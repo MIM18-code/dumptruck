@@ -125,14 +125,6 @@ enum ShootDayCheck {
         let handoff = book.csv(book.data.rolls)
         try require(handoff.contains("Picture lead") && handoff.contains("Whole card") && handoff.contains(held.runID.uuidString)
                     && handoff.contains(roots[0] + "/A001"), "CSV lost approval or receipt details")
-        model.recordLaterVerification(folder: roots[0] + "/A001",
-                                      summary: .init(passed: 0, failed: ["clip.mov"], missing: [], new: [],
-                                                     unverifiable: [], chainProblems: [], seconds: 1))
-        try require(!held.safeToWipe && held.hasCustodyFailure && book.data.rolls.first?.stage == .attention,
-                    "damage failed to withdraw clearance")
-        let refused3 = await model.approve(.qc, for: held, reviewer: "Retry")
-        try require(refused3 != nil, "could approve withdrawn run")
-        model.clearSource()
         guard let target = BackupLocation(path: drives[2].path), let origin = BackupLocation(path: roots[0] + "/A001")
         else { throw ProductionError("No backup locations for check") }
         var secondary = day
@@ -180,9 +172,22 @@ enum ShootDayCheck {
         book.save { $0.backups = [] }
         try require(model.backupPlan(request)?.args.contains("--secondary-of=\(held.runID.uuidString)") == true,
                     "archive plan lost its original receipt")
+        if let row {
+            try await checkBackupSources(model, roll: row, target: target)
+        } else { throw ProductionError("Missing roll to test source choice") }
+        model.recordLaterVerification(folder: roots[0] + "/A001",
+                                      summary: .init(passed: 0, failed: ["clip.mov"], missing: [], new: [],
+                                                     unverifiable: [], chainProblems: [], seconds: 1))
+        try require(!held.safeToWipe && held.hasCustodyFailure && book.data.rolls.first?.stage == .attention,
+                    "damage failed to withdraw clearance")
+        let refused3 = await model.approve(.qc, for: held, reviewer: "Retry")
+        try require(refused3 != nil, "could approve withdrawn run")
+        model.clearSource()
+        try require(model.backupPlan(request) == nil, "a queued backup still ran after the source lost verification")
         try fm.moveItem(at: drives[2], to: root.appendingPathComponent("Offline"))
         try fm.createDirectory(at: drives[2], withIntermediateDirectories: true)
-        try require(model.backupPlan(request) == nil, "an unrelated archive with the same name was used")
+        try require(!request.destination.connected && model.backupPlan(request) == nil,
+                    "an unrelated archive with the same name was used")
 
         if let home = ProcessInfo.processInfo.environment["DUMPTRUCK_HOME"],
            !home.isEmpty, fm.isExecutableFile(atPath: model.enginePython) {
@@ -193,6 +198,267 @@ enum ShootDayCheck {
 }
 
 extension ShootDayCheck {
+    private static func checkBackupDrives() throws {
+        var lookups = BackupDriveLookups()
+        try require(lookups.begin(["one"]), "first device lookup did not start")
+        try require(!lookups.begin(["one"]) && lookups.finish().isEmpty,
+                    "repeating one busy drive would spin the lookup")
+        try require(lookups.begin(["one"]) && !lookups.begin(["one", "two"])
+                    && !lookups.begin(["three"]) && lookups.finish() == ["one", "two", "three"],
+                    "a card arriving during the probe was dropped")
+        var drives: [String: BackupDrive] = [
+            "card": .init(fileID: "1", disks: ["disk1"]),
+            "busy": .init(fileID: "2", disks: ["disk2", "disk3"]),
+            "verified": .init(fileID: "4", disks: ["disk4"]),
+            "archive": .init(fileID: "5", disks: ["disk5"]),
+        ]
+        let pins = drives.mapValues(\.fileID)
+        func separate() -> Bool {
+            BackupDrive.separate(drives, busy: ["card", "busy"], source: "verified", target: "archive") { pins[$0] }
+        }
+        try require(separate(), "independent archive waited behind unrelated cards")
+        for disk in ["disk1", "disk2", "disk3", "disk4"] {
+            drives["archive"] = .init(fileID: "5", disks: [disk])
+            try require(!separate(), "shared physical drive allowed concurrent archive")
+        }
+        drives["archive"] = .init(fileID: "swapped", disks: ["disk5"])
+        try require(!separate(), "an old probe survived a remount")
+        drives["archive"] = .init(fileID: "5", disks: ["disk5"])
+        drives["busy"] = nil
+        try require(!separate(), "missing drive information allowed concurrent archive")
+    }
+
+    private static func checkBackupSources(_ model: AppModel, roll: DayRoll, target: BackupLocation) async throws {
+        let book = model.shootBook
+        try checkBackupDrives()
+        let saved = book.settings(roll.project).secondary
+        let held = model.isDispatchPaused
+        model.pauseDispatch()
+        defer {
+            book.save { $0.backups.removeAll() }
+            book.update(roll.project) { $0.secondary = saved }
+            model.isDispatchPaused = held
+        }
+        let paths = roll.copyFolders
+        let original = model.backupSources(roll, to: target)
+        try require(original.count == 2 && BackupSource.choose(original, to: target)?.source.location.path == paths[0],
+                    "an older roll without readback lost its stable order")
+        var info = [String: ArchiveReading]()
+        for (i, source) in original.enumerated() {
+            let folder = String(source.location.fileID.split(separator: ":").last!)
+            let device = String(source.location.fileID.split(separator: ":").first!)
+            info[paths[i]] = ArchiveReading(deviceID: device, folderID: folder,
+                                            medium: i == 1 ? "ssd" : "rotational", readBps: nil)
+        }
+        let prior = Job(label: roll.label, sourcePath: "/card", destinations: paths)
+        prior.laneRoots = paths
+        let maps: [[String: ArchiveReading]?] = [nil, [:], [paths[1]: info[paths[1]]!], info]
+        for map in maps {
+            prior.archiveSources = map
+            let encoded = try JSONEncoder().encode(JobJournalRecord(job: prior, plan: nil))
+            let record = try JSONDecoder().decode(JobJournalRecord.self, from: encoded)
+            try require(record.archiveSources == map, "journal changed which backups can be reused")
+        }
+        var trial = roll
+        trial.archiveSources = ArchiveReading.readings([String: [String: Any]](), roots: paths)
+        try require(model.backupSources(trial, to: target).isEmpty, "an empty verification set offered every drive")
+        try require(model.unavailableBackupSource(trial, to: target).contains("fully verified"),
+                    "a history-only continuation asked for a reconnect")
+        trial.archiveSources = [paths[0]: info[paths[0]]!]
+        try require(model.backupSources(trial, to: target).map { $0.location.path } == [paths[0]],
+                    "a history-trusted SSD displaced the drive verified during this run")
+        trial.archiveSources = info
+        let nested = original[1].location
+        try require(model.backupSources(trial, to: nested).isEmpty
+                    && model.queueBackup(trial, to: nested, from: paths[0]) != nil && book.data.backups.isEmpty,
+                    "the archive picker allowed a write into a different verified copy")
+        let sibling = BackupLocation(path: roll.destinations[1])!
+        try require(!model.backupSources(trial, to: sibling).isEmpty, "a sibling archive was treated as nested")
+        let sources = model.backupSources(trial, to: target)
+        let recommended = BackupSource.choose(sources, to: target)
+        try require(recommended?.choice.method == "ssd" && recommended?.source.location.path == paths[1],
+                    "missed the verified SSD")
+        try require(recommended?.choice.description == "Preferred SSD", "the reason repeated the drive type")
+        try require(BackupSource.folderLabel("/Volumes/East/Show/Camera A/A001") == "East/…/Camera A/A001"
+                    && BackupSource.folderLabel("/Volumes/West/A001") == "West/A001"
+                    && BackupSource.folderLabel("/private/tmp/scratch/East/A001") == "East/A001",
+                    "the picker clipped the drive or the roll name")
+        func menuSource(_ path: String) -> BackupSource {
+            var location = original[0].location
+            location.path = path
+            return BackupSource(location: location, reading: nil)
+        }
+        let west = menuSource("/Volumes/West/First/Camera A/A001")
+        let east = menuSource("/Volumes/East/First/Camera A/A001")
+        let second = menuSource("/Volumes/West/Second/Camera A/A001")
+        let choices = [west, east, second]
+        try require(east.menuTitle(in: choices) == "East/…/Camera A/A001", "the source menu hid the roll")
+        try require(west.menuTitle(in: choices) == west.location.path
+                    && second.menuTitle(in: choices) == second.location.path,
+                    "two copies with the same short name need their full paths")
+        let refused = model.queueBackup(trial, to: target, displayedSource: original[0].location)
+        try require(refused != nil && book.data.backups.isEmpty, "Auto silently switched the source shown to the operator")
+        var changed = trial
+        changed.volumeIDs = nil
+        changed.archiveSources?[paths[1]]?.deviceID = "0"
+        try require(model.backupSources(changed, to: target).count == 1,
+                    "a device with the same folder ID was accepted without the original UUID")
+        changed = trial
+        changed.archiveSources?[paths[1]]?.folderID = "0"
+        try require(model.backupSources(changed, to: target).count == 1,
+                    "replacement with the same path was offered as the verified folder")
+        changed = trial
+        changed.volumeIDs = [paths[1]: UUID().uuidString]
+        try require(model.backupSources(changed, to: target).count == 1,
+                    "replacement with the same folder id on another volume was offered")
+        trial.archiveSources?[paths[0]]?.readBps = 150_000_000
+        trial.archiveSources?[paths[1]]?.readBps = 40_000_000
+        let measured = BackupSource.choose(model.backupSources(trial, to: target), to: target)
+        try require(measured?.choice.method == "readback" && measured?.source.location.path == paths[0],
+                    "a slow SSD won over much faster measured readback")
+        trial.archiveSources?[paths[1]]?.readBps = 148_000_000
+        try require(BackupSource.choose(model.backupSources(trial, to: target), to: target)?.source.location.path == paths[1],
+                    "small differences changed the stable recommendation")
+
+        book.update(roll.project) { $0.secondary = target }
+        try require(book.editRoll(roll.id) { $0.archiveSources = info }, "readback not saved")
+        let control = AppControl(model: model)
+        let reply = await ControlCommandsCheck.done(control, ["command": "backup-sources", "roll": roll.id.uuidString])
+        let rows = reply["backupSources"] as? [[String: Any]]
+        try require(rows?.last?["recommended"] as? Bool == true && rows?.last?["path"] as? String == paths[1],
+                    "agent and picker disagreed on the recommended copy")
+        for invalid in [roll.sourcePath ?? "", target.path, "/missing", ""] {
+            let refusal = await control.perform(["command": "add-backup", "roll": roll.id.uuidString, "from": invalid])
+            try require(refusal["ok"] as? Bool == false && book.data.backups.isEmpty, "unverified source fell back silently")
+        }
+        let queued = await ControlCommandsCheck.done(control, ["command": "add-backup", "roll": roll.id.uuidString,
+                                                                "from": paths[0]])
+        let entry = (queued["backups"] as? [[String: Any]])?.first
+        try require(entry?["sourceChoice"] as? String == "manual" && entry?["source"] as? String == paths[0]
+                    && entry?["waitReason"] != nil, "explicit choice was lost while held")
+        guard let request = book.data.backups.first else { throw ProductionError("No request to retry") }
+        var legacy = request
+        legacy.destination = nested
+        try require(model.backupPlan(legacy) == nil, "a saved archive could write over another original")
+        book.changeBackup(request.id) { $0.state = .done }
+        model.cancelBackup(request)
+        try require(book.data.backups[0].state == .done, "a stale Cancel rewrote a finished copy")
+        book.changeBackup(request.id) { $0.state = .waiting }
+        model.cancelBackup(request)
+        model.retryBackup(book.data.backups[0])
+        try require(book.data.backups[0].source == request.source && book.data.backups[0].sourceChoice == request.sourceChoice,
+                    "retry switched the selected folder")
+    }
+
+    /// Exercise the real dispatcher and archive copy with a simulated second
+    /// transfer. Only the physical-store map is injected for the test folders.
+    private static func dispatchBesideAnotherTransfer(_ model: AppModel, root: URL, drive: URL) throws {
+        let defaults = UserDefaults.standard
+        let mode = defaults.object(forKey: Pref.queueMode)
+        defer { defaults.set(mode, forKey: Pref.queueMode) }
+        let src = root.appendingPathComponent("Another card").path
+        let lane = drive.appendingPathComponent("B002").path
+        for path in [src, lane] {
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        }
+        let plan = try model.buildPlan(src: src, rawRoots: [drive.path], cardLabel: "B002").get()
+        let other = Job(label: "B002", sourcePath: src, destinations: plan.dests)
+        other.phase = .copying
+        other.launchPlanSnapshot = model.journalPlan(plan)
+        other.laneRoots = [lane]
+        model.jobs.append(other)
+        defer { model.jobs.removeAll { $0.id == other.id } }
+        let book = model.shootBook
+        let request = book.data.backups[0]
+        let from = request.source.path, to = request.destination.path
+        var disks = [String: BackupDrive]()
+        for (path, disk) in [(src, "disk1"), (drive.path, "disk2"), (lane, "disk2"), (from, "disk3"), (to, "disk4")] {
+            guard let id = AppModel.fileID(path) else { throw ProductionError("Missing backup check folder") }
+            disks[path] = BackupDrive(fileID: id, disks: [disk])
+        }
+        func mustWait(_ why: String, _ map: [String: BackupDrive]) throws {
+            model.dispatchNextBackup(drives: map)
+            try require(book.data.backups[0].state == .waiting, "archive started despite \(why)")
+        }
+        defaults.set("off", forKey: Pref.queueMode)
+        try mustWait("queue hold", disks)
+        defaults.set("single", forKey: Pref.queueMode)
+        model.resumeDispatch()
+        try mustWait("one at a time", disks)
+        defaults.set("off", forKey: Pref.queueMode)
+        let staged = model.journalPlan(plan)
+        other.launchPlanSnapshot = JournalLaunchPlan(
+            src: staged.src, rawRoots: staged.rawRoots, destinations: staged.destinations,
+            args: staged.args + ["--selection"], enginePython: staged.enginePython, engineRoot: staged.engineRoot,
+            sourceVolumeUUID: staged.sourceVolumeUUID, rootVolumeUUIDs: staged.rootVolumeUUIDs,
+            sourceFileID: staged.sourceFileID, rootFileIDs: staged.rootFileIDs,
+            mirroredFolder: staged.mirroredFolder, organizationFolder: staged.organizationFolder, cardLabel: staged.cardLabel)
+        try mustWait("a selection manifest with its actual source on another disk", disks)
+        other.launchPlanSnapshot = staged
+        var shared = disks
+        shared[to] = BackupDrive(fileID: request.destination.fileID, disks: ["disk2", "disk4"])
+        try mustWait("a shared physical drive", shared)
+        var stale = disks
+        stale[from] = BackupDrive(fileID: "replaced", disks: ["disk3"])
+        try mustWait("a stale drive lookup", stale)
+        other.laneRoots.append(root.path)
+        try mustWait("an additional active destination", disks)
+        other.laneRoots.removeLast()
+        let fm = FileManager.default
+        let day = (request.base as NSString).deletingLastPathComponent
+        let createdDay = !fm.fileExists(atPath: day)
+        try fm.createDirectory(atPath: request.roll, withIntermediateDirectories: true)
+        guard let baseID = AppModel.fileID(request.base), let rollID = AppModel.fileID(request.roll)
+        else { throw ProductionError("Missing archive folders") }
+        var nested = disks
+        try mustWait("a new mount below the output root", nested)
+        nested[request.base] = BackupDrive(fileID: baseID, disks: ["disk4"])
+        nested[request.roll] = BackupDrive(fileID: rollID, disks: ["disk1"])
+        try mustWait("the card folder is mounted on the busy drive", nested)
+        nested[request.roll] = BackupDrive(fileID: "replaced", disks: ["disk4"])
+        try mustWait("the archive folder was replaced", nested)
+        try fm.removeItem(atPath: request.base)
+        if createdDay { try fm.removeItem(atPath: day) }
+        else if let id = AppModel.fileID(day) { disks[day] = BackupDrive(fileID: id, disks: ["disk4"]) }
+        guard let backup = model.backupPlan(request) else { throw ProductionError("Invalid archive plan") }
+        let archive = Job(label: request.label, sourcePath: from, destinations: backup.dests)
+        archive.launchPlanSnapshot = model.journalPlan(backup)
+        archive.phase = .copying
+        archive.laneRoots = [to]
+        model.jobs.append(archive)
+        other.phase = .queued
+        // The card may be the only copy of its footage. It starts even on the
+        // drives the archive is using, and even while the archive is paused.
+        try require(model.activeArchive === archive && model.canLaunchBesideArchive(other, drives: shared),
+                    "a camera card waited for an archive on the same drive")
+        // Only the archive is running for these: the waiting card would refuse its own drive.
+        model.jobs.removeAll { $0.id == other.id }
+        archive.laneRoots = [request.roll]
+        for path in [request.source.path, request.destination.path] {
+            try require(model.assignmentBlockedReason(path, as: .source) != nil, "an archive's drive was offered as a card")
+        }
+        try require(model.assignmentBlockedReason(to, as: .destination) == nil
+                    && model.assignmentBlockedReason((from as NSString).deletingLastPathComponent, as: .destination) == nil,
+                    "a drive an archive is using was refused as a card destination")
+        try require(model.assignmentBlockedReason(from, as: .destination) != nil
+                    && model.assignmentBlockedReason(request.base, as: .destination) != nil,
+                    "a card could be copied into the archive's own folder")
+        archive.laneRoots = [to]
+        model.jobs.append(other)
+        archive.markPaused()
+        try require(model.canLaunchBesideArchive(other, drives: nil), "a camera card waited for a paused archive")
+        model.resume(job: archive)
+        let second = Job(label: request.label, sourcePath: from, destinations: backup.dests)
+        second.launchPlanSnapshot = archive.launchPlanSnapshot
+        second.phase = .queued
+        try require(!model.canLaunchBesideArchive(second, drives: disks), "two archives ran at once")
+        model.jobs.removeAll { $0.id == archive.id }
+        other.phase = .copying
+        model.dispatchNextBackup(drives: disks)
+        try require(book.data.backups[0].state == .running && book.data.backups[0].concurrent == true,
+                    "a verified backup on separate drives did not start")
+    }
+
     private static func integration(model: AppModel, root: URL, drives: [URL]) async throws {
         let source = root.appendingPathComponent("Sound")
         let wav = try Data(contentsOf: source.appendingPathComponent("Boom.wav"))
@@ -204,12 +470,16 @@ extension ShootDayCheck {
         candidate.customLabel = "S001"
         let jobs = try model.queueBatch(plans: [(candidate, plan)]).get()
         guard let sound = jobs.first else { throw ProductionError("No sound job") }
+        model.pauseDispatch()
         try await wait("sound copy") { !sound.isRunning }
         try require(sound.fullyVerified && !sound.safeToWipe,
                     "folder verdict · \(sound.messages.map(\.text)) \(model.journalError ?? "")")
         try require(!book.data.backups.isEmpty, "verified roll did not enter the backup queue · \(sound.messages.map(\.text)) · \(sound.wipeBlockers)")
+        try dispatchBesideAnotherTransfer(model, root: root, drive: drives[1])
         try await wait("archive copy") { book.data.backups[0].state != .waiting && book.data.backups[0].state != .running }
         let backup = book.data.backups[0]
+        try require(backup.sourceChoice?.reading?.folderID == backup.source.fileID.split(separator: ":").last.map(String.init)
+                    && backup.sourceChoice?.method == "only", "verification did not record the archive source folder")
         try require(backup.state == .done && book.data.backups.count == 1,
                     "archive job did not finish · \(backup.message) · \(model.jobs.first?.messages.map(\.text) ?? [])")
         let copy = try Data(contentsOf: URL(fileURLWithPath: backup.roll).appendingPathComponent("Boom.wav"))
@@ -351,6 +621,8 @@ extension ShootDayCheck {
         // A relaunch ends the watch. Nothing can be signed until a new check.
         model = try relaunch(from: model)
         var job = try pending(model, run)
+        try require(live.archiveSources != nil && job.archiveSources == live.archiveSources,
+                    "a relaunch lost which backups were reread")
         try require(job.restoredFromJournal && job.onlyApprovalsPending && !job.awaitingApproval,
                     "a relaunch kept release authority")
         let refused4 = await model.approve(.editorial, for: job, reviewer: "Editor")

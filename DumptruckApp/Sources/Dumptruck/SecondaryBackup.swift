@@ -4,6 +4,10 @@ extension BackupRequest {
     var folder: String { "\(context.day)/Backup \(id.uuidString.prefix(8))" }
     var base: String { (destination.path as NSString).appendingPathComponent(folder) }
     var roll: String { (base as NSString).appendingPathComponent(label) }
+
+    var drivePaths: Set<String>? {
+        BackupDrive.outputPaths(root: destination.path, base: base, label: label)?.union([source.path])
+    }
     /// Work the archive drive still needs. Cancelled copies were a choice.
     var isUnfinished: Bool { state == .waiting || state == .running || state == .failed }
     var archiveStatus: String {
@@ -106,30 +110,36 @@ extension AppModel {
     /// A secondary job always starts from a recorded copy. The original camera
     /// is never used as the archive source, even when the card is still mounted.
     @discardableResult
-    func queueBackup(_ roll: DayRoll, to destination: BackupLocation) -> String? {
+    func queueBackup(_ roll: DayRoll, to destination: BackupLocation, from path: String? = nil,
+                     displayedSource: BackupLocation? = nil) -> String? {
         guard let run = roll.runID, roll.hasCopy else { return "Choose a verified roll." }
         guard !shootBook.data.backups.contains(where: {
             $0.context.parentRun == run && $0.destination == destination && $0.state != .cancelled
         }) else { return "A backup of this roll is already listed for that folder." }
-        guard let source = roll.copyFolders.compactMap({ BackupLocation(path: $0) })
-            .first(where: { !pathsOverlap($0.path, destination.path) }) else {
-            return "Connect a verified copy and choose a separate archive folder."
-        }
+        if let problem = backupParentProblem(run) { return problem }
         // The recent job list is bounded. A retained roll can outlive its
         // job. The engine still requires that run's original receipt and
         // compares every file with it before accepting an archive.
         let job = jobs.first(where: { $0.runID == run })
-        if let job, job.hasCustodyFailure || job.verifiedNeedsAttention
-            || !job.fullyVerified || job.safeWithdrawnByCopyChange {
-            return "This transfer has no current verified record. Verify the copy before scheduling a backup."
-        }
         guard let original = job?.sourcePath ?? roll.sourcePath, !original.isEmpty,
               !pathsOverlap(destination.path, original) else {
             return "Choose a folder on a different drive from the original source."
         }
+        if let problem = backupTargetProblem(destination, day: roll.day, roll: roll) { return problem }
+        let sources = backupSources(roll, to: destination)
+        guard let selected = BackupSource.choose(sources, to: destination, from: path) else {
+            return sources.isEmpty ? unavailableBackupSource(roll, to: destination)
+                : "The chosen folder is not an available verified copy of this roll. Check the source and archive connections."
+        }
+        if let displayedSource, selected.source.location != displayedSource {
+            return "The available copies changed. Check the source shown in From before queuing this backup."
+        }
         let context = ShootContext(project: roll.project, day: roll.day, rules: ClearanceRules(), parentRun: run)
-        let request = BackupRequest(context: context, label: roll.label, source: source,
-                                    destination: destination, scope: roll.scope)
+        let request = BackupRequest(context: context, label: roll.label, source: selected.source.location,
+                                    sourceChoice: selected.choice, destination: destination, scope: roll.scope)
+        if let problem = backupTargetProblem(destination, day: roll.day, roll: roll, output: request.base) {
+            return problem
+        }
         guard shootBook.save({ $0.backups.insert(request, at: 0) }) else {
             return shootBook.error ?? "Could not save the backup request."
         }
@@ -153,14 +163,15 @@ extension AppModel {
 
     func scheduleBackupDispatch() {
         guard shootBook.data.backups.contains(where: { $0.state == .waiting }) else { return }
-        Task { @MainActor [weak self] in self?.dispatchBackupIfIdle() }
+        Task { @MainActor [weak self] in self?.dispatchNextBackup() }
     }
 
     func backupPlan(_ request: BackupRequest) -> LaunchPlan? {
         let src = request.source.path, root = request.destination.path
-        guard request.context.valid, request.context.parentRun != nil,
+        guard request.context.valid, let parent = request.context.parentRun, backupParentProblem(parent) == nil,
               request.source.connected, request.destination.connected,
               !pathsOverlap(src, root),
+              backupTargetProblem(request.destination, day: request.context.day, output: request.base) == nil,
               let srcID = Self.fileID(src), let destID = Self.fileID(root) else { return nil }
         let args = ["-m", "dumptruck.cli", "offload", src, request.base,
                     "--label", request.label, "--json"] + request.context.arguments
@@ -174,22 +185,39 @@ extension AppModel {
         return plan
     }
 
-    func dispatchBackupIfIdle() {
+    func dispatchNextBackup(drives: [String: BackupDrive]? = nil) {
         guard !isDispatchPaused, journalError == nil, shootBook.error == nil,
               orphanRecoveryBlockedReason == nil, engineConfigurationError == nil,
-              mediaTasks.isEmpty, !jobs.contains(where: \.isRunning),
-              !shootBook.data.backups.contains(where: { $0.state == .running }) else { return }
+              mediaTasks.isEmpty, !shootBook.data.backups.contains(where: { $0.state == .running }) else { return }
+        let waiting = shootBook.data.backups.reversed().filter { $0.state == .waiting }
+        guard !waiting.isEmpty, let busy = busyBackupPaths() else { return }
         let staged = (sourcePath.map { [$0] } ?? []) + batchStagingModel.candidates.map(\.path)
-        for request in shootBook.data.backups.reversed() where request.state == .waiting {
+        if !busy.isEmpty && drives == nil {
+            let paths = waiting.filter { $0.source.connected && $0.destination.connected }.compactMap(\.drivePaths)
+            guard !paths.isEmpty else { return }
+            checkBackupDrives(busy.union(paths.joined()))
+            return
+        }
+        for request in waiting {
             guard let plan = backupPlan(request) else { continue }
             if staged.contains(where: {
                 pathsOverlap($0, plan.src) || pathsOverlap($0, plan.rawRoots[0])
             }) { continue }
+            if !busy.isEmpty {
+                guard let drives, let paths = request.drivePaths,
+                      BackupDrive.separate(drives, busy: Array(busy), source: plan.src, target: plan.rawRoots[0],
+                                           archiveLanes: Array(paths.subtracting([plan.src])),
+                                           identity: Self.fileID) else { continue }
+            }
             let candidate = BatchSourceCandidate(path: plan.src)
             candidate.customLabel = request.label
-            guard shootBook.changeBackup(request.id, { $0.state = .running; $0.message = "Queued" })
+            guard shootBook.changeBackup(request.id, {
+                $0.state = .running
+                $0.message = "Queued"
+                $0.concurrent = !busy.isEmpty
+            })
             else { return }
-            switch queueBatch(plans: [(candidate, plan)]) {
+            switch queueBatch(plans: [(candidate, plan)], backupDrives: drives) {
             case .success(let created):
                 if let job = created.first {
                     shootBook.changeBackup(request.id) {
@@ -208,27 +236,42 @@ extension AppModel {
     func backupWaitReason(_ item: BackupRequest) -> String {
         guard item.source.connected, item.destination.connected else { return item.waitReason }
         if isDispatchPaused { return "Queue on hold. Release it in the main window." }
+        if let run = item.context.parentRun, let problem = backupParentProblem(run) { return problem }
+        if let problem = backupTargetProblem(item.destination, day: item.context.day, output: item.base) { return problem }
+        if let issue = journalError ?? shootBook.error ?? orphanRecoveryBlockedReason ?? engineConfigurationError { return issue }
+        if !mediaTasks.isEmpty { return "Waiting for media checks to finish." }
         let staged = (sourcePath.map { [$0] } ?? []) + batchStagingModel.candidates.map(\.path)
         if forDisplay({ staged.contains(where: {
             pathsOverlap($0, item.source.path) || pathsOverlap($0, item.destination.path)
         }) }) { return "This drive is staged in the main window. Remove it there to start this backup." }
+        if jobs.contains(where: \.isRunning) {
+            if UserDefaults.standard.string(forKey: Pref.queueMode) == "single" {
+                return "One at a time. Waiting for other transfers to finish."
+            }
+            if backupDriveCheck.running { return "Checking which drives the other transfers use." }
+            return "Waiting for separate drives or for other transfers to finish."
+        }
         return item.waitReason
     }
 
-    func retryBackup(_ item: BackupRequest) {
-        guard item.state == .failed || item.state == .cancelled else { return }
+    func retryBackup(_ submitted: BackupRequest) {
+        guard let item = shootBook.data.backups.first(where: { $0.id == submitted.id }),
+              item.state == .failed || item.state == .cancelled else { return }
         // Keep any partial copy intact and give the next attempt its own folder.
         shootBook.changeBackup(item.id) {
             $0.id = UUID()
             $0.jobID = nil
+            $0.concurrent = nil
             $0.state = .waiting
             $0.message = ""
         }
         scheduleBackupDispatch()
     }
 
-    func cancelBackup(_ item: BackupRequest) {
-        if let job = jobs.first(where: { $0.id == item.jobID && $0.isRunning }) {
+    func cancelBackup(_ submitted: BackupRequest) {
+        // A request can start or finish while a confirmation sheet is open.
+        guard let item = shootBook.data.backups.first(where: { $0.id == submitted.id }) else { return }
+        if item.state == .running, let job = jobs.first(where: { $0.id == item.jobID && $0.isRunning }) {
             stop(job: job)
         } else if item.state == .waiting {
             shootBook.changeBackup(item.id) { $0.state = .cancelled; $0.message = "Cancelled before copying." }
