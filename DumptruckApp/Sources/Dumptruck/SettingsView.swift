@@ -124,9 +124,9 @@ struct SettingsView: View {
                 .tabItem { Label("Presets", systemImage: "bookmark") }
             ReportSettings()
                 .tabItem { Label("Reports", systemImage: "doc.text.image") }
-            CardSettings()
+            CardSettings(model: model)
                 .tabItem { Label("General", systemImage: "gearshape") }
-            DisplaySettings(model: model)
+            DisplaySettings()
                 .tabItem { Label("Display", systemImage: "textformat.size") }
             EngineSettings()
                 .tabItem { Label("Engine", systemImage: "gearshape.2") }
@@ -159,12 +159,6 @@ private struct IngestPresetSettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            LabeledContent("Preset file") {
-                Text(store.fileURL.lastPathComponent)
-                    .typeFont(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-            }
-
             // A failed delete keeps the preset (the store rolls back) and says
             // why, as the destinations rail's Presets menu does; it used to be
             // discarded, so the row simply stayed with no explanation.
@@ -176,8 +170,10 @@ private struct IngestPresetSettingsView: View {
             }
 
             if store.presets.isEmpty {
-                Label("No named presets yet", systemImage: "bookmark.slash")
+                Label("No presets yet. To make one, set up your destinations in the main window, then choose Presets > Save Current as Preset.",
+                      systemImage: "bookmark")
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             } else {
                 ForEach(store.presets) { preset in
                     VStack(alignment: .leading, spacing: 3) {
@@ -565,6 +561,8 @@ private struct ReportSettings: View {
 // MARK: - Cards
 
 private struct CardSettings: View {
+    let model: AppModel
+    @AppStorage(Pref.checkForUpdates) private var checkForUpdates = true
     @AppStorage(Pref.autoSourceOnMount) private var autoSourceOnMount = false
     @AppStorage(Pref.notifyOnCompletion) private var notifyOnCompletion = true
     @AppStorage(Pref.webhookEnabled) private var webhookEnabled = false
@@ -678,6 +676,17 @@ private struct CardSettings: View {
                     }
                 }
             }
+
+            Section {
+                settingRow(caption: "The daily check sends GitHub your Dumptruck version. It omits job and drive details. You choose when to download and install.") {
+                    HStack {
+                        Toggle("Check for updates daily", isOn: $checkForUpdates)
+                        Spacer()
+                        CheckForUpdatesButton(title: "Check Now", model: model)
+                            .buttonStyle(.bordered)
+                    }
+                }
+            }
         }
         .formStyle(.grouped)
         .onAppear {
@@ -735,7 +744,7 @@ private struct CardSettings: View {
             // Keychain, so showing the failed edit would imply it is active.
             showSavedSecret()
             let reason = (error as? WebhookKeychainError)?.description ?? "macOS Keychain error"
-            webhookSecretError = "Could not save the bearer secret. \(reason). The previous saved secret remains active."
+            webhookSecretError = "Could not save the bearer secret. \(reason). " + (savedBearerSecret.isEmpty ? "Nothing was changed." : "The previous secret is still active.")
         }
     }
 
@@ -779,11 +788,9 @@ private struct CardSettings: View {
 // MARK: - Display
 
 private struct DisplaySettings: View {
-    let model: AppModel
     @AppStorage(Pref.textScale) private var textScaleRaw = TextScale.standard.rawValue
     @AppStorage(Pref.menuBarHUD) private var menuBarHUD = true
     @AppStorage(Pref.simpleView) private var simpleView = true
-    @AppStorage(Pref.checkForUpdates) private var checkForUpdates = true
 
     var body: some View {
         Form {
@@ -803,16 +810,6 @@ private struct DisplaySettings: View {
             Section {
                 settingRow(caption: "Shows active jobs, their total speed, and the most urgent verdict. Clicking it opens Dumptruck.") {
                     Toggle("Show transfer status in the menu bar", isOn: $menuBarHUD)
-                }
-            }
-            Section {
-                settingRow(caption: "The daily check sends GitHub your Dumptruck version. It omits job and drive details. You choose when to download and install.") {
-                    HStack {
-                        Toggle("Check for updates daily", isOn: $checkForUpdates)
-                        Spacer()
-                        CheckForUpdatesButton(title: "Check Now", model: model)
-                            .buttonStyle(.bordered)
-                    }
                 }
             }
         }
@@ -859,7 +856,7 @@ struct EngineSettings: View {
                             Text("Overriding the packaged engine. Clear the field or press Use Packaged Engine to go back.")
                                 .typeFont(.caption).foregroundStyle(Semantics.warningText)
                                 .fixedSize(horizontal: false, vertical: true)
-                            Button("Use Packaged Engine") { engineRoot = ""; testResult = nil }
+                            Button("Use Packaged Engine") { engineRoot = "" }
                         }
                     }
                 }
@@ -869,7 +866,8 @@ struct EngineSettings: View {
                     Button("Test Engine") { testEngine() }
                     if let r = testResult {
                         Text(r).typeFont(.caption).foregroundStyle(
-                            r.hasPrefix("OK") ? Semantics.successText : Semantics.dangerText)
+                            r == "Testing…" ? Color.secondary
+                                : r.hasPrefix("OK") ? Semantics.successText : Semantics.dangerText)
                     }
                 }
             }
@@ -885,11 +883,16 @@ struct EngineSettings: View {
             }
         }
         .formStyle(.grouped)
+        .onChange(of: engineRoot) { _, _ in testResult = nil }
     }
 
     private func testEngine() {
         testResult = "Testing…"
-        Task { @MainActor in testResult = await Self.probe() }
+        let tested = engineRoot
+        Task { @MainActor in
+            let result = await Self.probe()
+            if tested == engineRoot { testResult = result }
+        }
     }
 
     /// Asks the engine the app actually runs, the override or the packaged

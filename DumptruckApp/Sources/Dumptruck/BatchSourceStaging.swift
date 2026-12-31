@@ -540,7 +540,7 @@ public enum BatchSourceStagingError: Error, Equatable, Sendable, CustomStringCon
         case let .sourceIsSymlink(path):
             return "Source at '\(path)' is a symbolic link, which is not permitted."
         case let .sourceIdentityChanged(path):
-            return "Source identity changed while inspecting '\(path)'; batch staging was refused."
+            return "\(volumeRelativePath(path)) changed while Dumptruck was reading it. Add it again."
         case let .duplicateCandidatePath(path):
             return "Duplicate candidate source path detected: '\(path)'."
         case let .duplicateCandidatePin(pin, firstSource, secondSource):

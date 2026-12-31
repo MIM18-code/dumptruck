@@ -190,14 +190,22 @@ private struct BatchRailSection: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Button {
-                model.openBatchWindow()
-            } label: {
-                Text("Review Batch…")
+            HStack(spacing: 6) {
+                Button {
+                    model.openBatchWindow()
+                } label: {
+                    Text("Review Batch…")
+                }
+                .help("Check or change the card names. Start Offload copies every Ready card either way")
+                // The reasons above say to press it.
+                if staging.hasRefusedCard {
+                    Button("Re-check") { staging.startSerialInspection(appModel: model) }
+                        .disabled(staging.isInspecting)
+                        .help("Inspect every card again against the current destinations")
+                }
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .help("Check or change the card names. Start Offload copies every Ready card either way")
         }
         .modifier(RailRowStyle())
     }

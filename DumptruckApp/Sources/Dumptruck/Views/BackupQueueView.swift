@@ -35,7 +35,7 @@ struct BackupQueueView: View {
                     }
                     if let destination {
                         HStack {
-                            Label(destination.connected ? "Connected" : "Waiting for drive",
+                            Label(destination.connected ? "Connected" : "Drive or folder not found",
                                   systemImage: "externaldrive")
                             Text(destination.path).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(destination.path)
                             Spacer()

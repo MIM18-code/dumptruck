@@ -272,6 +272,15 @@ require(AppModel.settleTermination(cleanExit, exitStatus: 0, uncaughtSignal: fal
         "a clean complete exit did not ask to open the report")
 require(cleanExit.verdict == .safeToWipe && cleanExit.phase == .done,
         "a clean complete exit did not publish the pending SAFE")
+let cutShort = Job(label: "A001", sourcePath: "/Volumes/CARD", destinations: ["/Volumes/ONE", "/Volumes/TWO"])
+cutShort.phase = .reports
+cutShort.sawEngineHello = true
+cutShort.engineProtocolOK = true
+cutShort.sawAttestation = true
+cutShort.error("ONE disconnected")
+AppModel.settleTermination(cutShort, exitStatus: 9, uncaughtSignal: true, streamFailed: false, stderr: "")
+require(cutShort.verdict == .failed && cutShort.messages.contains { $0.text.contains("before Dumptruck's final check") },
+        "a run that died before its final check did not say so")
 let nonzeroExit = settleReadyJob()
 require(!AppModel.settleTermination(nonzeroExit, exitStatus: 1, uncaughtSignal: false,
                                     streamFailed: false, stderr: ""),

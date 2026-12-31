@@ -40,6 +40,8 @@ package enum DumptruckChecks {
         try IngestPresetCheck.run()
         print("IngestPresetCheck: PASS")
 
+        try await JobFailureCheck.run()
+
         try JobJournalCheck.run()
         print("JobJournalCheck: PASS")
 

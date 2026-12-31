@@ -127,6 +127,24 @@ class CatalogTest(unittest.TestCase):
         self.assertFalse(catalog.detail(self.db, uid)["clip"]["flagged"])
         self.assertEqual(catalog.detail(self.db, uid, **scope)["notes"], "Keep")
 
+    def test_a_roll_offloaded_twice_is_marked_on_every_page(self):
+        self.transfer(self.card, self.a)
+        self.transfer(self.card, self.c, project="West End pickup")
+        catalog.refresh(self.db)
+        self.assertFalse(any(row["repeated"] for row in catalog.search(self.db)["rows"]))
+        self.transfer(self.card, self.b)
+        catalog.refresh(self.db)
+        total = catalog.search(self.db, project="West End")["total"]
+        with patch.object(catalog, "PAGE_SIZE", total // 2):
+            for offset in (0, total // 2):
+                rows = catalog.search(self.db, project="West End", offset=offset)["rows"]
+                self.assertEqual(len({row["run"] for row in rows}), 1)
+                self.assertTrue(all(row["repeated"] and row["generated"] for row in rows))
+        self.assertFalse(any(row["repeated"] for row in catalog.search(self.db, project="West End pickup")["rows"]))
+        plan = " ".join(step["detail"] for step in self.db.execute(
+            "EXPLAIN QUERY PLAN SELECT 1 FROM clips WHERE day='' AND project='' AND label='' AND relative='' AND id<>''"))
+        self.assertIn("clip_repeat", plan)
+
     def test_cross_day_search_copy_locations_and_notes_offline(self):
         run = self.transfer(self.card, self.a)
         self.transfer(self.card, self.b, "S002", "2026-10-04")

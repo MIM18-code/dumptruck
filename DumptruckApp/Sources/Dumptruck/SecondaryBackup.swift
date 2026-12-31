@@ -22,8 +22,8 @@ extension BackupRequest {
 
     @MainActor
     var waitReason: String {
-        if !source.connected { return "Reconnect the drive with the source copy." }
-        if !destination.connected { return "Reconnect the drive with the original archive folder." }
+        if !source.connected { return "Can’t find the source copy. Reconnect its drive, or put the folder back where it was." }
+        if !destination.connected { return "Can’t find the archive folder. Reconnect its drive, or put the folder back where it was." }
         return "Waiting for other transfers to finish."
     }
 }
@@ -99,7 +99,11 @@ extension ShootBook {
                 row.message = row.roll
             } else {
                 row.state = job.stopRequested ? .cancelled : .failed
-                row.message = job.messages.last(where: { $0.severity == .error })?.text
+                let driveGone = AppModel.destinationDriveIsGone(row.destination.path, mountedVolumePaths: AppModel.mountedVolumePaths())
+                let plain = job.archiveSourceNote ?? job.archiveFix(driveGone: driveGone).flatMap { fix in
+                    job.failure(canRetry: false).map { "\($0.headline) \(fix), then choose Retry to make the archive copy again." }
+                }
+                row.message = plain ?? job.messages.last(where: { $0.severity == .error })?.text
                     ?? "The archive copy needs checking. Inspect its job history before retrying."
             }
         }
@@ -145,6 +149,16 @@ extension AppModel {
         }
         scheduleBackupDispatch()
         return nil
+    }
+
+    /// One confirmed difference in a backup is enough to withdraw clearance
+    /// from every job that counts on it, as Verify Old Copies does.
+    func recordDamagedArchiveSource(_ job: Job) {
+        let clips = job.damagedArchiveClips
+        guard !clips.isEmpty else { return }
+        recordLaterVerification(folder: job.sourcePath,
+                                summary: .init(passed: 0, failed: clips, missing: [], new: [],
+                                               unverifiable: [], chainProblems: [], seconds: 0))
     }
 
     func recordBackupState(_ job: Job) {

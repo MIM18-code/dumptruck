@@ -45,7 +45,8 @@ struct ShootDayView: View {
                 }
             }
             .frame(minWidth: 740, maxWidth: .infinity, minHeight: 520, maxHeight: .infinity)
-            .navigationTitle(book.section.rawValue)
+            .navigationTitle("Shoot Day")
+            .navigationSubtitle(book.section.rawValue)
         }
     }
 }
@@ -94,8 +95,7 @@ private struct RollCallView: View {
                 }
                 .labelsHidden().fixedSize()
                 Spacer()
-                Button { adding = true } label: { Label("Expected Rolls", systemImage: "plus") }
-                    .disabled(filter != nil)
+                Button(action: addExpected) { Label("Expected Rolls", systemImage: "plus") }
                     .help("Add camera or sound rolls to the active day")
                 Button { export(visible) } label: {
                     Label("Export CSV (\(visible.count))", systemImage: "square.and.arrow.up")
@@ -135,7 +135,7 @@ private struct RollCallView: View {
                 } description: {
                     Text("Enter the rolls you expect from camera and sound. Offloads appear here automatically.")
                 } actions: {
-                    Button("Add Expected Rolls…") { adding = true }.buttonStyle(.borderedProminent)
+                    Button("Add Expected Rolls…", action: addExpected).buttonStyle(.borderedProminent)
                 }
             } else {
                 HSplitView {
@@ -164,6 +164,14 @@ private struct RollCallView: View {
             book.selectedRoll = nil
             showing = .all
         }
+    }
+
+    /// New rolls go to the active day, so show that day first.
+    private func addExpected() {
+        filter = nil
+        book.selectedRoll = nil
+        showing = .all
+        adding = true
     }
 
     private func rollList(_ visible: [DayRoll]) -> some View {
@@ -282,8 +290,9 @@ private struct ExpectedRollSheet: View {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Add Rolls") {
+                    if let refusal = ShootBook.labelRefusal(names) { note = refusal; return }
                     let count = book.expect(names, department: department, context: context)
-                    if count == 0 { note = book.error ?? "Enter at least one new, valid roll label." }
+                    if count == 0 { note = book.error ?? ShootBook.noNewLabels }
                     else { dismiss() }
                 }.keyboardShortcut(.defaultAction)
                     .disabled(trimmed(department).isEmpty)
@@ -311,13 +320,16 @@ private struct RollDetail: View {
                 if let job {
                     RollDecision(job: job)
                 } else if roll.runID != nil {
-                    Text("This offload is no longer in the job history. Offload the card again before you reuse it.")
+                    Text(roll.stage == .returned ? "This offload is no longer in the job history."
+                         : "This offload is no longer in the job history. Offload the card again before you reuse it.")
                         .foregroundStyle(.secondary)
                 }
                 if !roll.destinations.isEmpty {
-                    let driveUnit = roll.copies == 1 ? "drive" : "drives"
-                    Text("\(roll.copies) independent \(driveUnit) verified, \(ByteCountFormatter.string(fromByteCount: roll.bytes, countStyle: .file))")
-                        .typeFont(.headline)
+                    if roll.hasCopy {
+                        let driveUnit = roll.copies == 1 ? "drive" : "drives"
+                        Text("\(roll.copies) independent \(driveUnit) verified, \(ByteCountFormatter.string(fromByteCount: roll.bytes, countStyle: .file))")
+                            .typeFont(.headline)
+                    }
                     ForEach(roll.copyFolders, id: \.self) { root in
                         Button {
                             book.verifyPath = root
@@ -425,7 +437,7 @@ private struct RollDecision: View {
             } else {
                 Label(job.restoredFromJournal && !job.onlyApprovalsPending ? "Past offload check" : "Keep the card",
                       systemImage: "lock.fill").foregroundStyle(Semantics.warningText).typeFont(.headline)
-                if let why = job.destinationAuthorityWithdrawn { Text(why) }
+                if let why = job.destinationAuthorityWithdrawn ?? model.liveClearanceNote(for: job) { Text(why) }
                 ForEach(job.wipeBlockers.filter { reason in
                     !reason.hasPrefix("Pending approval:") &&
                         !(job.isFolderOffload && Job.isRoutineWipeBlocker(reason) && !reason.hasPrefix("selected folder:"))

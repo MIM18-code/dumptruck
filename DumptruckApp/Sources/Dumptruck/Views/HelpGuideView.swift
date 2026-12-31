@@ -84,6 +84,13 @@ struct HelpGuideView: View {
                     To back up the rest, use the folder menu on the source \
                     and choose Use All of followed by the card name.
 
+                    ARCHIVE COPY VERIFIED means the backup came from a \
+                    drive, not a card. It never makes a card safe to clear. \
+                    ARCHIVE COPY FAILED means the archive drive had a \
+                    problem. It doesn't change the card's result. If the \
+                    backup it read may be damaged, the archive job says \
+                    FAILED · KEEP CARD instead.
+
                     VERIFIED · KEEP CARD means a check needs attention. Read the \
                     message under the verdict. If a backup has changed, keep \
                     the original and check the affected drive.
@@ -451,6 +458,11 @@ struct HelpGuideView: View {
                     lives in the macOS Keychain, not in preferences. Send \
                     Test posts a sample payload marked TEST. Redirects are \
                     never followed, so enter the final URL.
+
+                    Check for updates daily asks GitHub once a day and shows \
+                    a notice above the jobs when an update is available. The \
+                    request includes the Dumptruck version and omits job and \
+                    drive details. Check Now works even with daily checks off.
                     """)
 
                     section("Display", """
@@ -459,11 +471,6 @@ struct HelpGuideView: View {
                     truncate rather than reflow. The menu bar toggle controls \
                     the truck in the menu bar. Simple view (also in the View \
                     menu) hides speed graphs and step detail.
-
-                    Check for updates daily asks GitHub once a day and shows \
-                    a notice above the jobs when an update is available. The \
-                    request includes the Dumptruck version and omits job and \
-                    drive details. Check Now works even with daily checks off.
                     """)
 
                     section("Engine", """

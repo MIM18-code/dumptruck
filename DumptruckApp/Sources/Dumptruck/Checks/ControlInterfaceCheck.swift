@@ -255,6 +255,10 @@ enum ControlInterfaceCheck {
                     && model.destinationWarnings.first?.contains("is read-only, so the copy will fail there.") == true
                     && (warned["volumes"] as? [[String: Any]])?.first?["readOnly"] as? Bool == true,
                 "a read-only destination was not reported: \(warned)")
+        model.volumes = [Volume(path: destStd, name: "SMALL", isEjectable: true, isExternal: true, isLocal: true,
+                                isReadOnly: false, totalBytes: 10, freeBytes: 1)]
+        require((control.bench(model)["warnings"] as? [String] ?? []) == [model.stagedSpaceWarning].compactMap { $0 },
+                "the control bench and the window disagree about free space")
         model.volumes = writable
 
         // A mirrored folder typed relative to a drive: by the drive's name,
@@ -418,6 +422,13 @@ enum ControlInterfaceCheck {
         require(keptJob["keepCardNote"] as? String == "Keep the card. Clearing it requires two independent backups."
                     && keptJob["keepReasons"] as? [String] == kept.wipeBlockers.map(Job.plainWipeBlocker),
                 "a verified card lost the reason to keep it: \(keptJob)")
+        kept.launchPlanSnapshot = JournalLaunchPlan(
+            src: "/Volumes/CARD", rawRoots: [], destinations: [], args: [], enginePython: "", engineRoot: "",
+            sourceVolumeUUID: nil, rootVolumeUUIDs: [], sourceFileID: nil, rootFileIDs: [], mirroredFolder: "",
+            organizationFolder: "", cardLabel: "D001",
+            shoot: ShootContext(project: "", day: "2026-12-31", rules: ClearanceRules(), parentRun: UUID()))
+        require(control.job(model, kept)["keepReasons"] == nil, "an archive copy listed reasons to keep a card")
+        kept.launchPlanSnapshot = nil
         let oneDrive = control.ejectRefusal(model, cardVolume, [:])
         require(oneDrive?["needs"] as? String == "confirm", "a one-drive eject did not ask for confirm")
         require((oneDrive?["error"] as? String)?.contains("keep this card and don't format it") == true,

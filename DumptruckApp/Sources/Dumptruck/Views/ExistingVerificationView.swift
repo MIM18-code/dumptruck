@@ -69,8 +69,8 @@ struct ExistingVerificationView: View {
                 .typeFont(.subheadline)
                 .foregroundStyle(.secondary)
             Text("This verifies the selected card folder only. It never marks a source card safe to clear.")
-                .typeFont(Typo.safety)
-                .foregroundStyle(Semantics.warningText)
+                .typeFont(.subheadline)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -158,13 +158,17 @@ struct ExistingVerificationView: View {
                             .foregroundStyle(Semantics.successText)
                     }
                 case .failed:
-                    Label("FAILED", systemImage: "exclamationmark.octagon.fill")
+                    // A cancelled check, or one that never started, found
+                    // nothing wrong with the copy.
+                    let checked = model.summary != nil
+                    Label(checked ? "FAILED" : "NOT CHECKED",
+                          systemImage: checked ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
                         .typeFont(.headline.weight(.semibold))
-                        .foregroundStyle(Semantics.dangerText)
+                        .foregroundStyle(checked ? Semantics.dangerText : Semantics.warningText)
                     if let reason = model.failureReason {
                         Text(reason)
                             .typeFont(Typo.safetyBody)
-                            .foregroundStyle(Semantics.dangerText)
+                            .foregroundStyle(checked ? Semantics.dangerText : Semantics.warningText)
                             .textSelection(.enabled)
                     }
                     if !model.stderrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -180,7 +184,7 @@ struct ExistingVerificationView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 2)
             .accessibilityElement(children: .contain)
-            .accessibilityLabel("Verification status \(model.status.label)")
+            .accessibilityLabel("Verification status \(model.status == .failed && model.summary == nil ? "NOT CHECKED" : model.status.label)")
         }
     }
 

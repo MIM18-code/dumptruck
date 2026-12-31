@@ -333,6 +333,13 @@ final class ShootBook: ObservableObject {
         save { edit(&$0.profiles[project, default: ProjectSettings()]) }
     }
 
+    static let noNewLabels = "Enter at least one roll label that isn’t already listed for this day."
+
+    static func labelRefusal(_ names: String) -> String? {
+        names.contains("/") || names.contains("\\")
+            ? "Roll labels can’t contain / or \\. Separate rolls with commas or new lines." : nil
+    }
+
     @discardableResult
     func expect(_ names: String, department: String, context: ShootContext) -> Int {
         var rows: [DayRoll] = []

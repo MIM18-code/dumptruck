@@ -8,6 +8,15 @@ struct AuditRow: Identifiable {
     var repairUnavailable: String?
     var id: String { path }
 
+    /// A failed repair uses up its confirmation. The next one needs a new check.
+    var repairNeedsNewCheck: Bool {
+        summary.chainProblemsCount + summary.unverifiableCount + summary.newCount == 0
+    }
+    var nextStep: String {
+        repairNeedsNewCheck ? "Check this roll again, then repair it from another copy."
+            : "Fix any checksum list errors, unreadable paths or extra files, then run the check again."
+    }
+
     static let repairAdvice = """
         Dumptruck checks each replacement against the original checksums and moves displaced files to a recovery folder. \
         If it can’t read the backup record or a replacement fails, it may check that whole backup roll and withdraw clearance. \
@@ -62,6 +71,11 @@ final class DriveAudit: ObservableObject {
             arguments = ["audit", folder]
             media = [folder]
             select(folder)
+            var isFolder: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: folder, isDirectory: &isFolder), isFolder.boolValue else {
+                task.error = "Dumptruck can’t find this folder. Reconnect its drive and click Run Check, or choose the folder again."
+                return
+            }
         }
         result = nil
         recovery = nil
@@ -117,7 +131,10 @@ final class DriveAudit: ObservableObject {
                     }
                     clean = total > 0 && failed == 0 && skipped == 0
                     let unit = total == 1 ? "roll" : "rolls"
-                    result = "\(total - failed) of \(total) \(unit) verified" + (skipped > 0 ? ". Scan incomplete." : "")
+                    // With nothing found, the one skip is the folder itself.
+                    result = total == 0
+                        ? "No rolls with saved checksums found." + (skipped > 1 ? " Scan incomplete." : "")
+                        : "\(total - failed) of \(total) \(unit) verified" + (skipped > 0 ? ". Scan incomplete." : "")
                 }
                 complete = true
             default: throw invalid
@@ -138,6 +155,8 @@ struct DriveAuditView: View {
     @State private var selection: String?
     @State private var pending: AuditRow?
     @State private var donor: String?
+    /// The copy asked for while another check was running.
+    @State private var skipped: String?
 
     init(book: ShootBook) {
         self.book = book
@@ -170,6 +189,10 @@ struct DriveAuditView: View {
             if task.running {
                 Text(task.detail.isEmpty ? "Reading saved checksums…" : task.detail)
                     .lineLimit(1).truncationMode(.middle).monospacedDigit()
+                if let skipped {
+                    Text("Another check is running. When it finishes, open \(skipped) again to check it.")
+                        .foregroundStyle(Semantics.warningText)
+                }
             }
             if let status = audit.result { Text(status).typeFont(.headline) }
             if let error = task.error { Text(error).foregroundStyle(Semantics.dangerText).textSelection(.enabled) }
@@ -209,8 +232,8 @@ struct DriveAuditView: View {
                                         pending = row
                                     }
                                 }.disabled(task.running)
-                            } else {
-                                Text("Fix any checksum list errors, unreadable paths or extra files, then run the check again.")
+                            } else if row.repairUnavailable == nil, !(row.repairNeedsNewCheck && task.running) {
+                                Text(row.nextStep)
                                     .foregroundStyle(.secondary)
                             }
                         }
@@ -219,7 +242,11 @@ struct DriveAuditView: View {
                                 .typeFont(.caption).foregroundStyle(Semantics.warningText)
                         }
                     } else {
-                        Text("Select a roll to see its checksum results.").foregroundStyle(.secondary)
+                        if !audit.rows.isEmpty {
+                            Text("Select a roll to see its checksum results.").foregroundStyle(.secondary)
+                        } else if !task.running, audit.result == nil, task.error == nil {
+                            Text("Choose a folder or drive, then click Run Check.").foregroundStyle(.secondary)
+                        }
                     }
                     Spacer()
                 }.padding(16).frame(minWidth: 280, maxWidth: .infinity, alignment: .leading)
@@ -233,6 +260,7 @@ struct DriveAuditView: View {
         .padding(20)
         .onAppear { useSelectedPath() }
         .onChange(of: book.verifyPath) { _, _ in useSelectedPath() }
+        .onChange(of: task.running) { _, running in if !running { skipped = nil } }
         .onChange(of: audit.rows.count) { _, _ in
             if selected == nil { selection = audit.rows.first?.path }
         }
@@ -247,9 +275,9 @@ struct DriveAuditView: View {
     }
 
     private func useSelectedPath() {
-        if let path = book.verifyPath, !task.running {
-            audit.select(path)
-            book.verifyPath = nil
-        }
+        guard let path = book.verifyPath else { return }
+        book.verifyPath = nil
+        if !task.running { audit.select(path) }
+        else if path != audit.folder { skipped = (path as NSString).lastPathComponent }
     }
 }

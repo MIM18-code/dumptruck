@@ -55,6 +55,7 @@ def connect():
         CREATE INDEX IF NOT EXISTS clip_hash ON clips(digest,bytes);
         CREATE INDEX IF NOT EXISTS clip_run ON clips(run);
         CREATE INDEX IF NOT EXISTS clip_date ON clips(day DESC,generated DESC,relative);
+        CREATE INDEX IF NOT EXISTS clip_repeat ON clips(relative,day,label,project);
         CREATE TABLE IF NOT EXISTS copies (
             id TEXT REFERENCES clips ON DELETE CASCADE,
             root TEXT NOT NULL, path TEXT NOT NULL, state TEXT NOT NULL,
@@ -199,7 +200,7 @@ def facts(probe):
 def summary(row):
     probe = metadata(row)
     return {**{k: row[k] for k in ("id", "run", "project", "day", "camera", "reel", "label",
-                                   "bytes", "relative", "status", "digest")},
+                                   "bytes", "relative", "status", "digest", "generated")},
             "timecode": _text(probe.get("timecode")), "spec": facts(probe),
             "flagged": bool(row["flagged"]), "secondary": bool(row["secondary"])}
 
@@ -228,7 +229,15 @@ def search(db, query="", run="", flagged=False, offset=0, issues=False, *, proje
                        values).fetchone()[0]
     rows = db.execute(_SELECT + clause + " ORDER BY c.day DESC,c.generated DESC,c.relative,c.id"
                       " LIMIT ? OFFSET ?", [*values, PAGE_SIZE, max(0, offset)])
-    return dict(total=total, pageSize=PAGE_SIZE, rows=[summary(row) for row in rows])
+    return dict(total=total, pageSize=PAGE_SIZE,
+                rows=[{**summary(row), "repeated": _repeated(db, row)} for row in rows])
+
+
+def _repeated(db, row):
+    """Another offload lists this clip under the same roll, on this page or any other."""
+    return db.execute("""SELECT 1 FROM clips WHERE day=? AND project=? AND label=? AND relative=?
+                         AND secondary=? AND id<>? LIMIT 1""",
+                      [row[k] for k in ("day", "project", "label", "relative", "secondary", "id")]).fetchone() is not None
 
 
 def copies(db, row, *, path=None):

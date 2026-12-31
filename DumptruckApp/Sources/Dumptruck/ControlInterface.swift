@@ -526,7 +526,7 @@ final class AppControl {
             return record
         }]
         guard failed.count < added.count else { return refused(why.joined(separator: " "), reply) }
-        let notes = why + [model.lastSetupError].compactMap { $0 } + model.destinationWarnings
+        let notes = why + [model.lastSetupError].compactMap { $0 } + model.destinationWarnings + [model.stagedSpaceWarning].compactMap { $0 }
         if !notes.isEmpty { reply["note"] = notes.joined(separator: " ") }
         reply["queued"] = queued.map(\.id.uuidString)
         reply["held"] = model.isDispatchPaused
@@ -656,10 +656,10 @@ final class AppControl {
         guard settings == nil || settings == "current" || settings == "saved" else {
             return refused("settings is \"current\" or \"saved\", not \"\(settings ?? "")\".")
         }
-        // Stage Retry is offered only on a finished card with a saved plan.
+        // Retry is offered only on a finished card with a saved plan.
         // Asking the model anyway would disarm a retry already staged.
         if job.isRunning {
-            return refused("\(job.label) is still running; Stage Retry is offered once it ends.",
+            return refused("\(job.label) is still running. Retry will be available when it finishes.",
                            ["job": self.job(model, job)])
         }
         if job.launchPlanSnapshot == nil {
@@ -907,7 +907,7 @@ final class AppControl {
         if let proposal = model.continuationProposal {
             out["continues"] = ["folders": proposal.cardRoots, "missing": proposal.unreachablePriors] as [String: Any]
         }
-        let warnings = model.destinationWarnings
+        let warnings = model.destinationWarnings + [model.stagedSpaceWarning].compactMap { $0 }
         if !warnings.isEmpty { out["warnings"] = warnings }
         if landing { out.merge(cardFolders(model)) { _, new in new } }
         if let i = model.inspection {
@@ -974,7 +974,11 @@ final class AppControl {
         out["clearanceCheckAbandoned"] = !job.isRunning && job.destinationCheckAbandoned
         if !job.isRunning {
             if let note = JobHeaderBand.keepCardNote(for: job) { out["keepCardNote"] = note }
-            if !job.wipeBlockers.isEmpty { out["keepReasons"] = job.wipeBlockers.map(Job.plainWipeBlocker) }
+            if !job.wipeBlockers.isEmpty, !job.isVerifiedArchive { out["keepReasons"] = job.wipeBlockers.map(Job.plainWipeBlocker) }
+        }
+        if !job.isRunning, let failure = job.failure(canRetry: job.launchPlanSnapshot != nil) {
+            out["failure"] = failure.headline
+            if let next = model.wasOffloadedAgain(job) ? Job.repeatedLine : failure.nextStep { out["nextStep"] = next }
         }
         if !job.isRunning, job.verdict == .safeToWipe {
             out["verdictCurrent"] = model.isCurrentSourceVerdict(job)

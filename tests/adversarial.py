@@ -2598,6 +2598,10 @@ def scenario_ctl_client(base):
         code, out, err = say(["--socket", "job.sock", "job", "A001"])
         check("job lists every reason to keep the card", "reason: Reason one.\n  reason: Reason two." in out, out + err)
 
+        _ctl_listener("failed.sock", [reply(verdict="failed", failure="X9 disconnected.", nextStep="Reconnect it.")])
+        code, out, err = say(["--socket", "failed.sock", "job", "A001"])
+        check("a failed job says why and what to do", "X9 disconnected. Reconnect it." in out, out + err)
+
         # Error cases end in exit 3 with a reason, never a traceback.
         code, err = run(["--socket", "x" * 120 + ".sock", "status"])
         check("ctl names the 103-byte limit for a long socket path",

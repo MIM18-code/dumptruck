@@ -6,10 +6,23 @@ struct CatalogClip: Codable, Identifiable {
     let id, run, project, day, label, camera, reel, relative, status, digest, timecode, spec: String
     let bytes: Int64
     let flagged, secondary: Bool
+    /// When the offload that recorded this clip wrote its receipt.
+    let generated: String?
+    /// Another offload lists this clip under the same roll. Search results only.
+    let repeated: Bool?
     var name: String { (relative as NSString).lastPathComponent }
     var passed: Bool { status == "Passed" || status == "Quick pass" }
     var heading: String {
         [day, project, label, secondary ? "Archive" : ""].filter { !$0.isEmpty }.joined(separator: ", ")
+    }
+    /// The offload time, for a roll that was offloaded more than once.
+    var offloadTime: String {
+        // Receipts carry fractions of a second, which older macOS versions won't parse by default.
+        guard let date = generated.flatMap({ text in
+            (try? Date(text, strategy: .iso8601.year().month().day().timeZone(separator: .colon)
+                .time(includingFractionalSeconds: true))) ?? (try? Date(text, strategy: .iso8601))
+        }) else { return "" }
+        return "Offloaded " + date.formatted(date: .omitted, time: .shortened)
     }
 }
 
@@ -19,8 +32,12 @@ struct ClipLocation: Codable, Identifiable {
     let roll, day: String?
     var id: String { path }
     var label: String {
-        let copyState = state == "size-only" ? "Size only" : state.capitalized
-        return [online ? "Mounted" : "Offline", secondary ? "Archive" : "Copy", copyState]
+        let copyState = switch state {
+        case "size-only": "Size check only"
+        case "skipped": "Already copied"
+        default: state.capitalized
+        }
+        return [online ? "Connected" : "Offline", secondary ? "Archive" : "Copy", copyState]
             .joined(separator: ", ")
     }
 
@@ -291,13 +308,17 @@ struct ClipCatalogView: View {
                                         .foregroundStyle(clip.passed ? Semantics.successText : Semantics.warningText)
                                 }
                             }
-                            Text(clip.heading).lineLimit(1).foregroundStyle(.secondary)
+                            Text(clip.repeated == true && !clip.offloadTime.isEmpty
+                                 ? "\(clip.heading), \(clip.offloadTime)" : clip.heading)
+                                .lineLimit(1).foregroundStyle(.secondary)
                             if !clip.timecode.isEmpty { Text(clip.timecode).typeFont(.caption.monospacedDigit()) }
                         }.tag(clip.id).padding(.vertical, 4)
                     }.overlay {
                         if !search.running && library.page?.rows.isEmpty == true {
                             ContentUnavailableView("No matching clips", systemImage: "film",
-                                                   description: Text("Clips appear here after an offload finishes."))
+                                                   description: Text(library.query.isEmpty && library.filter == .all
+                                                       ? "Clips appear here after an offload finishes."
+                                                       : "Try another search or filter."))
                         }
                     }
                     if let page = library.page {
@@ -312,16 +333,18 @@ struct ClipCatalogView: View {
                                 .disabled(library.offset + page.rows.count >= page.total)
                         }.typeFont(.caption).padding(.horizontal, 6)
                     }
-                }.frame(minWidth: 260, idealWidth: 310)
+                }.frame(minWidth: 260, idealWidth: 310, maxHeight: .infinity)
                 if let detail = library.detail {
-                    ClipInspector(data: detail, library: library, busy: qc.running || details.running)
+                    ClipInspector(data: detail, library: library, busy: qc.running || details.running, saving: details.running)
                         .id(detail.clip.id).frame(minWidth: 370)
                 } else {
                     ContentUnavailableView("Select a clip", systemImage: "play.rectangle",
                         description: Text("Review picture and sound, run technical checks or flag a take."))
-                        .frame(minWidth: 350, maxWidth: .infinity)
+                        .frame(minWidth: 350, maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
+            // Before the first list arrives, the panes sat at the bottom of the window.
+            .frame(maxHeight: .infinity)
         }.padding(20)
         .onAppear { library.search(model, run: book.clipRun) }
         .onChange(of: book.clipRun) { _, value in library.search(model, run: value) }
@@ -335,6 +358,7 @@ private struct ClipInspector: View {
     let data: ClipDetails
     @ObservedObject var library: ClipLibrary
     let busy: Bool
+    let saving: Bool
     @State private var chosen: String?
     @State private var player: AVPlayer?
     @State private var preview: URL?
@@ -369,6 +393,10 @@ private struct ClipInspector: View {
                         Button("Quick Check Roll") { library.scan(model, clip: clip, location: loc, wholeRoll: true, quick: true) }
                             .disabled(busy || loc.run != clip.run)
                             .help("Look for damaged frames in every ProRes clip on this roll. Much faster than Check Roll, but picture only.")
+                    }
+                    if loc.run != clip.run {
+                        Text("This copy belongs to another offload. To check this roll, connect one of its drives, refresh, and choose a copy under Recorded copies.")
+                            .typeFont(.caption).foregroundStyle(.secondary)
                     }
                 } else {
                     Label("Offline. Connect a listed drive and refresh.", systemImage: "externaldrive")
@@ -427,13 +455,13 @@ private struct ClipInspector: View {
                         library.show(model, save: (draft.option == clip.flagged ? nil : draft.option,
                                                    draft.notes == data.notes ? nil : draft.notes))
                     }
-                    .disabled(busy || !draft.changed)
+                    .disabled(saving || !draft.changed)
                 }
                 TextField("Notes for editorial", text: $draft.notes, axis: .vertical)
                     .textFieldStyle(.roundedBorder).lineLimit(2...6)
                 Divider()
                 Text("Recorded copies").typeFont(.headline)
-                Text("Locations come from receipts. Mounted means a file is present. Run a check to confirm its contents.")
+                Text("Locations come from receipts. Connected means the file is present. Run a check to confirm its contents.")
                     .typeFont(.caption).foregroundStyle(.secondary)
                 ForEach(ownCopies) { copyRow($0) }
                 if !matches.isEmpty {

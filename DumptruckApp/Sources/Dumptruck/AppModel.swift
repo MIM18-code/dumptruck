@@ -299,6 +299,7 @@ final class AppModel: ObservableObject {
             }
             refreshCandidateSnapshots()
             refreshSameDriveSnapshot()
+            measureFolderSpace()
             // Cards waiting in the batch were held for "no destinations";
             // re-inspect them here, not in the batch window, because that
             // window is no longer forced open by rail drops. Only on a real
@@ -631,7 +632,11 @@ final class AppModel: ObservableObject {
             let mountedPath = (note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL)?.path
             Task { @MainActor in
                 guard let self else { return }
-                if let mountedPath { self.mountAppearanceCache.removeValue(forKey: mountedPath) }
+                if let mountedPath {
+                    self.mountAppearanceCache.removeValue(forKey: mountedPath)
+                    self.forgetCameraCard(mountedPath)
+                    self.unmountedPaths.remove(mountedPath)
+                }
                 self.refreshVolumes()
                 if UserDefaults.standard.bool(forKey: Pref.autoSourceOnMount),
                    self.sourcePath == nil,
@@ -656,7 +661,11 @@ final class AppModel: ObservableObject {
             // device name, so it must not inherit the old appearance time.
             let unmountedPath = (note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL)?.path
             Task { @MainActor in
-                if let unmountedPath { self?.mountAppearanceCache.removeValue(forKey: unmountedPath) }
+                if let unmountedPath {
+                    self?.mountAppearanceCache.removeValue(forKey: unmountedPath)
+                    self?.forgetCameraCard(unmountedPath)
+                    self?.unmountedPaths.insert(unmountedPath)
+                }
                 self?.refreshVolumes()
             }
         }
@@ -821,6 +830,50 @@ final class AppModel: ObservableObject {
         return true
     }
 
+    /// Mounted volumes laid out like a camera card. For the shelf's icon,
+    /// order and size line only: never a role, and never a safety fact.
+    @Published private(set) var cameraCardPaths: Set<String> = []
+    /// Volumes macOS reported unmounted and not yet back. A running copy's
+    /// lane reads this: the engine only notices at its next write.
+    @Published private(set) var unmountedPaths: Set<String> = []
+    /// The mounts already looked at, so the 30 s poll asks once per mount.
+    private var cardLooks: [String: (mount: String, look: UUID)] = [:]
+
+    /// A swap can reuse the path and device name, so every mount event
+    /// drops the old answer and any look still under way.
+    private func forgetCameraCard(_ path: String) {
+        cardLooks.removeValue(forKey: path)
+        if cameraCardPaths.contains(path) { cameraCardPaths.remove(path) }
+    }
+
+    /// Looks off the main thread: a stalled card reader must not hold the window.
+    private func findCameraCards() {
+        var mounts: [String: String] = [:]
+        for v in volumes where v.isLocal {
+            mounts[v.path] = "\(mountAppearanceCache[v.path]?.source ?? "") \(v.appearedAt?.timeIntervalSince1970 ?? 0)"
+        }
+        let gone = cameraCardPaths.filter { mounts[$0] == nil || mounts[$0] != cardLooks[$0]?.mount }
+        if !gone.isEmpty { cameraCardPaths.subtract(gone) }
+        let fresh = mounts.filter { cardLooks[$0.key]?.mount != $0.value }
+        cardLooks = cardLooks.filter { mounts[$0.key] != nil }
+        for (path, mount) in fresh {
+            let look = UUID()
+            cardLooks[path] = (mount, look)
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard Volume.looksLikeCameraCard(path) else { return }
+                Task { @MainActor in
+                    guard let self, self.cardLooks[path]?.look == look else { return }
+                    self.cameraCardPaths.insert(path)
+                }
+            }
+        }
+    }
+
+    /// A newer verified job copied this card to these drives.
+    func wasOffloadedAgain(_ job: Job) -> Bool {
+        job.verdict == .failed && jobs.contains { job.wasRepeated(by: $0) }
+    }
+
     func refreshVolumes() {
         displayPaths.removeAll()
         let mountedBefore = volumes.map(\.path)
@@ -849,6 +902,8 @@ final class AppModel: ObservableObject {
         }.sorted { $0.name < $1.name }
         let mountedPaths = Set(volumes.map(\.path))
         mountAppearanceCache = mountAppearanceCache.filter { mountedPaths.contains($0.key) }
+        findCameraCards()
+        measureFolderSpace()
         // A mount or unmount can fix "is the drive mounted?" without a bench
         // change. Only a real change: this also runs on a 30 s poll.
         if volumes.map(\.path) != mountedBefore { startRefusal = nil }
@@ -904,10 +959,7 @@ final class AppModel: ObservableObject {
         let lostDestinations = destinationPaths.filter { !FileManager.default.fileExists(atPath: $0) }
         destinationPaths.removeAll { lostDestinations.contains($0) }
         if !lostDestinations.isEmpty {
-            let names = lostDestinations.map { ($0 as NSString).lastPathComponent }
-            destinationsRemovedNotice = names.joined(separator: ", ")
-                + (names.count == 1 ? " went offline and was" : " went offline and were")
-                + " removed from destinations. Reconnect and add again."
+            destinationsRemovedNotice = Self.lostDestinationsLine(lostDestinations, mounted: Self.mountedVolumePaths())
         }
         if destinationPaths.isEmpty { destinationFolderRelativePath = "" }
         if stagedRetryPlan != nil,
@@ -1376,7 +1428,35 @@ final class AppModel: ObservableObject {
         return !mountedVolumePaths.contains(prefix + name)
     }
 
-    private static func mountedVolumePaths() -> [String] {
+    /// Two folders on one drive are one unplugged drive, and a folder that
+    /// was deleted or renamed on a mounted drive did not disconnect.
+    nonisolated static func lostDestinationsLine(_ paths: [String], mounted: [String]) -> String {
+        func list(_ names: [String]) -> String {
+            names.dropLast(2).map { $0 + ", " }.joined() + names.suffix(2).joined(separator: " and ")
+        }
+        var drives: [String] = [], folders: [String] = []
+        for path in paths {
+            if destinationDriveIsGone(path, mountedVolumePaths: mounted) {
+                if !drives.contains(endpointName(path)) { drives.append(endpointName(path)) }
+            } else {
+                folders.append(volumeRelativePath(path))
+            }
+        }
+        var out: [String] = []
+        if !drives.isEmpty {
+            out.append(list(drives) + (drives.count == 1
+                ? " disconnected and is no longer a destination. Reconnect it and add it again."
+                : " disconnected and are no longer destinations. Reconnect them and add them again."))
+        }
+        if !folders.isEmpty {
+            out.append(folders.count == 1
+                ? "The folder \(folders[0]) is missing and is no longer a destination. Restore it and add it again."
+                : "The folders \(list(folders)) are missing and are no longer destinations. Restore them and add them again.")
+        }
+        return out.joined(separator: " ")
+    }
+
+    static func mountedVolumePaths() -> [String] {
         (FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil,
                                                options: []) ?? []).map(\.path)
     }
@@ -1661,6 +1741,59 @@ final class AppModel: ObservableObject {
         let lanes = effectiveDestinations(destinationPaths, forSource: sourcePath)
             .map { ($0 as NSString).appendingPathComponent(label) }
         return Self.lanesContinueCard(lanes, inspection: inspection)
+    }
+
+    /// Staged drives with less free space than the whole card. Silent for a
+    /// drive that already holds this card's folder: topping it up needs
+    /// less, and its line still shows the numbers. A warning only.
+    var stagedDrivesTooSmall: [(path: String, free: Int64)] {
+        guard let bytes = inspection?.bytes, bytes > 0 else { return [] }
+        return destinationPaths.compactMap { path in
+            let lanes = effectiveDestinations([path], forSource: sourcePath)
+                .map { ($0 as NSString).appendingPathComponent(label) }
+            guard Self.lanesContinueCard(lanes, inspection: inspection) != true,
+                  let free = stagedCapacity(path)?.free, free < bytes else { return nil }
+            return (path, free)
+        }
+    }
+
+    /// The same warning for the setup card and `dumptruck-ctl`. The engine
+    /// refuses the whole job when one drive can't hold it.
+    var stagedSpaceWarning: String? {
+        let small = stagedDrivesTooSmall
+        guard !small.isEmpty, let bytes = inspection?.bytes else { return nil }
+        return small.map { "\(endpointDisplayName($0.path)) has \(bytesString($0.free)) free" }.joined(separator: ", ")
+            + ", and this card is \(bytesString(bytes)). The copy may not fit. Free up space or choose another drive."
+    }
+
+    /// Free space from memory, never statfs in a view body: a stalled mount
+    /// would freeze the window.
+    func stagedCapacity(_ path: String) -> (free: Int64, total: Int64)? {
+        if let volume = volumes.first(where: { pathIsAtOrInsideLexically(path, root: $0.path) }) {
+            guard let free = volume.freeBytes, let total = volume.totalBytes else { return nil }
+            return (free, total)
+        }
+        return folderSpace[path]
+    }
+
+    /// Free space for destination folders outside /Volumes, which the volume
+    /// snapshot leaves out. One look at a time per folder, so a stalled
+    /// network mount cannot pile up threads.
+    @Published private(set) var folderSpace: [String: (free: Int64, total: Int64)] = [:]
+    private var folderLooks: Set<String> = []
+
+    private func measureFolderSpace() {
+        for path in destinationPaths where !path.hasPrefix("/Volumes/") && !folderLooks.contains(path) {
+            folderLooks.insert(path)
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let space = Volume.capacity(ofPath: path)
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.folderLooks.remove(path)
+                    if self.folderSpace[path]?.free != space?.free { self.folderSpace[path] = space }
+                }
+            }
+        }
     }
 
     static func lanesContinueCard(_ lanes: [String], inspection: CardInspection?) -> Bool? {
@@ -2320,14 +2453,16 @@ final class AppModel: ObservableObject {
         }
         let staged = stageRetryChecked(historical)
         // The refusal goes on the card that was clicked. In the window
-        // banner alone, Stage Retry looked like a button that did nothing
+        // banner alone, Retry looked like a button that did nothing
         // (Joshua, 2026-11-19: C001 while B001's retry held the Crucial).
+        // On the card only: the banner said the same line a second time.
         retryRefusals[historical.id] = staged
             ? nil : (lastSetupError ?? "This retry could not be staged.")
+        if !staged { lastSetupError = nil }
         return staged
     }
 
-    /// Why the last Stage Retry click on a card was refused, by job.
+    /// Why the last Retry click on a card was refused, by job.
     @Published private(set) var retryRefusals: [UUID: String] = [:]
 
     func dismissRetryRefusal(_ jobID: UUID) {
@@ -2387,7 +2522,7 @@ final class AppModel: ObservableObject {
             lastSetupError = "This job is too old to retry automatically. Pick the card and destinations again and press Start."
             return false
         }
-        let plan = launchPlan(saved)
+        let plan = launchPlan(Self.repinned(saved))
         guard LaunchPlanValidation.isStructurallySafe(saved),
               validateRetryPlan(plan) else {
             if lastSetupError == nil {
@@ -2447,12 +2582,39 @@ final class AppModel: ObservableObject {
         return true
     }
 
+    /// A card or drive can get a new device number when it is reconnected.
+    /// The same volume ID and folder still identify it, and a retry reads the
+    /// card and the existing copies again. Anything else keeps its old pin.
+    static func repinned(_ saved: JournalLaunchPlan, volumeUUID: @MainActor (String) -> String? = AppModel.volumeUUID,
+                         fileID: @MainActor (String) -> String? = AppModel.fileID) -> JournalLaunchPlan {
+        func pin(_ path: String, _ uuid: String?, _ old: String?) -> String? {
+            guard let uuid, let old, volumeUUID(path) == uuid, let now = fileID(path),
+                  now.split(separator: ":").last == old.split(separator: ":").last else { return old }
+            return now
+        }
+        guard saved.rawRoots.count == saved.rootVolumeUUIDs.count,
+              saved.rawRoots.count == saved.rootFileIDs.count else { return saved }
+        var plan = saved
+        plan.sourceFileID = pin(saved.src, saved.sourceVolumeUUID, saved.sourceFileID)
+        plan.rootFileIDs = saved.rawRoots.indices.map {
+            pin(saved.rawRoots[$0], saved.rootVolumeUUIDs[$0], saved.rootFileIDs[$0])
+        }
+        return plan
+    }
+
     private func validateRetryPlan(_ plan: LaunchPlan) -> Bool {
         let fm = FileManager.default
+        // "Try again", not a button name: the same check runs for Retry, Copy
+        // Again and Recheck Earlier Copies.
+        func missingLine(_ path: String) -> String {
+            Self.destinationDriveIsGone(path, mountedVolumePaths: Self.mountedVolumePaths())
+                ? "\(endpointName(path)) isn't connected. Connect it, then try again."
+                : "The folder \(volumeRelativePath(path)) is missing. Restore it, then try again."
+        }
         var sourceDirectory: ObjCBool = false
         guard fm.fileExists(atPath: plan.src, isDirectory: &sourceDirectory),
               sourceDirectory.boolValue else {
-            lastSetupError = "The original source is not mounted. Retry was not staged."
+            lastSetupError = missingLine(plan.src)
             return false
         }
         guard plan.rawRoots.count == plan.rootFileIDs.count,
@@ -2466,23 +2628,36 @@ final class AppModel: ObservableObject {
             guard let fid else { return false }
             return Self.fileID(path) == fid
         }
+        // The same card or drive can come back with a new device number, so
+        // only a different volume ID may be called a different one.
+        func changedLine(_ path: String, uuid: String?, otherwise: String) -> String {
+            if let uuid, let now = Self.volumeUUID(path), now != uuid { return otherwise }
+            return "\(volumeRelativePath(path)) was reconnected or replaced since this copy started, so Dumptruck can't reuse it."
+        }
         guard identityHolds(plan.src, uuid: plan.srcVolumeUUID, fid: plan.srcFileID) else {
-            lastSetupError = "The original source was replaced or remounted. Retry refused."
+            lastSetupError = changedLine(plan.src, uuid: plan.srcVolumeUUID,
+                                         otherwise: "\(endpointName(plan.src)) isn't the card this copy started from.")
+                + " Add it as a source to start a new copy."
             return false
         }
         for (index, root) in plan.rawRoots.enumerated() {
             var isDirectory: ObjCBool = false
             guard fm.fileExists(atPath: root, isDirectory: &isDirectory),
-                  isDirectory.boolValue,
-                  identityHolds(root, uuid: plan.rootVolumeUUIDs[index],
+                  isDirectory.boolValue else {
+                lastSetupError = missingLine(root)
+                return false
+            }
+            guard identityHolds(root, uuid: plan.rootVolumeUUIDs[index],
                                 fid: plan.rootFileIDs[index]) else {
-                lastSetupError = "A saved destination was replaced, removed, or remounted. Retry refused."
+                lastSetupError = changedLine(root, uuid: plan.rootVolumeUUIDs[index],
+                                             otherwise: "\(endpointName(root)) isn't the drive this copy used.")
+                    + " Add the card and its destinations again, then choose Start Offload."
                 return false
             }
         }
         for (index, root) in plan.rawRoots.enumerated() {
             guard !pathsOverlap(plan.src, root) else {
-                lastSetupError = "The saved source and destination overlap. Retry refused."
+                lastSetupError = "The card and destination folder overlap. Add the card and choose another destination."
                 return false
             }
             let dest = plan.dests.indices.contains(index) ? plan.dests[index] : ""
@@ -2495,7 +2670,7 @@ final class AppModel: ObservableObject {
             // only at launch.
             guard DestinationPathCheck.firstUnsafeComponent(dest) == nil,
                   DestinationPathCheck.unsafeComponent(from: root, to: dest) == nil else {
-                lastSetupError = "The saved destination leaves its drive or uses a symlink. Retry refused."
+                lastSetupError = "A destination folder from this copy is now a link to another place. Add the card and its destinations again."
                 return false
             }
             if !fm.fileExists(atPath: dest) {
@@ -2506,7 +2681,7 @@ final class AppModel: ObservableObject {
                     journalPlan(plan), root: root)
                 guard allowed.contains(dest),
                       dest == root || dest.hasPrefix(root + "/") else {
-                    lastSetupError = "The saved destination path escapes its drive. Retry refused."
+                    lastSetupError = "A destination folder from this copy is outside its drive. Add the card and its destinations again."
                     return false
                 }
             }
@@ -2569,7 +2744,7 @@ final class AppModel: ObservableObject {
             case .failure(let error): lastSetupError = error.message; return nil
             case .success(let fresh):
                 guard fresh.dests == frozen.dests else {
-                    lastSetupError = "Retry destination changed. Reselect the folders."; return nil
+                    lastSetupError = "The destination folders changed. Choose them again."; return nil
                 }
                 retryArguments = fresh.args
                 retryShoot = fresh.shoot
@@ -3056,12 +3231,12 @@ final class AppModel: ObservableObject {
     /// Single source for this reason string: BenchCard's collapse exception
     /// compares against it by identity, so a rewording here can never silently
     /// change collapse behavior (Kimi K3 workbench audit finding 5).
-    static let runningTransferReason = "This source already has a running transfer"
+    static let runningTransferReason = "This source already has a transfer running or waiting"
     var startBlockedByRunningTransferOnly: Bool {
         startBlockedReason == Self.runningTransferReason
     }
 
-    static let pickSourceReason = "Pick a source disk or folder first."
+    static let pickSourceReason = "Add a source first."
     static let noDestinationReason = "Add at least one destination."
     static let readingCardReason = "Reading card…"
     static let nameCardReason = "Name the card."
@@ -3505,6 +3680,7 @@ final class AppModel: ObservableObject {
         job.approvals = record.approvals ?? []
         job.transferScope = record.transferScope
         job.physicalDevices = record.physicalDevices
+        job.sawOffloadComplete = record.finalReport ?? false
         job.copiesOnSourceDisk = record.copiesOnSourceDisk ?? 0
         job.mediaFlushConfirmed = record.mediaFlushConfirmed
         job.sourceReadCount = record.sourceReadCount
@@ -3585,7 +3761,18 @@ final class AppModel: ObservableObject {
         if sourcePath == job.sourcePath, sourceChangedSinceVerification {
             return "Card changed. Offload again to include new files."
         }
-        return "This result no longer covers the current card. Keep the card."
+        if runsNewestFirst({ $0.sourcePath == job.sourcePath }).first?.id != job.id {
+            // The newer job may be another card with the same name, so its
+            // result must not be offered as this card's.
+            return "A newer job ran from this card or another with the same name. "
+                + "This result can't confirm the card is safe to clear. Keep the card, or choose Copy Again."
+        }
+        if journalError != nil {
+            return "Dumptruck can't save job history. This result can't confirm the card is safe to clear. Keep the card."
+        }
+        // A change can end the watch as easily as a new card in the source rail.
+        return "The card or its copies may have changed since this offload. "
+            + "This result can't confirm the card is safe to clear. Keep the card, or choose Copy Again."
     }
 
     /// Whether a settled job is still authoritative for the card currently
@@ -3904,7 +4091,7 @@ final class AppModel: ObservableObject {
         }
         guard startJobSourceMonitoring(job) else {
             job.phase = .failed
-            job.error("Could not monitor the source for changes. Run refused.")
+            job.error("Dumptruck couldn't watch the card for changes, so it didn't start this copy. Reconnect the card and start again.")
             finalizeTerminal(job)
             return
         }
@@ -3965,22 +4152,27 @@ final class AppModel: ObservableObject {
         // vanished source/destination (the engine would refuse, but refuse
         // here with a clearer message and keep the queue draining).
         let fm = FileManager.default
+        func goneLine(_ path: String) -> String {
+            Self.destinationDriveIsGone(path, mountedVolumePaths: Self.mountedVolumePaths())
+                ? "\(endpointName(path)) was disconnected while this copy waited in the queue. Nothing was copied. Reconnect it and start again."
+                : "The folder \(volumeRelativePath(path)) was removed or moved while this copy waited in the queue. Nothing was copied. Restore it and start again."
+        }
         if !fm.fileExists(atPath: plan.src) {
             job.phase = .failed
-            job.error("Source disappeared while queued: \(plan.src). Run refused.")
+            job.error(goneLine(plan.src))
             finalizeTerminal(job)
             return
         }
         if let attrs = try? fm.attributesOfItem(atPath: plan.src),
            (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
             job.phase = .failed
-            job.error("Source became a symbolic link while queued. Run refused.")
+            job.error("\(volumeRelativePath(plan.src)) was replaced by a link while this copy waited in the queue. Nothing was copied. Add the card and start again.")
             finalizeTerminal(job)
             return
         }
         if let gone = plan.rawRoots.first(where: { !fm.fileExists(atPath: $0) }) {
             job.phase = .failed
-            job.error("Destination disappeared while queued: \(gone). Run refused.")
+            job.error(goneLine(gone))
             finalizeTerminal(job)
             return
         }
@@ -3995,17 +4187,16 @@ final class AppModel: ObservableObject {
         }
         if !identityHolds(plan.src, uuid: plan.srcVolumeUUID, fid: plan.srcFileID) {
             job.phase = .failed
-            job.error("The volume at \(plan.src) was replaced or remounted while this "
-                      + "job was queued. This is not the card that was queued. "
-                      + "Re-insert it and start again.")
+            job.error("\(volumeRelativePath(plan.src)) was reconnected or replaced while this copy waited in the queue. "
+                      + "Dumptruck can't tell if it's the same card, so nothing was copied. Add it and start again.")
             finalizeTerminal(job)
             return
         }
         for (i, root) in plan.rawRoots.enumerated() {
             if !identityHolds(root, uuid: plan.rootVolumeUUIDs[i], fid: plan.rootFileIDs[i]) {
                 job.phase = .failed
-                job.error("The destination volume at \(root) was replaced or remounted "
-                          + "while this job was queued. Check destinations and start again.")
+                job.error("\(volumeRelativePath(root)) was reconnected or replaced while this copy waited in the queue. "
+                          + "Nothing was copied. Check the destinations and start again.")
                 finalizeTerminal(job)
                 return
             }
@@ -4016,8 +4207,8 @@ final class AppModel: ObservableObject {
         where DestinationPathCheck.firstUnsafeComponent(dest) != nil
             || DestinationPathCheck.unsafeComponent(from: root, to: dest) != nil {
             job.phase = .failed
-            job.error("The destination folder \(dest) changed to a symlink while this "
-                      + "job was queued. Run refused.")
+            job.error("The destination folder \(volumeRelativePath(dest)) is now a link or can't be read. "
+                      + "Nothing was copied. Choose another folder and start again.")
             finalizeTerminal(job)
             return
         }
@@ -4068,6 +4259,10 @@ final class AppModel: ObservableObject {
         let handoffSawMutation = batchHandoff.map { !$0.isReady } ?? false
         if monitorSawMutation || handoffSawMutation || job.sourceMutatedAfterStart {
             job.noteSourceMutation()
+            // Pulling a card reaches the file watch as a change to its files.
+            if Self.destinationDriveIsGone(job.sourcePath, mountedVolumePaths: Self.mountedVolumePaths()) {
+                job.warn(Job.cardRemoved + (job.startedDate == nil ? Job.beforeStart : "during the copy."))
+            }
             job.enforceSourceMutationFailure()
             job.warnIfReportPredatesSourceMutation()
             retireCurrentSourceAuthority(for: job.sourcePath)
@@ -4086,6 +4281,9 @@ final class AppModel: ObservableObject {
             let reason = "a previous check found damage in a copy; run Verify Old Copies before clearing"
             if !job.wipeBlockers.contains(reason) { job.wipeBlockers.append(reason) }
         }
+        // Saved in one write with this job's own result, so quitting between
+        // the two can't lose it.
+        recordDamagedArchiveSource(job)
         commitTerminalRecord(job)
         // A SAFE batch verdict earns currency only under a live post-terminal
         // watcher on its card; starting it here, after the durable commit and
@@ -4604,23 +4802,24 @@ final class AppModel: ObservableObject {
         }
 
         var startedMonitorIDs: [UUID] = []
-        var monitorFailed = false
+        var unwatched: String?
         for job in newJobs {
             if startJobSourceMonitoring(job) {
                 startedMonitorIDs.append(job.id)
             } else {
-                monitorFailed = true
+                unwatched = job.label
                 break
             }
         }
 
-        if monitorFailed {
+        if let unwatched {
             for id in startedMonitorIDs {
                 _ = stopJobSourceMonitoring(id)
             }
             jobs = priorJobs
-            lastSetupError = "Could not monitor the source for changes. Batch queue refused."
-            return .failure(.monitorFailed("Failed to monitor candidate source changes"))
+            let reason = "Dumptruck couldn't watch \(unwatched) for changes, so the batch didn't start. Reconnect that card and try again."
+            lastSetupError = reason
+            return .failure(.monitorFailed(reason))
         }
 
         // Register each candidate's session so its eventual verdict can prove
@@ -5067,7 +5266,7 @@ final class AppModel: ObservableObject {
                 ?? DestinationPathCheck.unsafeComponent(from: plan.rawRoots[i], to: dest) {
                 for c in createdRoots { self.cleanupCreatedRoot(c, for: job.id) }
                 job.phase = .failed
-                job.error("The destination folder \(unsafe) is a symlink or cannot be read. Run refused.")
+                job.error("The destination folder \(volumeRelativePath(unsafe)) is a link or can't be read. Nothing was copied. Choose another folder and start again.")
                 finalizeTerminal(job)
                 return
             }
@@ -5201,6 +5400,9 @@ final class AppModel: ObservableObject {
                 // journal on the main actor once per warning. Terminal
                 // verdicts still save in finalizeTerminal before publishing.
                 for parsed in batch { apply(parsed) }
+                // A failed archive is saved here before finalizeTerminal runs,
+                // so damage it found in a backup has to go in the same write.
+                if journalDirty, !job.isRunning { self.recordDamagedArchiveSource(job) }
                 if journalDirty { _ = self.persistJournal() }
                 if modelChanged { self.objectWillChange.send() }
                 self.tickHUD()
@@ -5563,6 +5765,9 @@ final class AppModel: ObservableObject {
                     job.error("Copy engine exited with error \(exitStatus) "
                               + "before reporting a final result. Copy is incomplete.")
                 }
+            } else if job.sawAttestation && !job.sawOffloadComplete {
+                // Says why a drive with every file verified is still red.
+                job.error("This copy ended before Dumptruck's final check. Keep the card.")
             }
         } else if !job.sawEngineHello || !job.sawOffloadComplete
                     || !job.engineProtocolOK {
@@ -6074,7 +6279,7 @@ final class AppModel: ObservableObject {
         // Bodies come from Verdict.displayLine — the one shared mapping
         // (agy audit HIGH 3; Kimi F15).
         case .verifiedKeepCard:
-            content.body = keepCardMessage ?? job.verdictLine
+            content.body = keepCardMessage ?? job.displayVerdictLine
             content.categoryIdentifier = hasReport
                 ? CompletionNotification.reportCategory
                 : CompletionNotification.noReportCategory
@@ -6084,7 +6289,7 @@ final class AppModel: ObservableObject {
                 ? CompletionNotification.reportCategory
                 : CompletionNotification.noReportCategory
         case .failed:
-            content.body = job.verdict.displayLine
+            content.body = job.displayVerdictLine
             content.categoryIdentifier = hasReport
                 ? CompletionNotification.reportCategory
                 : CompletionNotification.noReportCategory
@@ -6375,7 +6580,7 @@ final class AppModel: ObservableObject {
             let key = Self.ejectRefusalKey(vol)
             ejectInitiators[key] = control
             ejectRefusals[key] = ejectHold(vol)?.summary
-                ?? "This card's result no longer covers it. Use its eject button on the rail."
+                ?? "The result for this card no longer applies. Use its eject button under Sources."
             return
         }
         eject(vol, from: control, approval: .currentSource(job.id))
@@ -7026,10 +7231,13 @@ extension AppModel {
     /// Why a card cannot be logged as returned: only a release that still
     /// covers the connected card lets it go back to camera.
     func cardReturnRefusal(_ roll: DayRoll) -> String? {
-        guard let job = jobs.first(where: { $0.id == roll.jobID && $0.runID == roll.runID }),
-              !job.restoredFromJournal, !job.destinationCheckPending,
+        let job = jobs.first { $0.id == roll.jobID && $0.runID == roll.runID }
+        guard let job, !job.restoredFromJournal, !job.destinationCheckPending,
               job.verdict == .safeToWipe, roll.releaseRecorded, isCurrentSourceVerdict(job) else {
-            return "This card is not cleared for reuse. Keep it."
+            guard roll.releaseRecorded else { return "This card is not cleared for reuse. Keep it." }
+            if job?.destinationCheckPending == true { return VerdictBadge.checkingLine }
+            return "Can't log this return. This card's offload was verified, but Dumptruck can't confirm it anymore. Log returns while "
+                + "the card and its drives are still connected. To reuse the card, offload it again."
         }
         return nil
     }

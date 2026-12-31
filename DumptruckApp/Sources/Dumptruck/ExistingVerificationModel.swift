@@ -181,7 +181,7 @@ final class ExistingVerificationModel: ObservableObject {
         guard !isRunning else { return }
         let panel = NSOpenPanel()
         panel.title = "Choose Existing Folder to Verify"
-        panel.prompt = "Verify Folder"
+        panel.prompt = "Choose"
         panel.message = "Choose a card folder (for example A001) on a destination drive, not the drive itself."
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -227,8 +227,7 @@ final class ExistingVerificationModel: ObservableObject {
         }
         guard Self.isExistingDirectory(selectedFolderPath),
               !Self.isSymlink(selectedFolderPath) else {
-            failBeforeLaunch("The selected folder changed or is no longer the same folder. "
-                             + "Choose it again before verifying.")
+            failBeforeLaunch("Dumptruck can’t open this folder. Reconnect its drive, or choose the folder again.")
             return
         }
 

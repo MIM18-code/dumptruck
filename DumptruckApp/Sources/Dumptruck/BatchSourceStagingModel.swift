@@ -494,7 +494,7 @@ final class BatchSourceStagingModel: ObservableObject {
                 continue
             }
             guard identityStillHolds(candidate.path, pin: pin) else {
-                let message = "source was removed, replaced, or became a symlink"
+                let message = "source was unplugged or replaced; reconnect it and click Re-check"
                 candidate.status = .refused(message)
                 candidate.renameNote = nil
                 firstError = firstError ?? ("Couldn't check " + candidate.path + ": " + message + ".")

@@ -50,8 +50,8 @@ extension AppModel {
             volumeName: volumeName,
             cardLabel: label.isEmpty ? "CARD_LABEL" : label,
             date: Date(),
-            cameraFormat: (inspection?.formatName == "?" ? "" : (inspection?.formatName ?? "")).replacingOccurrences(of: "/", with: "-"),
-            reel: inspection?.reelName ?? "",
+            cameraFormat: presetValue(inspection?.formatName, "CAMERA_FORMAT").replacingOccurrences(of: "/", with: "-"),
+            reel: presetValue(inspection?.reelName, "REEL"),
             jobID: "PRESET_JOB"
         )
         if let templateError = TemplateRenderer.validate(
@@ -76,6 +76,13 @@ extension AppModel {
         return nil
     }
 
+    /// A preset is saved and applied before a card is in, so a detail only a
+    /// card can fill gets a stand-in, as the card name does.
+    private func presetValue(_ value: String?, _ standIn: String) -> String {
+        guard let value, !value.isEmpty, value != "?" else { return standIn }
+        return value
+    }
+
     /// Apply a complete preset after validating all live destination paths.
     /// No destination folder is created here and no transfer is started.
     @discardableResult
@@ -93,8 +100,8 @@ extension AppModel {
             volumeName: volumeName,
             cardLabel: label.isEmpty ? "CARD_LABEL" : label,
             date: Date(),
-            cameraFormat: (inspection?.formatName == "?" ? "" : (inspection?.formatName ?? "")).replacingOccurrences(of: "/", with: "-"),
-            reel: inspection?.reelName ?? "",
+            cameraFormat: presetValue(inspection?.formatName, "CAMERA_FORMAT").replacingOccurrences(of: "/", with: "-"),
+            reel: presetValue(inspection?.reelName, "REEL"),
             jobID: "PRESET_JOB"
         )
         if let templateError = TemplateRenderer.validate(

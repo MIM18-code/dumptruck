@@ -6,6 +6,7 @@ public struct BatchSourceStagingView: View {
     @ObservedObject var stagingModel: BatchSourceStagingModel
     @Environment(\.dismiss) private var dismiss
     @AppStorage(Pref.queueMode) private var queueMode = "off"
+    @AppStorage(Pref.verifyMode) private var verifyMode = "full"
     // Read only to re-check the cards when Settings › Organize changes: the
     // lanes and the {Project} refusal depend on both.
     @AppStorage(Pref.folderTemplate) private var folderTemplate = "{Project}/Raws"
@@ -164,7 +165,7 @@ public struct BatchSourceStagingView: View {
                     .typeFont(.headline.weight(.semibold))
                 Text(model.stagedCardStartsBesideBatch
                      ? "Start here copies only the cards below. Start Offload in the main window also includes the separate source when ready."
-                     : "Every card is inspected before it starts. Keep dropping cards here or on the rail.")
+                     : "Every card is inspected before copying starts. Keep dropping cards here or under Sources.")
                     .typeFont(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -314,6 +315,7 @@ public struct BatchSourceStagingView: View {
     private var startTitle: String {
         let total = stagingModel.candidates.count
         guard total > 0 else { return "Start" }
+        if model.destinationPaths.isEmpty { return "No Destination Yet" }
         if stagingModel.cardsReadyToQueue {
             return total == 1 ? "Start 1 Card" : "Start \(total) Cards"
         }
@@ -336,6 +338,7 @@ public struct BatchSourceStagingView: View {
         // Disabled: say why, in the same order startTitle checks.
         if !stagingModel.canStartReadyCards {
             if stagingModel.candidates.isEmpty { return "Add a card to start." }
+            if model.destinationPaths.isEmpty { return "Add at least one destination in the main window." }
             if stagingModel.isInspecting {
                 return "Waiting for the cards to be read. Start unlocks when one is Ready."
             }
@@ -343,7 +346,9 @@ public struct BatchSourceStagingView: View {
             let waiting = max(stagingModel.notReadyCount, 1)
             return waiting == 1 ? "Waiting on 1 card to be read." : "Waiting on \(waiting) cards to be read."
         }
-        return "Copy + verify every card (\u{2318}Return)"
+        return verifyMode == "fast"
+            ? "Copy every card. Fast mode: size check only. Copies are not verified (\u{2318}Return)"
+            : "Copy + verify every card (\u{2318}Return)"
     }
 
     private var clearMessage: String {

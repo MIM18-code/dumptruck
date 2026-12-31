@@ -146,9 +146,17 @@ struct DestinationsRail: View {
     /// drive looks free on this rail while bytes are still landing on it.
     @ViewBuilder
     private var runningSection: some View {
-        let roots = model.jobs.filter(\.isRunning).flatMap(\.destinations)
+        // Not a drive the job gave up on or macOS lost: "copying" was untrue.
+        let roots = model.jobs.filter(\.isRunning).flatMap { job in
+            job.destinations.filter { root in
+                !job.droppedDestinations.keys.contains { pathIsAtOrInsideLexically($0, root: root) }
+                    && !model.unmountedPaths.contains { pathIsAtOrInsideLexically(root, root: $0) }
+            }
+        }
         let drives = roots.map { root in
-            model.volumes.first { pathIsAtOrInsideLexically(root, root: $0.path) }?.path ?? root
+            model.volumes.first { pathIsAtOrInsideLexically(root, root: $0.path) }?.path
+                // Not in the drive list: name the drive, not the folder.
+                ?? (root.hasPrefix("/Volumes/") ? "/Volumes/" + endpointName(root) : root)
         }
         let unique = (Array(NSOrderedSet(array: drives)) as? [String] ?? []).filter { drive in
             !model.destinationPaths.contains {
@@ -443,13 +451,7 @@ struct DestinationCard: View {
                     .help("Remove from this job")
                     .accessibilityLabel("Remove \(StartSummary.destinationName(path, in: model)) from this job")
             }
-            // Mounted drives read the 30 s volume snapshot, never statfs in
-            // body: a stalled mount would freeze the window. A folder on the
-            // Mac's own disk is not in that snapshot, so it keeps statfs.
-            if let cap = volume.flatMap({ v -> (free: Int64, total: Int64)? in
-                   guard let f = v.freeBytes, let t = v.totalBytes else { return nil }
-                   return (free: f, total: t)
-               }) ?? (path.hasPrefix("/Volumes/") ? nil : Volume.capacity(ofPath: path)) {
+            if let cap = model.stagedCapacity(path) {
                 CapacityGauge(free: cap.free, total: cap.total,
                               needed: (model.inspection?.bytes).flatMap { $0 > 0 ? $0 : nil })
             }

@@ -175,6 +175,25 @@ enum ShootDayCheck {
         if let row {
             try await checkBackupSources(model, roll: row, target: target)
         } else { throw ProductionError("Missing roll to test source choice") }
+        // An archive that finds its source damaged has checked that backup.
+        let archived = Job(label: "A001", sourcePath: roots[0] + "/A001", destinations: [request.base])
+        archived.launchPlanSnapshot = held.launchPlanSnapshot
+        archived.launchPlanSnapshot?.shoot = request.context
+        archived.phase = .failed
+        archived.error("not enough space on the drive holding \(request.base): this card needs about 6 GB, and 1 GB is free.")
+        // A newer job that counts on the same folder.
+        let again = Job(label: "A001", sourcePath: held.sourcePath, destinations: held.destinations)
+        again.phase = .done
+        again.laneRoots = held.laneRoots
+        model.jobs.append(again)
+        let wasSafe = held.safeToWipe
+        model.recordDamagedArchiveSource(archived)
+        try require(wasSafe && held.safeToWipe && !held.hasCustodyFailure, "a full archive drive withdrew the card's clearance")
+        archived.error("clip.mov does not match the incoming ASC MHL (xxh64). Keep the original and recover this file from another copy.")
+        model.recordDamagedArchiveSource(archived)
+        try require(!held.safeToWipe && held.hasCustodyFailure && again.hasCustodyFailure,
+                    "a damaged backup left its card safe to clear")
+        model.jobs.removeAll { $0.id == again.id }
         model.recordLaterVerification(folder: roots[0] + "/A001",
                                       summary: .init(passed: 0, failed: ["clip.mov"], missing: [], new: [],
                                                      unverifiable: [], chainProblems: [], seconds: 1))

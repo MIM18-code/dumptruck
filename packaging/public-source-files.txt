@@ -38,6 +38,7 @@ DumptruckApp/Sources/Dumptruck/Checks/ExistingVerificationCheck.swift
 DumptruckApp/Sources/Dumptruck/Checks/ExtraDestinationFolderCheck.swift
 DumptruckApp/Sources/Dumptruck/Checks/HistoryExportCheck.swift
 DumptruckApp/Sources/Dumptruck/Checks/IngestPresetCheck.swift
+DumptruckApp/Sources/Dumptruck/Checks/JobFailureCheck.swift
 DumptruckApp/Sources/Dumptruck/Checks/JobJournalCheck.swift
 DumptruckApp/Sources/Dumptruck/Checks/LooseSourceStagingCheck.swift
 DumptruckApp/Sources/Dumptruck/Checks/OrphanEngineCheck.swift
@@ -61,6 +62,7 @@ DumptruckApp/Sources/Dumptruck/HistoryExport.swift
 DumptruckApp/Sources/Dumptruck/IngestPresetStore.swift
 DumptruckApp/Sources/Dumptruck/JobEvidence.swift
 DumptruckApp/Sources/Dumptruck/JobEvents.swift
+DumptruckApp/Sources/Dumptruck/JobFailure.swift
 DumptruckApp/Sources/Dumptruck/JobJournal.swift
 DumptruckApp/Sources/Dumptruck/LaunchPlanValidation.swift
 DumptruckApp/Sources/Dumptruck/LooseSourceStaging.swift

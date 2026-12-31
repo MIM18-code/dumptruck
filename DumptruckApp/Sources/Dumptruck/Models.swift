@@ -49,6 +49,17 @@ struct Volume: Identifiable, Equatable {
     var appearedAt: Date? = nil
     var id: String { path }
 
+    /// Folders cameras make at the top of a card. Asks about exact names
+    /// instead of listing the volume, which would raise macOS's removable
+    /// volume prompt before anyone chose a card.
+    static func looksLikeCameraCard(_ path: String) -> Bool {
+        ["DCIM", "PRIVATE/M4ROOT", "PRIVATE/AVCHD", "PRIVATE/XDROOT", "PRIVATE/PXROOT",
+         "M4ROOT", "XDROOT", "BPAV", "CONTENTS/CLIP", "CONTENTS/VIDEO", "CONTENTS/CLIPS001"].contains {
+            var isFolder: ObjCBool = false
+            return FileManager.default.fileExists(atPath: path + "/" + $0, isDirectory: &isFolder) && isFolder.boolValue
+        }
+    }
+
     static func appearanceDate(ofPath path: String) -> Date? {
         guard let from = mountSource(ofPath: path) else { return nil }
         return appearanceDate(mountSource: from)
@@ -503,6 +514,8 @@ final class Job: ObservableObject, Identifiable {
     /// Starts of the engine's own wording for files that already got a plain
     /// line from a per-file event, so job_done does not list them twice.
     var reportedProblemPrefixes: Set<String> = []
+    /// Destinations the engine stopped writing to partway, from its warning.
+    private(set) var droppedDestinations: [String: DroppedDestination] = [:]
     private(set) var errorCount = 0
     private(set) var warningCount = 0
 
@@ -533,6 +546,7 @@ final class Job: ObservableObject, Identifiable {
     var hasCustodyFailure: Bool { !custodyFailures.isEmpty }
     var currentCustodyEcho: String? {
         if hasCustodyFailure { return "damaged copy found, keep the card" }
+        if let line = archiveLine { return line.lowercased() }
         if stoppedByOperator { return "stopped, keep the card" }
         if verdict == .verifiedKeepCard, isFolderOffload { return "folder verified, keep the card" }
         if verdict == .verifiedKeepCard, !verifiedNeedsAttention,
@@ -572,6 +586,24 @@ final class Job: ObservableObject, Identifiable {
     }
 
     var isFolderOffload: Bool { wipeBlockers.contains { $0.hasPrefix("selected folder:") } }
+    /// A backup of a finished offload, copied from a drive. It never clears a
+    /// card, but "folder verified, keep card" beside that card's own SAFE
+    /// result read as if the two disagreed.
+    var isVerifiedArchive: Bool {
+        verdict == .verifiedKeepCard && !verifiedNeedsAttention && isArchive
+    }
+    var isArchive: Bool { launchPlanSnapshot?.shoot?.parentRun != nil }
+    static let archiveVerifiedLine = "ARCHIVE COPY VERIFIED"
+    static let archiveFailedLine = "ARCHIVE COPY FAILED"
+    static let archiveStoppedLine = "ARCHIVE COPY STOPPED"
+    /// A full or unplugged archive drive is no reason to doubt a card that is
+    /// safe to clear. Any other failure may come from the backup it read.
+    private var archiveLine: String? {
+        guard isArchive, !hasCustodyFailure, !sourceMutatedAfterStart else { return nil }
+        if isVerifiedArchive { return Self.archiveVerifiedLine }
+        if stoppedByOperator { return Self.archiveStoppedLine }
+        return onlyDestinationsFailed ? Self.archiveFailedLine : nil
+    }
     static let folderVerifiedLine = "FOLDER VERIFIED · KEEP CARD"
     static let pendingVerificationLine = "CHECKING · KEEP CARD"
 
@@ -594,7 +626,9 @@ final class Job: ObservableObject, Identifiable {
 
     /// Verdict words for surfaces that name one job: an operator stop reads
     /// as a stop, not an alarm. Exports keep verdictLine.
-    var displayVerdictLine: String { stoppedByOperator ? VerdictBadge.stoppedLine : verdictLine }
+    var displayVerdictLine: String {
+        archiveLine ?? (stoppedByOperator ? VerdictBadge.stoppedLine : verdictLine)
+    }
 
     /// What VoiceOver says when this job finishes.
     var spokenResult: String {
@@ -605,6 +639,7 @@ final class Job: ObservableObject, Identifiable {
     /// A routine reason in plain words. The engine's wording stays in the
     /// receipt; anything unrecognized shows as written. report.py
     /// _plain_blocker mirrors this for the HTML report; change the two together.
+    /// Only the uncopied-items line differs: the report lists them right below.
     nonisolated static func plainWipeBlocker(_ blocker: String) -> String {
         if blocker.hasPrefix("selected folder:") {
             return "Only the selected folder was copied. Keep the card."
@@ -627,8 +662,8 @@ final class Job: ObservableObject, Identifiable {
         if blocker.hasSuffix(" source object(s) were not copied") {
             let count = blocker.prefix { $0.isNumber }
             return count == "1"
-                ? "1 item on the card wasn't copied. The notes below say which."
-                : "\(count) items on the card weren't copied. The notes below say which."
+                ? "1 item on the card wasn't copied. The job's messages and report say which."
+                : "\(count) items on the card weren't copied. The job's messages and report say which."
         }
         if blocker.hasPrefix("full flush-to-media failed") {
             return "A drive didn't confirm everything reached the disk. Keep the card, or try another drive."
@@ -1176,6 +1211,8 @@ final class Job: ObservableObject, Identifiable {
     /// when it stored only its first messages.
     func replaceMessages(_ values: [JobMessage], errorTotal: Int? = nil, warningTotal: Int? = nil) {
         messages = values
+        droppedDestinations = [:]
+        noteDroppedDestinations(values)
         let storedErrors = values.reduce(0) { $0 + ($1.severity == .error ? 1 : 0) }
         // Bounded so a damaged journal value cannot overflow a later +=.
         let cap = Int(Int32.max)
@@ -1187,10 +1224,17 @@ final class Job: ObservableObject, Identifiable {
     func appendMessages(_ values: [JobMessage]) {
         guard !values.isEmpty else { return }
         messages.append(contentsOf: values)
+        noteDroppedDestinations(values)
         let errors = values.reduce(0) { $0 + ($1.severity == .error ? 1 : 0) }
         errorCount += errors
         warningCount += values.count - errors
         publishProgress()
+    }
+
+    private func noteDroppedDestinations(_ values: [JobMessage]) {
+        for value in values where value.severity == .warning {
+            if let drop = DroppedDestination.parse(value.text, roots: laneRoots.isEmpty ? destinations : laneRoots) { droppedDestinations[drop.root] = drop.reason }
+        }
     }
 
     func error(_ text: String) { appendMessages([JobMessage(severity: .error, text: text)]) }
@@ -1524,7 +1568,7 @@ struct AllDoneSummary: Equatable {
     @MainActor
     static func from(_ jobs: [Job]) -> AllDoneSummary? {
         guard jobs.count >= 2, !jobs.contains(where: { $0.destinationCheckPending }) else { return nil }
-        let unit = jobs.contains { job in
+        let unit = jobs.contains(where: \.isArchive) ? "jobs" : jobs.contains { job in
             job.isFolderOffload || job.wipeBlockers.contains { $0.hasPrefix("picked files:") }
         } ? "offloads" : "cards"
         let failed = jobs.filter { $0.verdict == .failed }.count

@@ -110,6 +110,12 @@ struct ContentView: View {
                     model.startOrExplain()
                     // A refusal raised after the gate also shows at the button.
                     startRefusal = blocked ?? model.postGateStartRefusal
+                    // An ordinary next step is said once, at the button. The
+                    // orange strip as well read as an error and pushed the
+                    // window down.
+                    if let blocked, AppModel.isNextStepReason(blocked), model.lastSetupError == blocked {
+                        model.lastSetupError = nil
+                    }
                 }
                     // Brand amber, not the system accent: the one loud thing
                     // in the chrome (2026-08-26 facelift).
@@ -135,8 +141,10 @@ struct ContentView: View {
                             .frame(maxWidth: 300, alignment: .leading)
                             .padding(12)
                     }
-                    .onChange(of: model.toolbarStartBlockedReason) { _, new in
-                        if new == nil { startRefusal = nil }
+                    .onChange(of: model.toolbarStartBlockedReason) { old, new in
+                        // A click can set the reason and the refusal in one
+                        // update; that refusal has to stay up.
+                        if new == nil || startRefusal == old { startRefusal = nil }
                     }
             }
         }
@@ -164,8 +172,8 @@ struct ContentView: View {
     /// Fast mode only compares sizes, so the tooltip must not promise a verify.
     static func startHelp(batch: Bool, fast: Bool) -> String {
         switch (batch, fast) {
-        case (true, true): return "Start the batch. Fast mode: size check only, copies are not verified (\u{2318}R)"
-        case (false, true): return "Begin copy. Fast mode: size check only, copies are not verified (\u{2318}R)"
+        case (true, true): return "Start the batch. Fast mode: size check only. Copies are not verified (\u{2318}R)"
+        case (false, true): return "Begin copy. Fast mode: size check only. Copies are not verified (\u{2318}R)"
         case (true, false): return "Start the batch: copy + verify every card (\u{2318}R)"
         case (false, false): return "Begin copy + verify (\u{2318}R)"
         }

@@ -40,7 +40,7 @@ struct SaveIngestPresetSheet: View {
             let preflight = templatePreflight
             if !preflight.template.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Organize template:")
+                    Text("Folder template:")
                         .typeFont(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                     Text(preflight.template)
@@ -119,10 +119,10 @@ struct SaveIngestPresetSheet: View {
             .accessibilityLabel("Preset template note: \(report.accessibilitySummary)")
         } else if report.hasFallback {
             Label {
-                Text(report.summaryDescription)
+                Text("Card and job details fill in when you start an offload.")
                     .typeFont(Typo.safety)
             } icon: {
-                Image(systemName: "questionmark.circle")
+                Image(systemName: "info.circle")
             }
             .foregroundStyle(.secondary)
             .accessibilityLabel("Preset template fallback inputs: \(report.accessibilitySummary)")
@@ -141,7 +141,8 @@ struct SaveIngestPresetSheet: View {
     private func save(confirmOverwrite: Bool = false) {
         let preflight = templatePreflight
         if preflight.hasMalformed {
-            localError = "Preset folder template is invalid: " + preflight.summaryDescription
+            localError = "Fix this in Settings > Organize: "
+                + preflight.summaryDescription.replacingOccurrences(of: " Fix it in Settings > Organize.", with: "")
             return
         }
         guard let error = model.saveCurrentIngestPreset(

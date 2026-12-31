@@ -290,6 +290,27 @@ struct BatchBenchCard: View {
                         .padding(.leading, 22)
                 }
             }
+            // Rail drops don't open the batch window, so a card left out has
+            // to be explained here too.
+            if let notice = staging.notice {
+                HStack(spacing: 8) {
+                    Label(notice, systemImage: "info.circle")
+                        .typeFont(Typo.safetyBody)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button { staging.notice = nil } label: {
+                        Image(systemName: "xmark")
+                            .imageScale(.small)
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(HoverHighlightButtonStyle())
+                    .foregroundStyle(.secondary)
+                    .help("Dismiss this message")
+                    .accessibilityLabel("Dismiss message")
+                }
+            }
             footer
         }
         .padding(14)
@@ -306,7 +327,7 @@ struct BatchBenchCard: View {
         if !model.destinationPaths.isEmpty {
             parts.append("to " + StartSummary.destinationNames(model))
         }
-        return parts.isEmpty ? "Reading the cards…" : parts.joined(separator: " ")
+        return parts.isEmpty ? "Dumptruck reads the cards once you add a destination." : parts.joined(separator: " ")
     }
 
     /// Same voice as the bench footer: the next step quietly, a problem in
@@ -357,7 +378,7 @@ struct BatchBenchCard: View {
         }
         if held == 0 {
             return ready == 1 ? "Ready. Start Offload copies this card."
-                              : "Ready. Start Offload copies all \(ready) cards."
+                              : "Ready. Start Offload copies \(ready == 2 ? "both" : "all \(ready)") cards."
         }
         let going = ready == 1 ? "the 1 ready card" : "the \(ready) ready cards"
         let staying = held == 1 ? "The other stays here." : "The other \(held) stay here."
@@ -518,7 +539,7 @@ struct EmptyFlowState: View {
 /// Old news opens quiet (2026-08-26 facelift): journal history renders as
 /// one line per prior job — verdict chip intact and truthful, full-bleed
 /// treatment reserved for failures happening NOW. A receipt expands into the
-/// complete JobCard (evidence, report, Stage Retry — recovery is the
+/// complete JobCard (evidence, report, Retry — recovery is the
 /// workflow, so it is one click away, per Kimi K3's review), and the strip
 /// links to the full searchable history. Verdicts still render from
 /// Job.verdict only; nothing here re-derives safety state.
@@ -1139,7 +1160,7 @@ struct BenchCard: View {
                 // The footer named every reason Start would refuse and went
                 // silent once nothing was wrong; now it says so. With a
                 // batch staged, the batch card speaks for Start.
-                let locked = !model.readOnlyDestinationPaths.isEmpty
+                let locked = !model.readOnlyDestinationPaths.isEmpty || model.stagedSpaceWarning != nil
                 Label(readyLine, systemImage: locked ? "exclamationmark.triangle.fill" : "checkmark.circle")
                     .typeFont(Typo.safety)
                     .foregroundStyle(locked ? Semantics.warningText : Typo.factInk)
@@ -1170,6 +1191,7 @@ struct BenchCard: View {
             return locked.map(model.endpointDisplayName).joined(separator: ", ")
                 + (locked.count == 1 ? " is" : " are") + " read-only, so the copy will fail there."
         }
+        if let warning = model.stagedSpaceWarning { return warning }
         let to = StartSummary.destinationCount(model.destinationPaths.count)
         if let bytes = model.inspection?.bytes, bytes > 0 {
             return "Ready. Start Offload copies \(bytesString(bytes)) to \(to)."
@@ -1238,19 +1260,14 @@ struct PlannedLaneGroup: View {
                     // model.volumes is the 30s-refreshed snapshot — no
                     // statfs in body (Ox review, F3: a wedged mount would
                     // block the MAIN thread mid-render).
-                    let cap: (free: Int64, total: Int64)? = model.volumes
-                        .first(where: { pathIsAtOrInsideLexically(path, root: $0.path) })
-                        .flatMap { v in
-                            guard let f = v.freeBytes, let t = v.totalBytes else { return nil }
-                            return (free: f, total: t)
-                        }
+                    let cap = model.stagedCapacity(path)
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Image(systemName: "externaldrive")
                             .foregroundStyle(Semantics.destinationText)
                         // Middle, not head: head truncation ate the
                         // volume name ("…LE_2/Raws/A001"), which is the
                         // one part that tells two shuttles apart.
-                        Text("Preview").typeFont(.caption).foregroundStyle(.secondary)
+                        Text("To").typeFont(.caption).foregroundStyle(.secondary)
                             .help("Start checks the folder name. If another card already uses it, Dumptruck adds a number.")
                         Text(volumeRelativePath(cardFolder))
                             .typeFont(Typo.safetyBody)
@@ -2076,6 +2093,12 @@ struct JobHeaderBand: View {
     /// source-disk overlap from a zero count (e.g. unknown topology).
     static func keepCardNote(for job: Job) -> String? {
         guard job.verdict == .verifiedKeepCard, !job.verifiedNeedsAttention else { return nil }
+        if job.isVerifiedArchive {
+            if job.copiesOnSourceDisk > 0 {
+                return "Archive copy verified. It is on the same disk as the copy it was made from, so one drive failure could lose both."
+            }
+            return "Archive copy verified. An archive copy never makes a card safe to clear. Check the card's own offload."
+        }
         if job.wipeBlockers.contains(where: { $0.hasPrefix("picked files:") }) {
             return "Keep the originals. This job covered only the selected files."
         }
@@ -2108,8 +2131,19 @@ struct JobHeaderBand: View {
     }
 
     /// One name for this button on the card and in Job History.
-    static func retryTitle(recheckEarlier: Bool, copyAgain: Bool) -> String {
-        recheckEarlier ? "Recheck Earlier Copies…" : copyAgain ? "Stage Again…" : "Stage Retry"
+    static func retryTitle(recheckEarlier: Bool, copyAgain: Bool, archive: Bool) -> String {
+        archive ? archiveTitle : recheckEarlier ? "Recheck Earlier Copies…" : copyAgain ? "Copy Again…" : "Retry…"
+    }
+
+    /// An archive is queued from a drive, so it has no card to stage again.
+    static let archiveTitle = "Open Backup Queue"
+
+    /// Names the button on this card when it does what the reason asks for,
+    /// not a trip to Settings.
+    static func attentionLine(_ blocker: String, recheck: Bool) -> String {
+        recheck && blocker == "no destination copy was fully read this run"
+            ? "No copy was fully checked this time. Keep the card. To check earlier copies now, choose Recheck Earlier Copies."
+            : Job.plainWipeBlocker(blocker)
     }
 
     static func checkedFilesLine(for job: Job) -> String {
@@ -2184,7 +2218,9 @@ struct JobHeaderBand: View {
             // line above the body.)
             VStack(alignment: .leading, spacing: 2) {
                 ForEach(job.attentionBlockers, id: \.self) { b in
-                    Label(Job.plainWipeBlocker(b), systemImage: "info.circle")
+                    Label(Self.attentionLine(b, recheck: job.launchPlanSnapshot != nil
+                                             && Self.recheckEarlier(job, verifyMode: verifyMode)),
+                          systemImage: "info.circle")
                         .typeFont(Typo.safety)
                         .foregroundStyle(Semantics.warningText)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2201,7 +2237,7 @@ struct JobHeaderBand: View {
                         let (instruction, reason) = Self.splitNote(note)
                         Text(instruction).typeFont(.title3.weight(.semibold))
                             .accessibilityAddTraits(.isHeader)
-                        if job.wipeBlockers.isEmpty {
+                        if job.wipeBlockers.isEmpty || job.isVerifiedArchive {
                             if let reason { Text(reason).typeFont(Typo.safetyBody) }
                         } else {
                             reasonsDisclosure(reason ?? "Why", tint: .primary)
@@ -2231,16 +2267,22 @@ struct JobHeaderBand: View {
                     .frame(width: 120, height: 50)
                     .accessibilityHidden(true)
             }
-        } else if job.verdict == .failed,
-                  let reason = job.messages.first(where: { $0.severity == .error })?.text {
+        } else if let failure = job.failure(canRetry: job.launchPlanSnapshot != nil) {
             // Say why on the card's face; a failure is the one moment nobody
             // should have to open a list to learn what happened.
-            Text(reason)
-                .typeFont(Typo.safetyBody)
-                .foregroundStyle(job.stoppedByOperator ? Semantics.warningText : Semantics.dangerText)
-                .lineLimit(3)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(failure.headline)
+                    .typeFont(Typo.safety)
+                    .foregroundStyle(job.stoppedByOperator ? Semantics.warningText : Semantics.dangerText)
+                    .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                // The old red card stays under the good one, and read as if
+                // the retry had failed too.
+                if let next = model.wasOffloadedAgain(job) ? Job.repeatedLine : failure.nextStep {
+                    Text(next).typeFont(Typo.safetyBody)
+                }
+            }
         } else if job.verdict == .unverified {
             // No mascot: the copy exists but was not read back.
             if job.wipeBlockers.isEmpty {
@@ -2258,10 +2300,7 @@ struct JobHeaderBand: View {
         // wrapped the counts into three lines beside "Eject Sour…" and
         // "Open Re…" at the 685pt center width (2026-09-04 UI audit).
         HStack(spacing: 8) {
-            Text("\(job.filesCopied.formatted()) copied" + cameFrom
-                 + (job.filesSkipped > 0 ? ", \(job.filesSkipped.formatted()) already offloaded" : "")
-                 + (job.trustedPrior > 0 ? " (\(job.trustedPrior.formatted()) trusted, not re-read)" : "")
-                 + (job.filesFailed > 0 ? ", \(job.filesFailed.formatted()) FAILED" : ""))
+            Text(countLine)
                 .typeFont(job.filesFailed > 0
                       ? Typo.safety.monospacedDigit()
                       : Typo.safetyBody.monospacedDigit())
@@ -2284,6 +2323,8 @@ struct JobHeaderBand: View {
             ejectLabel: ejectableSourceLabel,
             reportPaths: shownReportPaths,
             canRetry: job.launchPlanSnapshot != nil,
+            isArchive: job.isArchive,
+            hasEvidence: !job.recordedNothing,
             recheckEarlier: Self.recheckEarlier(job, verifyMode: verifyMode),
             copyAgain: Self.offersCopyAgain(job),
             retryRefusal: model.retryRefusals[job.id],
@@ -2309,8 +2350,21 @@ struct JobHeaderBand: View {
             },
             showEvidence: { evidenceSheetShown = true },
             quickLook: { quickLookURL = URL(fileURLWithPath: $0) },
-            retry: { [job, model] in _ = model.stageRetry(job) })
+            retry: { [job, model, openWindow] in
+                guard job.isArchive else { _ = model.stageRetry(job); return }
+                model.shootBook.section = .backups
+                openWindow(id: "shoot")
+            })
             .equatable()
+    }
+
+    private var countLine: String {
+        if let line = Job.failedCountLine(for: job) { return line }
+        var line = "\(job.filesCopied.formatted()) copied" + cameFrom
+        if job.filesSkipped > 0 { line += ", \(job.filesSkipped.formatted()) already offloaded" }
+        if job.trustedPrior > 0 { line += " (\(job.trustedPrior.formatted()) trusted, not re-read)" }
+        if job.filesFailed > 0 { line += ", \(job.filesFailed.formatted()) FAILED" }
+        return line
     }
 
     /// The mounted name, when it isn't the name on the tape. Two cards can
@@ -2390,7 +2444,10 @@ struct FlowLaneGroup: View {
 
     var body: some View {
         if job.phase == .queued {
-            Text("\(bytesString(job.bytesTotal)) to ^[\(job.destinations.count) destination](inflect: true)")
+            // The engine counts the card once it starts.
+            (job.bytesTotal > 0
+                ? Text("\(bytesString(job.bytesTotal)) to ^[\(job.destinations.count) destination](inflect: true)")
+                : Text("To ^[\(job.destinations.count) destination](inflect: true)"))
                 .typeFont(Typo.evidenceQuiet)
                 .foregroundStyle(.secondary)
         } else if !job.laneRoots.isEmpty {
@@ -2420,7 +2477,10 @@ struct FlowLaneGroup: View {
     private var slowestRoot: String? {
         // Only meaningful when the lanes have actually diverged — a tie (or
         // everyone at zero) has no laggard to call out.
-        let counts = job.laneRoots.map { (job.destProgress[$0]?.completionBytes ?? 0, $0) }
+        // A drive that failed or was pulled is not slow.
+        let counts = job.laneRoots.filter {
+            job.droppedDestinations[$0] == nil && (job.destProgress[$0]?.filesFailed ?? 0) == 0
+        }.map { (job.destProgress[$0]?.completionBytes ?? 0, $0) }
         guard let minPair = counts.min(by: { $0.0 < $1.0 }),
               let maxPair = counts.max(by: { $0.0 < $1.0 }),
               minPair.0 < maxPair.0 else { return nil }
@@ -2438,6 +2498,13 @@ struct DestinationLane: View {
 
     private var progress: DestProgress { job.destProgress[root] ?? DestProgress() }
     private var custodyFailed: Bool { job.custodyFailure(for: root) != nil }
+    /// The engine gave up on this drive partway through the copy.
+    private var dropped: DroppedDestination? { job.droppedDestinations[root] }
+    /// macOS reported the unmount, which can come well before the engine
+    /// next writes to the drive and notices.
+    private var unmounted: Bool {
+        job.isRunning && model.unmountedPaths.contains { pathIsAtOrInsideLexically(root, root: $0) }
+    }
     /// The lane whose copy went away or changed after the verdict.
     private var authorityWithdrawnHere: Bool {
         guard let withdrawnRoot = job.destinationAuthorityWithdrawnRoot else { return false }
@@ -2472,10 +2539,17 @@ struct DestinationLane: View {
         if custodyFailed { return .failed }
         if ejectedHere { return .detached }
         if authorityWithdrawnHere { return .failed }
-        if progress.filesFailed > 0 { return .failed }
+        if progress.filesFailed > 0 || dropped != nil || unmounted { return .failed }
         if !job.isRunning {
             if job.stoppedByOperator { return .stopped }
             if job.fullyVerified { return .complete }
+            if job.verdict == .failed {
+                switch job.failedJobLane(root) {
+                case .verified: return .complete
+                case .notStarted, .unfinished: return .stopped
+                case .atFault: return .failed
+                }
+            }
             // Finished clean but not read back (Fast mode): keep the card,
             // nothing failed. A failed file was caught above.
             return job.phase == .done ? .unverified : .failed
@@ -2489,7 +2563,7 @@ struct DestinationLane: View {
         if ejectedHere { return "ejected after verification, no longer watched" }
         if authorityWithdrawnHere { return "changed or missing after verification, keep the card" }
         var parts: [String]
-        if job.phase == .reports && job.isRunning && !job.isPaused {
+        if job.phase == .reports && job.isRunning && !job.isPaused && dropped == nil && !unmounted {
             parts = ["writing checksums"]
         } else {
             // Do not prepend a fabricated-looking "verified Zero KB · 0
@@ -2497,6 +2571,11 @@ struct DestinationLane: View {
             // size checks.  Each caption names only evidence the engine
             // actually emitted for this lane.
             parts = []
+            if unmounted {
+                parts.append("disconnected")
+            } else if let dropped {
+                parts.append(dropped == .readOnly ? "read-only" : "disconnected or folder moved")
+            }
             if progress.filesVerified > 0 || progress.bytesVerified > 0 {
                 // Against the whole card while it runs, so the drive's own
                 // share is plain. Skipped files make that total wrong.
@@ -2513,20 +2592,30 @@ struct DestinationLane: View {
             if progress.filesFailed > 0 { parts.append("\(progress.filesFailed.formatted()) FAILED") }
             if job.isRunning, job.isPaused {
                 parts.append("paused")
-            } else if job.isRunning, let checking = readBackLine {
+            } else if job.isRunning, dropped == nil, !unmounted, let checking = readBackLine {
                 parts.append(checking)
             }
             if job.stopRequested, !job.isRunning {
                 parts.append("stopped")
             } else if parts.isEmpty {
                 parts.append(job.isRunning ? (job.phase == .copying ? "writing…" : "waiting…")
-                                           : "no results recorded")
+                                           : unrecordedLine)
             }
             // Capacity outranks relative-speed commentary (agy audit 9).
             if let warning = lowSpaceWarning { parts.append(warning) }
             if isSlowest { parts.append("slowest destination") }
         } 
         return parts.joined(separator: ", ")
+    }
+
+    /// A finished lane with no file results at all.
+    private var unrecordedLine: String {
+        guard job.verdict == .failed else { return "no results recorded" }
+        switch job.failedJobLane(root) {
+        case .notStarted: return "nothing copied"
+        case .unfinished: return "not finished"
+        case .atFault, .verified: return job.failureIsNoSpace ? "not enough space" : "no results recorded"
+        }
     }
 
     /// "checking 12.3 GB of 54.6 GB" for the file this lane is reading
@@ -2705,7 +2794,7 @@ struct DestinationLane: View {
     private var captionColor: Color {
         if custodyFailed { return Semantics.dangerText }
         if ejectedHere { return Semantics.warningText }
-        if progress.filesFailed > 0 { return Semantics.dangerText }
+        if progress.filesFailed > 0 || dropped != nil || unmounted { return Semantics.dangerText }
         if lowSpaceWarning != nil { return Semantics.warningText }
         // "slowest destination" is relative trivia, not a defect — it never
         // takes the warning color; LOW SPACE owns amber alone (Kimi F16).
@@ -2715,7 +2804,7 @@ struct DestinationLane: View {
     /// A lane caption naming a FAILED file or size-only evidence is a defect
     /// report, not supporting prose — it takes the heavier safety tier.
     private var laneCaptionIsDefect: Bool {
-        progress.filesFailed > 0 || lowSpaceWarning != nil
+        progress.filesFailed > 0 || dropped != nil || unmounted || lowSpaceWarning != nil
     }
 
     private var lowSpaceWarning: String? {
@@ -2848,6 +2937,20 @@ struct PhaseBar: View {
 struct QueueControlBar: View {
     @EnvironmentObject var model: AppModel
 
+    private func status(_ count: Int) -> Text {
+        if model.isDispatchPaused {
+            return Text("^[\(count) transfer](inflect: true) waiting. Nothing new starts until you release the queue.")
+        }
+        guard count > 0 else { return Text("Nothing waiting") }
+        if model.jobs.contains(where: { $0.isRunning && $0.phase != .queued }) {
+            return Text("^[\(count) transfer](inflect: true) waiting. The next starts when one finishes.")
+        }
+        // Nothing is copying: an eject or a drive check holds the queue.
+        return model.orphanRecoveryBlockedReason == nil
+            ? Text("^[\(count) transfer](inflect: true) waiting for a drive being checked or ejected.")
+            : Text("^[\(count) transfer](inflect: true) waiting.")
+    }
+
     var body: some View {
         let count = model.queuedJobs.count
         HStack(spacing: 10) {
@@ -2858,11 +2961,7 @@ struct QueueControlBar: View {
                     Text(model.isDispatchPaused ? "Queue on hold" : "Queue")
                         .typeFont(.subheadline.weight(.semibold))
                         .foregroundStyle(model.isDispatchPaused ? Semantics.warningText : Semantics.runningText)
-                    Text(model.isDispatchPaused
-                         ? "^[\(count) transfer](inflect: true) waiting. Nothing new starts until you release the queue."
-                         : (count > 0
-                            ? "^[\(count) transfer](inflect: true) waiting. The next starts when one finishes."
-                            : "Nothing waiting"))
+                    status(count)
                         .typeFont(Typo.evidenceQuiet)
                         .foregroundStyle(.secondary)
                 }
@@ -2905,9 +3004,11 @@ private struct ReceiptActionRow: View, Equatable {
     let ejectLabel: String?
     let reportPaths: [String]
     let canRetry: Bool
+    let isArchive: Bool
+    let hasEvidence: Bool
     let recheckEarlier: Bool
     let copyAgain: Bool
-    /// Why the last Stage Retry click here was refused, shown on this card.
+    /// Why the last Retry click here was refused, shown on this card.
     let retryRefusal: String?
     let dismissRetryRefusal: () -> Void
     /// Why the last Eject Source click here was refused, shown on this card.
@@ -2926,6 +3027,8 @@ private struct ReceiptActionRow: View, Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.jobID == rhs.jobID && lhs.jobLabel == rhs.jobLabel && lhs.ejectLabel == rhs.ejectLabel
             && lhs.reportPaths == rhs.reportPaths && lhs.canRetry == rhs.canRetry
+            && lhs.isArchive == rhs.isArchive
+            && lhs.hasEvidence == rhs.hasEvidence
             && lhs.recheckEarlier == rhs.recheckEarlier && lhs.copyAgain == rhs.copyAgain
             && lhs.retryRefusal == rhs.retryRefusal && lhs.evidenceNote == rhs.evidenceNote
             && lhs.ejectRefusal == rhs.ejectRefusal
@@ -3030,20 +3133,25 @@ private struct ReceiptActionRow: View, Equatable {
         }
     }
 
+    @ViewBuilder
     private var evidenceButton: some View {
-        Button(action: showEvidence) {
-            Label {
-                Text("View Checksums")
-            } icon: {
-                // This symbol is taller than its neighbours' and would make
-                // the button taller too.
-                Image(systemName: "doc.text.magnifyingglass").frame(height: 12)
+        // A refused copy saved nothing, so the button only led to a sheet
+        // asking for a drive that was already connected.
+        if hasEvidence {
+            Button(action: showEvidence) {
+                Label {
+                    Text("View Checksums")
+                } icon: {
+                    // This symbol is taller than its neighbours' and would make
+                    // the button taller too.
+                    Image(systemName: "doc.text.magnifyingglass").frame(height: 12)
+                }
             }
+            .controlSize(.small)
+            .fixedSize()
+            .help("See the checksums, ASC MHL manifests and reports from this offload")
+            .accessibilityLabel("View Checksums, \(jobLabel)")
         }
-        .controlSize(.small)
-        .fixedSize()
-        .help("See the checksums, ASC MHL manifests and reports from this offload")
-        .accessibilityLabel("View Checksums, \(jobLabel)")
     }
 
     @ViewBuilder
@@ -3077,14 +3185,14 @@ private struct ReceiptActionRow: View, Equatable {
     @ViewBuilder
     private var stageRetryButton: some View {
         if canRetry {
-            let title = JobHeaderBand.retryTitle(recheckEarlier: recheckEarlier, copyAgain: copyAgain)
+            let title = JobHeaderBand.retryTitle(recheckEarlier: recheckEarlier, copyAgain: copyAgain, archive: isArchive)
             Button(action: retry) {
-                Label(title, systemImage: "arrow.clockwise")
+                Label(title, systemImage: isArchive ? "externaldrive" : "arrow.clockwise")
             }
             .controlSize(.small)
             .fixedSize()
             .accessibilityLabel("\(title), \(jobLabel)")
-            .help("Stage the original source and destinations. Click Start Offload to copy missing files and recheck existing copies with Full verification.")
+            .help(isArchive ? "Archive copies are retried in Shoot Day." : "Stage the original source and destinations. Click Start Offload to copy missing files and recheck existing copies with Full verification.")
         }
     }
 }

@@ -63,7 +63,10 @@ struct ConnectedShelf: View {
                                      canSource: srcPaths.contains(e.path),
                                      canDestination: dstPaths.contains(e.path)))
         }
-        return result
+        // Cards on top: a first look at this list couldn't tell the card
+        // from the drives. Both still offer both roles.
+        let cards = model.cameraCardPaths
+        return result.filter { cards.contains($0.id) } + result.filter { !cards.contains($0.id) }
     }
 
     /// Something is on a rail, so the shelf must exist as the place to
@@ -302,13 +305,16 @@ struct ConnectedShelf: View {
     }
 
     /// Whole rows up to a cap, then half a row so the list visibly scrolls.
-    /// With nothing staged the drives are the point of the window, so they get
+    /// Until a job starts the drives are the point of the window, so they get
     /// more of it.
     private func shelfHeight(count: Int) -> CGFloat {
         // Two or more jobs on the stage need the height more than the drives.
         let jobs = model.jobs.lazy.filter { !$0.restoredFromJournal && !model.isDismissed($0) }.prefix(2).count
         // Extra Large rows are a third taller, so one job needs it too.
-        let cap = coldOpen ? 8 : jobs > 1 || (jobs == 1 && textFactor > 1.2) ? 2 : 4
+        // With no job on screen the list keeps its height while cards and
+        // drives are picked. Shrinking on the first click moved another
+        // drive's buttons under the pointer.
+        let cap = jobs == 0 ? 8 : jobs > 1 || (jobs == 1 && textFactor > 1.2) ? 2 : 4
         return count > cap ? (CGFloat(cap) + 0.5) * rowHeight : CGFloat(count) * rowHeight
     }
 
@@ -352,6 +358,8 @@ private struct ShelfTile: View {
         shelfEjectVolume(for: endpoint, in: model.volumes)
     }
 
+    private var isCard: Bool { model.cameraCardPaths.contains(endpoint.path) }
+
     private var capacity: (free: Int64, total: Int64)? {
         model.volumes.first { $0.path == endpoint.path }
             .flatMap { v in v.totalBytes.flatMap { t in v.freeBytes.map { ($0, t) } } }
@@ -367,16 +375,19 @@ private struct ShelfTile: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                Image(systemName: endpoint.kind == .folder ? "folder" : "externaldrive")
+                Image(systemName: endpoint.kind == .folder ? "folder" : isCard ? "sdcard" : "externaldrive")
                     .foregroundStyle(.secondary)
                     .frame(width: 18)
-                // Beside the name when it fits, under it when it doesn't.
+                // Beside the name when the list is wide, under it when it
+                // isn't. The minimum keeps one short name from sitting
+                // differently from the rows around it.
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
                         nameText.fixedSize()
                         Spacer(minLength: 8)
                         freeText
                     }
+                    .frame(minWidth: 230)
                     VStack(alignment: .leading, spacing: 0) {
                         nameText
                         freeText
@@ -448,7 +459,9 @@ private struct ShelfTile: View {
     @ViewBuilder
     private var freeText: some View {
         if let capacity {
-            Text("\(bytesString(capacity.free)) free")
+            // What is on a card, what is left on a drive.
+            Text(isCard ? "\(bytesString(max(0, capacity.total - capacity.free))) used"
+                 : "\(bytesString(capacity.free)) free")
                 .typeFont(Typo.evidenceQuiet.monospacedDigit())
                 .foregroundStyle(Typo.factInk)
                 .fixedSize()

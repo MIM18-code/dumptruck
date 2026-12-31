@@ -112,6 +112,9 @@ struct JobJournalRecord: Codable, Identifiable, Hashable {
     let errorTotal: Int?
     let warningTotal: Int?
     let emptyClipCount: Int?
+    /// The engine's last event arrived. It names copies that changed after
+    /// their own check, so without it no drive in a failed job counts as good.
+    let finalReport: Bool?
 
     static let withdrawalPrefix = "current clearing permission withdrawn: "
 
@@ -194,6 +197,7 @@ struct JobJournalRecord: Codable, Identifiable, Hashable {
         errorTotal = job.errorCount
         warningTotal = job.warningCount
         emptyClipCount = job.emptyClipCount
+        finalReport = job.sawOffloadComplete ? true : nil
         reportPath = job.reportPath
         reportFailed = job.reportFailed
         reportPaths = job.reportPaths.isEmpty ? nil : job.reportPaths

@@ -167,7 +167,8 @@ enum ControlCommandsCheck {
         let added = await done(control, ["command": "expect-rolls", "names": ["A001", "A002", "a001"], "unit": "Camera B"])
         require((added["note"] as? String)?.hasPrefix("1 ") == true && book.data.rolls.map(\.label) == ["A001", "A002"],
                 "expected rolls were not added once each: \(added)")
-        await no(control, "at least one new", ["command": "expect-rolls", "names": ["A001"]])
+        await no(control, "isn’t already listed", ["command": "expect-rolls", "names": ["A001"]])
+        await no(control, "can’t contain /", ["command": "expect-rolls", "names": ["A003/A004"]])
         await no(control, "recipient", ["command": "hand-off", "roll": "A001", "to": " "])
         await no(control, "Only a verified roll", ["command": "hand-off", "roll": "A001", "to": "Editor"])
         await no(control, "not cleared for reuse", ["command": "return-card", "roll": "A001", "to": "Loader"])

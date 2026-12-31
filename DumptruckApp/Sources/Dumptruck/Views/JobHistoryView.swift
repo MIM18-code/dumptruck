@@ -325,12 +325,14 @@ struct JobHistoryView: View {
     }
 
     private var emptyState: some View {
-        ContentUnavailableView {
-            Label(model.journalError != nil ? "History Not Loaded" : "No Matching Cards", systemImage: "tray")
+        // A failed save sets the same error while the history is in memory.
+        let notLoaded = model.journalError != nil && model.jobs.isEmpty
+        return ContentUnavailableView {
+            Label(notLoaded ? "History Not Loaded" : "No Matching Cards", systemImage: "tray")
                 .typeFont(.title3.weight(.medium))
         } description: {
             // A failed load leaves the list empty; don't claim no history exists.
-            Text(model.journalError != nil
+            Text(notLoaded
                  ? "History could not be loaded, so this list is empty. See the message above."
                  : (isFilterActive
                     ? "No cards match your current search or filter settings."
@@ -341,7 +343,7 @@ struct JobHistoryView: View {
                 .typeFont(.callout)
                 .foregroundStyle(.secondary)
         } actions: {
-            if isFilterActive, model.journalError == nil {
+            if isFilterActive, !notLoaded {
                 Button("Clear All Filters") {
                     searchQuery = ""
                     statusFilter = .all
@@ -471,6 +473,7 @@ private struct HistoryJobRow: View {
     @AppStorage(Pref.verifyMode) private var verifyMode = "full"
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openWindow) private var openWindow
     @ObservedObject var job: Job
     let isSelectionMode: Bool
     let isSelected: Bool
@@ -573,7 +576,9 @@ private struct HistoryJobRow: View {
             if !job.attentionBlockers.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(job.attentionBlockers, id: \.self) { b in
-                        Label(Job.plainWipeBlocker(b), systemImage: "info.circle")
+                        Label(JobHeaderBand.attentionLine(b, recheck: job.launchPlanSnapshot != nil
+                                && JobHeaderBand.recheckEarlier(job, verifyMode: verifyMode)),
+                              systemImage: "info.circle")
                             .typeFont(Typo.safety)
                             .foregroundStyle(Semantics.warningText)
                             .fixedSize(horizontal: false, vertical: true)
@@ -585,19 +590,21 @@ private struct HistoryJobRow: View {
 
             // Action row — strictly inspect / report / retry. NEVER eject authority.
             HStack(spacing: 18) {
-                Button {
-                    onInspectEvidence()
-                } label: {
-                    Label {
-                        Text("View Checksums")
-                    } icon: {
-                        // This symbol is taller than its neighbours' and would make
-                        // the button taller too.
-                        Image(systemName: "doc.text.magnifyingglass").frame(height: 12)
+                if !job.recordedNothing {
+                    Button {
+                        onInspectEvidence()
+                    } label: {
+                        Label {
+                            Text("View Checksums")
+                        } icon: {
+                            // This symbol is taller than its neighbours' and would make
+                            // the button taller too.
+                            Image(systemName: "doc.text.magnifyingglass").frame(height: 12)
+                        }
                     }
+                    .controlSize(.small)
+                    .help("See the checksums, ASC MHL manifests and reports from this offload")
                 }
-                .controlSize(.small)
-                .help("See the checksums, ASC MHL manifests and reports from this offload")
 
                 let safeReports = JobEvidenceParser.validatedReportPaths(for: job) ?? []
                 // Primary first; the other drives and this Mac's copy are the
@@ -652,15 +659,19 @@ private struct HistoryJobRow: View {
                     Button {
                         // Close History on success so the staged card on the
                         // bench is visible; a refusal keeps the sheet and its line.
-                        if model.stageRetry(job) { dismiss() }
+                        if job.isArchive {
+                            model.shootBook.section = .backups
+                            openWindow(id: "shoot")
+                            dismiss()
+                        } else if model.stageRetry(job) { dismiss() }
                     } label: {
                         Label(JobHeaderBand.retryTitle(
                                 recheckEarlier: JobHeaderBand.recheckEarlier(job, verifyMode: verifyMode),
-                                copyAgain: JobHeaderBand.offersCopyAgain(job)),
-                              systemImage: "arrow.clockwise")
+                                copyAgain: JobHeaderBand.offersCopyAgain(job), archive: job.isArchive),
+                              systemImage: job.isArchive ? "externaldrive" : "arrow.clockwise")
                     }
                     .controlSize(.small)
-                    .help("Stage this card on the workbench and close History. Nothing starts until you press Start Offload.")
+                    .help(job.isArchive ? "Archive copies are retried in Shoot Day." : "Stage this card on the workbench and close History. Nothing starts until you press Start Offload.")
                 }
 
                 Spacer()
@@ -672,7 +683,7 @@ private struct HistoryJobRow: View {
             .foregroundStyle(Typo.factInk)
             .padding(.top, 2)
             if let refusal = model.retryRefusals[job.id] {
-                // Same per-card refusal as the workbench: a refused Stage
+                // Same per-card refusal as the workbench: a refused
                 // Retry here must not look like a button that did nothing.
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Label(refusal, systemImage: "exclamationmark.triangle.fill")

@@ -26,7 +26,7 @@ at most once a day. You can also check from the Dumptruck menu. GitHub sees
 your connection's IP address. Dumptruck sets the User-Agent header to its
 name and version. The request includes no user name, job, drive or file
 details. You choose when to download an update. Turn off automatic checks
-in Settings > Display.
+in Settings > General.
 
 Choosing Download Update requests the installer from GitHub. GitHub sees
 your connection and the release you request. Private downloads use the

@@ -21,6 +21,7 @@ struct JobEvidenceView: View {
     @State private var copying = false
     @State private var searchQuery = ""
     @State private var filterOutcome = "all"
+    @State private var gonePaths: Set<String> = []
     @State private var quickLookURL: URL?
     @State private var copiedChecksumPath: String?
     @State private var copiedArtifactPath: String?
@@ -79,6 +80,7 @@ struct JobEvidenceView: View {
             rows = nil
             copyNote = nil
             copying = false
+            gonePaths = []
             guard let result = try? await worker.load(request),
                   !Task.isCancelled, request == JobEvidenceRequest(job) else { return }
             loaded = result
@@ -136,9 +138,13 @@ struct JobEvidenceView: View {
     /// The reasons behind the History row's note, in plain words. Serious
     /// ones in amber, routine ones quiet, as on the workbench.
     private var blockersSection: some View {
-        GroupBox("Why this card can't be cleared") {
+        GroupBox(job.isVerifiedArchive ? "Archive copy" : "Why this card can't be cleared") {
             VStack(alignment: .leading, spacing: 2) {
-                ForEach(job.wipeBlockers, id: \.self) { b in
+                if job.isVerifiedArchive, let note = JobHeaderBand.keepCardNote(for: job) {
+                    Text(note)
+                        .typeFont(Typo.safety).foregroundStyle(.secondary)
+                }
+                ForEach(job.isVerifiedArchive ? [] : job.wipeBlockers, id: \.self) { b in
                     Text(Job.plainWipeBlocker(b))
                         .typeFont(Typo.safety)
                         .foregroundStyle(Job.isRoutineWipeBlocker(b) ? AnyShapeStyle(.secondary)
@@ -229,6 +235,8 @@ struct JobEvidenceView: View {
         // the volume is the only thing that tells the rows apart, so it
         // leads the row instead of hiding inside a head-truncated path.
         let location = path.hasPrefix("/Volumes/") ? endpointName(path) : "This Mac"
+        // Availability is read once per load; a click can find the drive gone.
+        let exists = exists && !gonePaths.contains(path)
         return HStack(spacing: 8) {
             Image(systemName: icon)
                 .imageScale(.small)
@@ -249,7 +257,11 @@ struct JobEvidenceView: View {
 
             if exists {
                 Button("Open") {
-                    FinderEvidenceActions.openFileOrFolder(path)
+                    // No app opens some checksum lists. Show the file instead;
+                    // only a path that is gone reads "unavailable".
+                    if !FinderEvidenceActions.openFileOrFolder(path), !FinderEvidenceActions.revealInFinder(path) {
+                        gonePaths.insert(path)
+                    }
                 }
                 .buttonStyle(HoverHighlightButtonStyle())
                 .typeFont(.caption)
@@ -258,7 +270,10 @@ struct JobEvidenceView: View {
                     Button("Quick Look") {
                         // As with Open and Reveal, never trust the cached
                         // availability after a drive or link could change.
-                        guard FinderEvidenceActions.isSafeExistingPath(path) else { return }
+                        guard FinderEvidenceActions.isSafeExistingPath(path) else {
+                            gonePaths.insert(path)
+                            return
+                        }
                         quickLookURL = URL(fileURLWithPath: path)
                     }
                     .buttonStyle(HoverHighlightButtonStyle())
@@ -266,7 +281,7 @@ struct JobEvidenceView: View {
                 }
 
                 Button("Reveal") {
-                    FinderEvidenceActions.revealInFinder(path)
+                    if !FinderEvidenceActions.revealInFinder(path) { gonePaths.insert(path) }
                 }
                 .buttonStyle(HoverHighlightButtonStyle())
                 .typeFont(.caption)

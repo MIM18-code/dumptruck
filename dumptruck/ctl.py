@@ -71,6 +71,7 @@ so any python3 runs it.
 """
 
 import argparse
+import datetime
 import json
 import math
 import os
@@ -252,6 +253,10 @@ def job_line(job):
                 text += f", {lane['filesFailed']} FAILED"
             parts.append(text)
         line += "\n      " + "\n      ".join(parts)
+    if job.get("failure"):
+        line += f"\n      {job['failure']}"
+        if job.get("nextStep"):
+            line += f" {job['nextStep']}"
     if job.get("retryRefusal"):
         line += f"\n      retry refused: {job['retryRefusal']}"
     return line
@@ -334,10 +339,19 @@ def print_backups(items):
         print("No archive copies.")
 
 
+def _offload_time(clip):
+    try:
+        return f"  offloaded {datetime.datetime.fromisoformat(clip['generated']).astimezone():%H:%M}"
+    except (KeyError, TypeError, ValueError):
+        return ""
+
+
 def print_clips(found, page):
     for clip in found["rows"]:
+        # A roll offloaded twice lists its clips twice; the time tells them apart.
+        when = _offload_time(clip) if clip.get("repeated") else ""
         flag = "  flagged" if clip["flagged"] else ""
-        print(f"{clip['relative']}  [{clip['id']}]  {clip['label']}  {_size(clip['bytes'])}  "
+        print(f"{clip['relative']}  [{clip['id']}]  {clip['label']}{when}  {_size(clip['bytes'])}  "
               f"{clip['status'] or 'not checked'}{flag}")
     pages = max(1, -(-found["total"] // found["pageSize"]))
     print(f"{found['total']} clips, page {page} of {pages}")
@@ -364,7 +378,7 @@ def print_clip(details):
     for copy in details["copies"]:
         kind = "archive" if copy["secondary"] else "copy"
         other = "" if copy["run"] == clip["run"] else "  (same file, another roll)"
-        print(f"  {kind}: {copy['path']}  {'mounted' if copy['online'] else 'offline'}{other}")
+        print(f"  {kind}: {copy['path']}  {'connected' if copy['online'] else 'offline'}{other}")
 
 
 def print_task(task):
@@ -680,7 +694,7 @@ def build_parser():
                 lambda a: {"command": "stop", "job": a.job, "confirm": a.confirm})
     job(p)
     confirm(p, "yes, stop it")
-    p = command("retry", "the Stage Retry or Stage Again button of a finished job",
+    p = command("retry", "the Retry or Copy Again button of a finished job",
                 lambda a: dict({"command": "stage-retry", "job": a.job}, **_given(a, settings="settings")))
     job(p)
     p.add_argument("--settings", choices=["current", "saved"])

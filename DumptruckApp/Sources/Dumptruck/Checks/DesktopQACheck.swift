@@ -653,7 +653,7 @@ enum DesktopQACheck {
         retryJob.phase = .done
         retryJob.launchPlanSnapshot = model.journalPlan(retryPlan)
         defaults.set(true, forKey: Pref.reverifyExisting)
-        // A refused Stage Retry says why on the card that was clicked
+        // A refused Retry says why on the card that was clicked
         // (Joshua, 2026-11-19: the button looked like it did nothing).
         // The incident: another job still writing the same drive.
         let busy = Job(label: "BUSY", sourcePath: root.appendingPathComponent("OTHER").path,
@@ -690,7 +690,7 @@ enum DesktopQACheck {
         require(model.retryUsesCurrentSettings, "retry should default to visible current settings")
         let currentRetry = model.currentEnginePlanForRetry(retryPlan)
         require(currentRetry?.args.contains("--reverify-existing") == true,
-                "enabled reread must survive Stage Retry")
+                "enabled reread must survive Retry")
         require(currentRetry?.dests == retryPlan.dests, "retry settings must not retarget the folders")
         require(currentRetry?.rootFileIDs == retryPlan.rootFileIDs
             && currentRetry?.srcFileID == retryPlan.srcFileID, "retry settings must preserve identity pins")
@@ -1197,7 +1197,7 @@ enum DesktopQACheck {
         // The third card is pulled after it was read.
         try fm.removeItem(atPath: partialCards[2].path)
         partial.revalidateAll(appModel: model)
-        require(partialCards[2].status == .refused("source was removed, replaced, or became a symlink"),
+        require(partialCards[2].status == .refused("source was unplugged or replaced; reconnect it and click Re-check"),
                 "the pulled card is refused: \(partialCards[2].status)")
         require(partial.canStartReadyCards && !partial.cardsReadyToQueue,
                 "two Ready cards can start beside a refused one")
@@ -1218,7 +1218,7 @@ enum DesktopQACheck {
         require(partial.refusedCards.count == 1 && partial.generalError != nil,
                 "the card left behind keeps its reason: \(partial.generalError ?? "nil")")
         require(partial.heldBackLine == "PARTIAL_PULLED stayed in the batch: "
-                    + "source was removed, replaced, or became a symlink",
+                    + "source was unplugged or replaced; reconnect it and click Re-check",
                 "one line says which card stayed and why: \(partial.heldBackLine ?? "nil")")
         // With nothing Ready, Start says so and queues nothing more.
         let queuedSoFar = model.jobs.count
@@ -1410,7 +1410,7 @@ enum DesktopQACheck {
         model.revalidateBatchAfterVolumesLeft(before: Set(model.volumes.map(\.path)))
         require(goneCard.status == .ready, "no volume left, so nothing is re-checked")
         model.revalidateBatchAfterVolumesLeft(before: Set(model.volumes.map(\.path) + ["/Volumes/QA_GONE"]))
-        require(goneCard.status == .refused("source was removed, replaced, or became a symlink")
+        require(goneCard.status == .refused("source was unplugged or replaced; reconnect it and click Re-check")
                     && goneCard.projectedLanes.isEmpty,
                 "the pulled card is refused at once: \(goneCard.status)")
         require(stayCard.status == .ready, "the card still in the reader stays Ready: \(stayCard.status)")
@@ -1826,7 +1826,7 @@ enum DesktopQACheck {
         // stands between a damaged copy and a green badge.
         require(!oneDrive.verifiedNeedsAttention && oneDrive.verdictLine == "VERIFIED",
                 "one drive is a clean VERIFIED")
-        require(JobHeaderBand.offersCopyAgain(oneDrive), "a clean VERIFIED offers Stage Again, not a retry")
+        require(JobHeaderBand.offersCopyAgain(oneDrive), "a clean VERIFIED offers Copy Again, not a retry")
         for routine in ["picked files: this run copied chosen files, not a whole card",
                         "no consistent second source read this run",
                         "3 file(s) accepted on prior-generation trust on at least one destination without re-verification this run (--reverify-existing re-reads them)",
@@ -1847,7 +1847,7 @@ enum DesktopQACheck {
             require(oneDrive.verifiedNeedsAttention && oneDrive.verdictLine == "VERIFIED · KEEP CARD",
                     "a serious reason read as a clean VERIFIED: \(serious)")
             require(oneDrive.attentionBlockers == [serious], "the amber card must name \(serious)")
-            require(!JobHeaderBand.offersCopyAgain(oneDrive), "a card needing attention keeps Stage Retry: \(serious)")
+            require(!JobHeaderBand.offersCopyAgain(oneDrive), "a card needing attention keeps Retry: \(serious)")
         }
         oneDrive.wipeBlockers = ["copies span only 1 known physical device(s); 2+ required"]
         // The History row shows amber only for attention reasons.

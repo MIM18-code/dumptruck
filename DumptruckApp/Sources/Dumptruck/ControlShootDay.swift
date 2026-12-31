@@ -239,10 +239,11 @@ extension AppControl {
         case .success(let made): context = made
         }
         let names = request["names"] as? [String] ?? []
+        if let refusal = ShootBook.labelRefusal(names.joined(separator: "\n")) { return refused(refusal) }
         let unit = string(request, "unit")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Camera A"
         let added = model.shootBook.expect(names.joined(separator: "\n"), department: unit, context: context)
         guard added > 0 else {
-            return refused(model.shootBook.storageWarning ?? "Enter at least one new, valid roll label.")
+            return refused(model.shootBook.storageWarning ?? ShootBook.noNewLabels)
         }
         var extra: [String: Any] = [:]
         let asked = names.flatMap { $0.components(separatedBy: CharacterSet(charactersIn: ",\n")) }.count
@@ -648,7 +649,7 @@ extension AppControl {
         guard !row.summary.isClean else { return refused("All recorded files on \(key) match. There is nothing to repair.") }
         if let problem = row.repairUnavailable { return refused(problem) }
         guard row.confirmation != nil else {
-            return refused("Fix any checksum list errors, unreadable paths or extra files, then run the check again.")
+            return refused(row.nextStep)
         }
         let donor: String
         switch folder(model, request, "from") {

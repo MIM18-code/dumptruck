@@ -173,7 +173,7 @@ install, run `brew upgrade --cask dumptruck`. The cask installs the app only.
 From 0.6.9 on, choose **Dumptruck > Check for Updates…**. Click **Download
 Update**, then **Install and Relaunch** when the queue is empty and verification
 and drive ejections have finished. The daily check can be turned off in
-**Settings > Display**. It never installs an update on its own.
+**Settings > General**. It never installs an update on its own.
 
 Use a standalone copy of Dumptruck.app in Applications. A private copy stays
 private. For a private download, sign in to the GitHub CLI with access to
