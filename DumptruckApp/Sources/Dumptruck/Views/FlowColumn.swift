@@ -1350,10 +1350,12 @@ struct JobCard: View {
     /// the report, its path (for a delivery note), and the card label.
     @ViewBuilder
     private var receiptActions: some View {
-        Button {
-            evidenceSheetShown = true
-        } label: {
-            Label("View Checksums", systemImage: "doc.text.magnifyingglass")
+        if !job.recordedNothing {
+            Button {
+                evidenceSheetShown = true
+            } label: {
+                Label("View Checksums", systemImage: "doc.text.magnifyingglass")
+            }
         }
 
         let reports = JobEvidenceParser.validatedReportPaths(for: job) ?? []
@@ -2137,6 +2139,7 @@ struct JobHeaderBand: View {
 
     /// An archive is queued from a drive, so it has no card to stage again.
     static let archiveTitle = "Open Backup Queue"
+    static let archiveHelp = "Opens Shoot Day > Backup queue, where you can see archive copies and retry failed ones."
 
     /// Names the button on this card when it does what the reason asks for,
     /// not a trip to Settings.
@@ -2279,7 +2282,7 @@ struct JobHeaderBand: View {
                     .textSelection(.enabled)
                 // The old red card stays under the good one, and read as if
                 // the retry had failed too.
-                if let next = model.wasOffloadedAgain(job) ? Job.repeatedLine : failure.nextStep {
+                if let next = model.wasOffloadedAgain(job) ? job.repeatedLine : failure.nextStep {
                     Text(next).typeFont(Typo.safetyBody)
                 }
             }
@@ -2708,10 +2711,12 @@ struct DestinationLane: View {
                 }
             }
             Divider()
-            Button {
-                evidenceSheetShown = true
-            } label: {
-                Label("View Checksums", systemImage: "doc.text.magnifyingglass")
+            if !job.recordedNothing {
+                Button {
+                    evidenceSheetShown = true
+                } label: {
+                    Label("View Checksums", systemImage: "doc.text.magnifyingglass")
+                }
             }
             Button("Copy Destination Path") {
                 FinderEvidenceActions.copyToPasteboard(root)
@@ -3192,7 +3197,7 @@ private struct ReceiptActionRow: View, Equatable {
             .controlSize(.small)
             .fixedSize()
             .accessibilityLabel("\(title), \(jobLabel)")
-            .help(isArchive ? "Archive copies are retried in Shoot Day." : "Stage the original source and destinations. Click Start Offload to copy missing files and recheck existing copies with Full verification.")
+            .help(isArchive ? JobHeaderBand.archiveHelp : "Stage the original source and destinations. Click Start Offload to copy missing files and recheck existing copies with Full verification.")
         }
     }
 }

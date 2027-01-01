@@ -16,6 +16,18 @@ def key(path):
     return unicodedata.normalize("NFC", path)
 
 
+def require_present(original, entries):
+    """Name the first clip of the original offload an archive source lost.
+
+    Runs before anything that needs the backup's own checksum history, which
+    can be gone too. The app reads this wording as damage to that backup.
+    """
+    sizes = {key(e.rel_path): e.size for e in entries}
+    for path, (size, _digest) in original.items():
+        if sizes.get(key(path)) != size:
+            raise RuntimeError(f"Incoming ASC MHL: {path} is missing or has changed size.")
+
+
 def check_shuttle_chains(source_fd, entries, destinations):
     """An existing nested roll must keep its original, single chain file."""
     for entry in entries:
@@ -45,8 +57,11 @@ class SourceProof:
     formats: set = field(default_factory=set)
     # Non-ASC or legacy manifest present; preserve it without clearing the source.
     opaque: bool = False
+    # What an archive's source held at its original offload, for the recheck.
+    original: dict = field(default=None, compare=False)
 
     def require_original(self, original, entries):
+        self.original = original
         if "" not in self.scopes or self.opaque or not original:
             raise RuntimeError("The archive source needs a complete ASC MHL history.")
         sizes = {key(e.rel_path): e.size for e in entries}

@@ -272,6 +272,12 @@ struct LaterVerification: Codable, Hashable {
         failed == 0 && missing == 0 && new == 0 && unverifiable == 0 && chainProblems == 0
     }
 
+    /// This result reports at least as many problems of every kind.
+    func covers(_ earlier: LaterVerification) -> Bool {
+        failed >= earlier.failed && missing >= earlier.missing && new >= earlier.new
+            && unverifiable >= earlier.unverifiable && chainProblems >= earlier.chainProblems
+    }
+
     /// The same result filed under another spelling of the same folder.
     func relabeled(folder: String) -> LaterVerification {
         LaterVerification(date: date, folder: folder, passed: passed, failed: failed,
@@ -514,6 +520,8 @@ final class Job: ObservableObject, Identifiable {
     /// Starts of the engine's own wording for files that already got a plain
     /// line from a per-file event, so job_done does not list them twice.
     var reportedProblemPrefixes: Set<String> = []
+    /// This archive already withdrew clearance over damage in the backup it reads.
+    var archiveDamageRecorded = false
     /// Destinations the engine stopped writing to partway, from its warning.
     private(set) var droppedDestinations: [String: DroppedDestination] = [:]
     private(set) var errorCount = 0

@@ -375,8 +375,8 @@ final class ShootBook: ObservableObject {
         }
     }
 
-    /// Puts a roll back as it was before a sign-off that was withdrawn. When
-    /// that cannot be saved, the app still stops showing the release, and the
+    /// Puts a roll back as it was before a sign-off that was withdrawn, or
+    /// withdraws its release over damage found later. When that cannot be saved, the app still stops showing the release, and the
     /// next save writes it.
     func withdraw(to roll: DayRoll) {
         guard !editRoll(roll.id, { $0 = roll }),

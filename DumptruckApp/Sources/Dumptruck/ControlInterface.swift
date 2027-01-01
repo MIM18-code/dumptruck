@@ -491,6 +491,8 @@ final class AppControl {
                 ["bench": bench(model)])
         }
         let before = Set(model.jobs.map(\.id))
+        // Read before the press: a card that is copying is no longer "may not fit".
+        let space = model.sourcePath.flatMap { card in model.stagedSpaceWarning.map { (card, $0) } }
         var refusal: String?
         if !batchOnly {
             model.startOrExplain(verifyMode: verify)
@@ -509,11 +511,14 @@ final class AppControl {
                                         || reason.hasPrefix(AppModel.batchWaitingPrefix),
                                     "bench": bench(model), "pins": mounted(model)])
         }
-        return launched(model, started)
+        return launched(model, started, warning: space.flatMap { card, text in
+            started.contains { $0.sourcePath == card } ? text : nil
+        })
     }
 
     /// The jobs one press added. A job that failed at once did not start.
-    func launched(_ model: AppModel, _ added: [Job], into place: String = "") -> [String: Any] {
+    func launched(_ model: AppModel, _ added: [Job], into place: String = "",
+                  warning: String? = nil) -> [String: Any] {
         let failed = added.filter { $0.phase == .failed }, queued = added.filter { $0.phase == .queued }
         let running = added.filter { $0.phase != .failed && $0.phase != .queued }
         let why = failed.map { job in
@@ -526,7 +531,7 @@ final class AppControl {
             return record
         }]
         guard failed.count < added.count else { return refused(why.joined(separator: " "), reply) }
-        let notes = why + [model.lastSetupError].compactMap { $0 } + model.destinationWarnings + [model.stagedSpaceWarning].compactMap { $0 }
+        let notes = why + [model.lastSetupError].compactMap { $0 } + model.destinationWarnings + [warning].compactMap { $0 }
         if !notes.isEmpty { reply["note"] = notes.joined(separator: " ") }
         reply["queued"] = queued.map(\.id.uuidString)
         reply["held"] = model.isDispatchPaused
@@ -978,7 +983,7 @@ final class AppControl {
         }
         if !job.isRunning, let failure = job.failure(canRetry: job.launchPlanSnapshot != nil) {
             out["failure"] = failure.headline
-            if let next = model.wasOffloadedAgain(job) ? Job.repeatedLine : failure.nextStep { out["nextStep"] = next }
+            if let next = model.wasOffloadedAgain(job) ? job.repeatedLine : failure.nextStep { out["nextStep"] = next }
         }
         if !job.isRunning, job.verdict == .safeToWipe {
             out["verdictCurrent"] = model.isCurrentSourceVerdict(job)

@@ -90,6 +90,7 @@ class WriteWatch:
         self._issue = None
         self.source_changed = False
         self.changed_devices = set()
+        self.named = set()  # backup folders already reported as changed
 
     def include(self, fd):
         try:

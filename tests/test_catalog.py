@@ -97,7 +97,7 @@ class CatalogTest(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             status = cli.main(arguments)
-        events = [json.loads(line) for line in out.getvalue().splitlines()]
+        events = self.events = [json.loads(line) for line in out.getvalue().splitlines()]
         self.assertEqual(status == 0, expect, events[-3:])
         if expect:
             self.assertTrue(events[-1]["fully_verified"])
@@ -206,6 +206,30 @@ class CatalogTest(unittest.TestCase):
         (source / "Mic 1.wav").write_bytes(b"incomplete")
         self.transfer(source, self.c, "S001", "2026-10-03", flag, expect=False)
         self.assertFalse((self.c / "S001").exists())
+        # The backup's own checksum list, then everything in it, goes too.
+        shutil.rmtree(source / "ascmhl")
+        for lost in ((), source.iterdir()):
+            for path in lost:
+                shutil.rmtree(path) if path.is_dir() else path.unlink()
+            with self.assertRaises(AssertionError) as failed:
+                self.transfer(source, self.c, "S001", "2026-10-03", flag)
+            self.assertIn("Incoming ASC MHL: Mic 1.wav is missing or has changed size.", str(failed.exception))
+
+    def test_archive_names_a_clip_lost_while_it_runs(self):
+        run = self.transfer(self.card, self.a)
+        source = self.a / "S001"
+        recheck = engine._recheck_source
+
+        def lose(*args):
+            (source / "Mic 1.wav").unlink(missing_ok=True)
+            shutil.rmtree(source / "ascmhl", ignore_errors=True)
+            recheck(*args)
+
+        with patch.object(engine, "_recheck_source", lose):
+            self.transfer(source, self.b, "S001", "2026-10-03", "--secondary-of=" + run, expect=False)
+        errors = [e["error"] for e in self.events if e["event"] == "file_failed"]
+        self.assertIn("Incoming ASC MHL recheck failed: Incoming ASC MHL: "
+                      "Mic 1.wav is missing or has changed size.", errors)
 
     def test_archive_preserves_both_versions_of_a_rewritten_camera_index(self):
         index = self.card / "INDEX.XML"

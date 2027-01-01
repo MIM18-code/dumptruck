@@ -84,12 +84,15 @@ struct HelpGuideView: View {
                     To back up the rest, use the folder menu on the source \
                     and choose Use All of followed by the card name.
 
-                    ARCHIVE COPY VERIFIED means the backup came from a \
-                    drive, not a card. It never makes a card safe to clear. \
-                    ARCHIVE COPY FAILED means the archive drive had a \
-                    problem. It doesn't change the card's result. If the \
-                    backup it read may be damaged, the archive job says \
-                    FAILED · KEEP CARD instead.
+                    An archive copy duplicates an existing backup on another \
+                    drive. ARCHIVE COPY VERIFIED means it matched that backup. \
+                    It was read from a backup drive, not the card, so it never \
+                    makes a card safe to clear. ARCHIVE COPY FAILED means the \
+                    archive drive was too full to start, was unplugged, or \
+                    became read-only. It doesn't change the card's own result. \
+                    Any other archive failure shows FAILED · KEEP CARD. Read \
+                    the failure message to see whether the backup or the \
+                    archive drive caused it.
 
                     VERIFIED · KEEP CARD means a check needs attention. Read the \
                     message under the verdict. If a backup has changed, keep \

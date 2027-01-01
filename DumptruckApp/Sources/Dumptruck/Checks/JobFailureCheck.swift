@@ -56,6 +56,49 @@ package enum JobFailureCheck {
                 && pulled.failure(canRetry: true)?.headline.contains("other problems") == false,
                 "the write watch message blamed the good drive")
 
+        // A drive pulled after its last clip gets no "stopped accepting
+        // files" warning. The engine names it, then withdraws its copies.
+        func lateLoss(archive: Bool, path: String, why: String) throws -> Job {
+            let job = failedJob()
+            if archive {
+                job.laneRoots = [bad]
+                job.launchPlanSnapshot = JournalLaunchPlan(
+                    src: good, rawRoots: ["/Volumes/SHUTTLE"], destinations: ["/Volumes/SHUTTLE"], args: [], enginePython: "",
+                    engineRoot: "", sourceVolumeUUID: nil, rootVolumeUUIDs: [nil], sourceFileID: nil, rootFileIDs: [nil],
+                    mirroredFolder: "", organizationFolder: "", cardLabel: "A001",
+                    shoot: ShootContext(project: "", day: "2026-12-31", rules: ClearanceRules(), parentRun: UUID()))
+            }
+            for root in job.laneRoots {
+                for _ in 0..<3 { job.recordDestinationStatus(root: root, status: "verified", bytes: 100) }
+            }
+            require(AppModel.apply(event: ["event": "file_failed", "path": path, "destination": bad, "error": why], to: job),
+                    "the engine's late failure was refused")
+            job.withdrawDestinations([bad])
+            return job
+        }
+        let changed = "A backup file changed during the check. No copies on that volume count. Keep the card and verify the copies again."
+        for (path, why) in [("(manifest)", "destination changed while writing checksums"), ("(backup)", changed)] {
+            let job = try lateLoss(archive: false, path: path, why: why)
+            require(job.failedJobLane(good) == .verified && job.failedJobLane(bad) == .atFault
+                    && job.failure(canRetry: true)?.headline.contains(bad) == true
+                    && job.failure(canRetry: true)?.headline.contains(path) == false,
+                    "\(path): a drive lost at the end took the good one with it: \(String(describing: job.failure(canRetry: true)))")
+            let copy = try lateLoss(archive: true, path: path, why: why)
+            require(copy.isArchive && copy.archiveSourceNote == nil
+                    && copy.failure(canRetry: true)?.nextStep == "Choose Retry in Shoot Day > Backup queue.",
+                    "\(path): a lost archive drive blamed the backup it read: \(String(describing: copy.failure(canRetry: true)))")
+        }
+
+        // A full drive can refuse the checksum list after its clips verified.
+        let unlistedDrive = failedJob()
+        for root in [good, bad] {
+            for _ in 0..<3 { unlistedDrive.recordDestinationStatus(root: root, status: "verified", bytes: 100) }
+        }
+        require(AppModel.apply(event: ["event": "file_failed", "path": "(manifest)", "destination": bad,
+                                       "error": "[Errno 28] No space left on device"], to: unlistedDrive)
+                && unlistedDrive.failedJobLane(good) == .verified && unlistedDrive.failedJobLane(bad) == .atFault,
+                "a drive that refused its checksum list took the good one with it")
+
         // The engine died before its final report, which is what withdraws a
         // copy that changed. No drive may stay green.
         let cut = failedJob()
@@ -299,6 +342,8 @@ package enum JobFailureCheck {
         require(missingClip.damagedArchiveClips == ["dcim/c0001.mp4"]
                 && missingClip.failure(canRetry: true)?.nextStep == "Keep the card. Check CARD with Verify Old Copies.",
                 "a clip missing from the backup was not reported")
+        let unsteady = failedArchive { $0.filesFailed = 1; $0.error("DCIM/C0001.MP4 read differently twice from the card. The card or reader may be failing.") }
+        require(unsteady.damagedArchiveClips == ["DCIM/C0001.MP4"], "an unsteady backup was not reported")
         // A newer offload can add clips to the folder. That is not damage.
         let differs = failedArchive { $0.error("The archive source differs from its original offload receipt.") }
         require(differs.damagedArchiveClips.isEmpty && differs.displayVerdictLine == Job.Verdict.failed.displayLine
@@ -355,6 +400,34 @@ package enum JobFailureCheck {
                              (full, "itself")] {
             require(!full.wasRepeated(by: other), "a failed card was answered by \(why)")
         }
+
+        // A retried archive lands in a new folder on the same drive.
+        let retried = failedArchive { $0.error(fullNote) }
+        func laterArchive(of first: Job, drive: String = good, sameRoll: Bool = true) -> Job {
+            let job = laterJob(card: nil, drives: [drive])
+            job.launchPlanSnapshot?.shoot = ShootContext(project: "", day: "2026-12-31", rules: ClearanceRules(),
+                                                         parentRun: sameRoll ? first.launchPlanSnapshot?.shoot?.parentRun : UUID())
+            return job
+        }
+        require(retried.wasRepeated(by: laterArchive(of: retried)) && retried.repeatedLine.hasPrefix("This archive copy was made again")
+                && full.repeatedLine.hasPrefix("This card was copied again"), "a repeated archive still asked for a retry")
+        let hurt = failedArchive { $0.error(mismatch) }
+        require(!retried.wasRepeated(by: laterArchive(of: retried, sameRoll: false))
+                && !retried.wasRepeated(by: laterArchive(of: retried, drive: bad))
+                && !retried.wasRepeated(by: laterJob(card: nil, drives: [good]))
+                && !hurt.wasRepeated(by: laterArchive(of: hurt)), "an archive was answered by the wrong job, or hid a damaged backup")
+
+        // A noisy run loses its later messages in Job History. The reopened
+        // job must not let a newer archive answer for a problem it can't show.
+        let noisy = failedArchive { job in
+            for i in 0..<120 { job.warn("Skipped item \(i)") }
+            job.error(missingClip.messages[0].text)
+        }
+        let reopened = failedArchive { _ in }
+        reopened.replaceMessages(JobJournalRecord.boundedMessages(noisy.messages).map {
+            JobMessage(severity: $0.severity == "error" ? .error : .warning, text: $0.text)
+        })
+        require(!reopened.wasRepeated(by: laterArchive(of: reopened)), "a reopened archive hid its source problem")
 
         // The card icon looks at folder names only.
         let fm = FileManager.default

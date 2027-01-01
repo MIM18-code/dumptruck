@@ -189,10 +189,62 @@ enum ShootDayCheck {
         let wasSafe = held.safeToWipe
         model.recordDamagedArchiveSource(archived)
         try require(wasSafe && held.safeToWipe && !held.hasCustodyFailure, "a full archive drive withdrew the card's clearance")
+        // A drive of the same name that was in place for another job.
+        let elsewhere = Job(label: "A001", sourcePath: held.sourcePath, destinations: held.destinations)
+        elsewhere.phase = .done
+        elsewhere.laneRoots = held.laneRoots
+        if let plan = held.launchPlanSnapshot {
+            elsewhere.launchPlanSnapshot = JournalLaunchPlan(
+                src: plan.src, rawRoots: plan.rawRoots, destinations: plan.destinations, args: plan.args,
+                enginePython: plan.enginePython, engineRoot: plan.engineRoot, sourceVolumeUUID: plan.sourceVolumeUUID,
+                rootVolumeUUIDs: plan.rootVolumeUUIDs.map { _ in "another drive" }, sourceFileID: plan.sourceFileID,
+                rootFileIDs: plan.rootFileIDs, mirroredFolder: plan.mirroredFolder,
+                organizationFolder: plan.organizationFolder, cardLabel: plan.cardLabel)
+        }
+        try require(!AppModel.isOnAnotherVolume(held.laneRoots[0], of: elsewhere, than: nil)
+                    && AppModel.isOnAnotherVolume(held.laneRoots[0], of: elsewhere, than: "this drive")
+                    && !AppModel.isOnAnotherVolume(held.laneRoots[0], of: elsewhere, than: "another drive"),
+                    "drives with one name were not told apart")
+        // The archive is still copying its other clips.
+        archived.phase = .copying
         archived.error("clip.mov does not match the incoming ASC MHL (xxh64). Keep the original and recover this file from another copy.")
         model.recordDamagedArchiveSource(archived)
-        try require(!held.safeToWipe && held.hasCustodyFailure && again.hasCustodyFailure,
-                    "a damaged backup left its card safe to clear")
+        try require(archived.isRunning && archived.archiveDamageRecorded
+                    && !held.safeToWipe && held.hasCustodyFailure && again.hasCustodyFailure,
+                    "a damaged backup left its card safe to clear while the archive ran")
+        archived.phase = .failed
+        archived.error("two.mov does not match the incoming ASC MHL (xxh64). Keep the original and recover this file from another copy.")
+        model.recordDamagedArchiveSource(archived)
+        let damage = held.wipeBlockers.filter { $0.hasPrefix("a later verification found damage") }
+        try require(damage.count == 1 && damage[0].contains("2"), "one damaged folder was listed twice · \(damage)")
+        // One bad clip in a spot check adds to a fuller result.
+        model.recordLaterVerification(folder: roots[0] + "/A001",
+                                      summary: .init(passed: 0, failed: ["clip.mov"], missing: [], new: [],
+                                                     unverifiable: [], chainProblems: [], seconds: 1))
+        try require(held.wipeBlockers.contains(damage[0]), "a spot check erased a fuller damage report")
+        // A clean check of another drive at the same path clears nothing.
+        func clean(_ volume: String?) {
+            model.recordLaterVerification(folder: roots[0] + "/A001",
+                                          summary: .init(passed: 1, failed: [], missing: [], new: [],
+                                                         unverifiable: [], chainProblems: [], seconds: 1, fNocache: true),
+                                          volumeUUID: volume)
+        }
+        clean("another drive")
+        try require(held.hasCustodyFailure, "a clean check of another drive cleared this one's damage")
+        clean(nil)
+        try require(!held.hasCustodyFailure && !held.safeToWipe, "a clean check of the same drive did not settle its damage")
+        // Job History is bounded. The roll still has to hear about it.
+        let live = model.jobs, rolls = book.data.rolls
+        guard let roll = rolls.first(where: { $0.runID == held.runID }) else { throw ProductionError("No roll") }
+        model.jobs = []
+        book.editRoll(roll.id) { $0.stage = .verified; $0.releaseRecorded = true }
+        model.recordDamagedArchiveSource(archived)
+        let told = book.data.rolls.first { $0.id == roll.id }
+        try require(told?.stage == .attention && told?.releaseRecorded == false
+                    && told?.log.last?.text.contains("found damage") == true,
+                    "a roll without its job stayed cleared over a damaged backup")
+        book.save { $0.rolls = rolls }
+        model.jobs = live
         model.jobs.removeAll { $0.id == again.id }
         model.recordLaterVerification(folder: roots[0] + "/A001",
                                       summary: .init(passed: 0, failed: ["clip.mov"], missing: [], new: [],

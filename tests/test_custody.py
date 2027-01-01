@@ -492,7 +492,9 @@ class Cards(unittest.TestCase):
         watch = result.write_watch = macio.WriteWatch()
         watch.changed_devices.add(0xFFFFFFFF)
         with patch.object(watch, "issue", return_value=watch.COPY):
-            engine._check_writes(result, lambda _: None)
+            events = []
+            engine._check_writes(result, events.append)
+        self.assertEqual([e.get("destination") for e in events if e["path"] == "(backup)"], roots[:2])
         self.assertEqual(result.identity_failed_roots, roots[:2])
         self.assertEqual(result.manifests, ["/c/card/card.mhl"])
         for row in result.files:
@@ -500,6 +502,19 @@ class Cards(unittest.TestCase):
             self.assertEqual(list(row.dest_status.values()), ["failed", "failed", row.rel_path])
             self.assertEqual(list(row.dest_identity), ["/c/card"])
             self.assertEqual(list(row.seal_identity), ["/c/card"])
+        # Another drive can change later, while reports are written.
+        watch.changed_devices.add(2)
+        with patch.object(watch, "issue", return_value=watch.COPY):
+            engine._check_writes(result, events.append)
+        self.assertEqual([e.get("destination") for e in events if e["path"] == "(backup)"], roots)
+        self.assertEqual(result.errors, [watch.COPY])
+
+    def test_drive_lost_before_sealing_is_named(self):
+        root, events = str(self.a), []
+        result = engine.OffloadResult("card", "/src", [root])
+        engine._seal_manifests(result, [root], {}, {root: (-1, -1)}, events.append)
+        self.assertEqual([(e["path"], e["destination"]) for e in events], [("(manifest)", root)])
+        self.assertEqual(result.identity_failed_roots, [root])
 
     @unittest.skipUnless(macio.IS_MACOS, "macOS file notifications")
     def test_single_drive_rewrite_during_analysis_revises_receipt_and_history(self):

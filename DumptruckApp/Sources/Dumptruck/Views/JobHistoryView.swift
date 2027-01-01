@@ -671,7 +671,7 @@ private struct HistoryJobRow: View {
                               systemImage: job.isArchive ? "externaldrive" : "arrow.clockwise")
                     }
                     .controlSize(.small)
-                    .help(job.isArchive ? "Archive copies are retried in Shoot Day." : "Stage this card on the workbench and close History. Nothing starts until you press Start Offload.")
+                    .help(job.isArchive ? JobHeaderBand.archiveHelp : "Stage this card on the workbench and close History. Nothing starts until you press Start Offload.")
                 }
 
                 Spacer()

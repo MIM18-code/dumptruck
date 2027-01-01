@@ -730,12 +730,15 @@ final class AppModel: ObservableObject {
     /// carry the newest fact about the copy, and revoke SAFE TO WIPE when the
     /// check found damage (Codex desktop QA 2026-09-15, DT-QA-04).
     func recordLaterVerification(folder: String, summary: ExistingVerificationSummary,
-                                 date: Date = Date(), runID: UUID? = nil) {
+                                 date: Date = Date(), runID: UUID? = nil, volumeUUID: String? = nil) {
         // Whole-drive audits and repairs also feed this journal, without
         // going through the single-folder verification evaluator.
         guard !summary.isClean || summary.hasVerifiedReads else { return }
         let target = URL(fileURLWithPath: folder).standardizedFileURL.path
         let targetID = Self.fileID(target)
+        // A clean check of another drive with the same name must not clear
+        // this one's damage. Damage counts unless the drives are known to differ.
+        let volumeUUID = volumeUUID ?? (summary.isClean ? Self.volumeUUID(target) : nil)
         func result(for lane: String) -> LaterVerification {
             LaterVerification(
                 date: date, folder: lane, passed: summary.passed,
@@ -754,7 +757,8 @@ final class AppModel: ObservableObject {
             let lanes = verdictLaneRoots(job)
                 .map { URL(fileURLWithPath: $0).standardizedFileURL.path }
             guard let lane = lanes.first(where: { lane in
-                lane == target || (targetID != nil && Self.fileID(lane) == targetID)
+                (lane == target || (targetID != nil && Self.fileID(lane) == targetID))
+                    && !Self.isOnAnotherVolume(lane, of: job, than: volumeUUID)
             }) else { continue }
             let result = result(for: lane)
             job.laterVerification = result
@@ -767,10 +771,19 @@ final class AppModel: ObservableObject {
                         || $0.hasPrefix("a previous check found damage in a copy") }
                 }
             } else {
+                func damage(_ lane: String, _ found: LaterVerification) -> String {
+                    "a later verification found damage in \((lane as NSString).lastPathComponent): \(found.line)"
+                }
+                // A spot check of one clip doesn't replace a fuller result.
+                let earlier = job.custodyFailures[lane].flatMap { result.covers($0) ? damage(lane, $0) : nil }
                 job.custodyFailures[lane] = result
                 job.safeToWipe = false
-                let blocker = "a later verification found damage in "
-                    + "\((lane as NSString).lastPathComponent): \(result.line)"
+                // A newer count replaces this folder's older one. Two drives
+                // can hold folders with the same name and the same count.
+                if let earlier, !job.custodyFailures.contains(where: { damage($0.key, $0.value) == earlier }) {
+                    job.wipeBlockers.removeAll { $0 == earlier }
+                }
+                let blocker = damage(lane, result)
                 if !job.wipeBlockers.contains(blocker) { job.wipeBlockers.append(blocker) }
                 // After the damage is recorded: stopping the watch sends any
                 // held-back webhook, and it must say keep the card.
@@ -785,6 +798,17 @@ final class AppModel: ObservableObject {
         _ = persistJournal()
         objectWillChange.send()
         updateDockTile()
+    }
+
+    /// Two drives can share a name, and so a path. The volume IDs saved with
+    /// the job tell them apart. With either one unknown, damage still counts.
+    static func isOnAnotherVolume(_ lane: String, of job: Job, than volumeUUID: String?) -> Bool {
+        guard let volumeUUID, let plan = job.launchPlanSnapshot else { return false }
+        let recorded = zip(plan.destinations, plan.rootVolumeUUIDs)
+            .map { (URL(fileURLWithPath: $0.0).standardizedFileURL.path, $0.1) }
+            .filter { pathIsAtOrInsideLexically(lane, root: $0.0) }
+            .max { $0.0.count < $1.0.count }?.1
+        return recorded.map { $0 != volumeUUID } ?? false
     }
 
     /// Set only when macOS says banners are denied for this app.
@@ -1745,15 +1769,34 @@ final class AppModel: ObservableObject {
 
     /// Staged drives with less free space than the whole card. Silent for a
     /// drive that already holds this card's folder: topping it up needs
-    /// less, and its line still shows the numbers. A warning only.
+    /// less, and its line still shows the numbers. Silent too once this card
+    /// is copying to the drive or verified on it. A warning only.
     var stagedDrivesTooSmall: [(path: String, free: Int64)] {
         guard let bytes = inspection?.bytes, bytes > 0 else { return [] }
         return destinationPaths.compactMap { path in
             let lanes = effectiveDestinations([path], forSource: sourcePath)
                 .map { ($0 as NSString).appendingPathComponent(label) }
-            guard Self.lanesContinueCard(lanes, inspection: inspection) != true,
+            guard Self.lanesContinueCard(lanes, inspection: inspection) != true, !stagedCardIsOn(path),
                   let free = stagedCapacity(path)?.free, free < bytes else { return nil }
             return (path, free)
+        }
+    }
+
+    private func stagedCardIsOn(_ path: String) -> Bool {
+        guard stagedRetryPlan == nil else { return false }
+        let roots = effectiveDestinations([path], forSource: sourcePath)
+        return jobs.contains { job in
+            job.sourcePath == sourcePath && job.label == label && job.verdictIsFresh(for: sourceAssignmentID)
+                && (job.isRunning || (job.phase == .done && job.fullyVerified && !job.hasCustodyFailure))
+                && roots.contains { root in
+                    // {JobID} in the folder template reads PREVIEW here and
+                    // eight characters of an ID in the job's own folder.
+                    let id = NSRegularExpression.escapedPattern(for: root)
+                        .replacingOccurrences(of: "PREVIEW", with: "[0-9A-F]{8}")
+                    return job.destinations.contains {
+                        $0 == root || $0.range(of: "^\(id)$", options: .regularExpression) != nil
+                    }
+                }
         }
     }
 
@@ -3765,14 +3808,14 @@ final class AppModel: ObservableObject {
             // The newer job may be another card with the same name, so its
             // result must not be offered as this card's.
             return "A newer job ran from this card or another with the same name. "
-                + "This result can't confirm the card is safe to clear. Keep the card, or choose Copy Again."
+                + "This result can't confirm the card is safe to clear. Keep the card, or use Copy Again for this job in Job History."
         }
         if journalError != nil {
             return "Dumptruck can't save job history. This result can't confirm the card is safe to clear. Keep the card."
         }
         // A change can end the watch as easily as a new card in the source rail.
         return "The card or its copies may have changed since this offload. "
-            + "This result can't confirm the card is safe to clear. Keep the card, or choose Copy Again."
+            + "This result can't confirm the card is safe to clear. Keep the card, or use Copy Again for this job in Job History."
     }
 
     /// Whether a settled job is still authoritative for the card currently
@@ -5399,10 +5442,16 @@ final class AppModel: ObservableObject {
                 // of source warnings used to rewrite and fsync the whole
                 // journal on the main actor once per warning. Terminal
                 // verdicts still save in finalizeTerminal before publishing.
+                let known = job.messages.count
                 for parsed in batch { apply(parsed) }
                 // A failed archive is saved here before finalizeTerminal runs,
                 // so damage it found in a backup has to go in the same write.
-                if journalDirty, !job.isRunning { self.recordDamagedArchiveSource(job) }
+                // While the archive still runs, the first damaged clip is
+                // enough: a long archive must not leave the card safe to
+                // clear until it ends. finalizeTerminal records the full count.
+                if job.isArchive, job.messages.count != known || journalDirty, !job.isRunning || !job.archiveDamageRecorded {
+                    self.recordDamagedArchiveSource(job)
+                }
                 if journalDirty { _ = self.persistJournal() }
                 if modelChanged { self.objectWillChange.send() }
                 self.tickHUD()
@@ -5647,6 +5696,10 @@ final class AppModel: ObservableObject {
                     + "and a second copy could not be saved beside it. The file there was left as it is."
             }
         default:
+            if let destination, path == "(manifest)" {
+                return Job.checksumListFailed + "\(destination)\(why)."
+            }
+            if let destination, path == "(backup)", let detail { return "\(destination): \(detail)" }
             // A file still changing on the card is explained in full by the
             // engine, file name and next step included.
             if event == "file_failed", let detail, detail.contains("changed on the card") {

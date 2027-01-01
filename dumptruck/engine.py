@@ -1673,10 +1673,10 @@ def _seal_manifests(result, card_roots, root_fds, root_pins, ev):
             # canonical path — retract, fail, never attest.
             del result.manifests[m_before:]
             result.errors.append(f"{cr}: the checksum list could not be saved ({e}). Offload again.")
-            ev({"event": "file_failed", "path": "(manifest)", "error": str(e)})
+            ev({"event": "file_failed", "path": "(manifest)", "destination": cr, "error": str(e)})
         except (OSError, RuntimeError) as e:
             result.errors.append(f"{cr}: manifest write failed: {e}")
-            ev({"event": "file_failed", "path": "(manifest)", "error": str(e)})
+            ev({"event": "file_failed", "path": "(manifest)", "destination": cr, "error": str(e)})
         finally:
             notes = mhl.flush_degraded()
             if notes:
@@ -1778,6 +1778,8 @@ def _recheck_source(result, source_fd, entries, initial_dirs, initial_warnings,
             raise RuntimeError("source identity lost during the final rescan")
         if result.incoming.scopes:
             try:
+                if result.incoming.original:
+                    custody.require_present(result.incoming.original, final_entries)
                 again = custody.source_proof(
                     source_fd, final_entries, final_dirs, early_camera_inventory is not None,
                     _secure_leaf_fd, source_root, partial=selection is not None)
@@ -1785,7 +1787,10 @@ def _recheck_source(result, source_fd, entries, initial_dirs, initial_warnings,
                     raise RuntimeError("incoming checksums changed during transfer")
             except (OSError, RuntimeError) as e:
                 result.incoming_unusable = True
-                result.errors.append(f"Incoming ASC MHL recheck failed: {e}")
+                # job_done has already sent its error list.
+                msg = f"Incoming ASC MHL recheck failed: {e}"
+                result.errors.append(msg)
+                ev({"event": "file_failed", "path": "(source)", "error": msg})
         initial = {e.rel_path: e for e in entries}
         changed, appeared = [], []
         final_map = {e.rel_path: e for e in final_entries}
@@ -1885,8 +1890,10 @@ def _check_writes(result, ev):
         result.warnings.append(watch.SOURCE)
         ev({"event": "source_warning", "message": watch.SOURCE})
     if watch.changed_devices:
-        for root, (device, _) in result.destination_identities.items():
-            if device & 0xFFFFFFFF in watch.changed_devices and root not in result.identity_failed_roots:
+        changed = [root for root, (device, _) in result.destination_identities.items()
+                   if device & 0xFFFFFFFF in watch.changed_devices]
+        for root in changed:
+            if root not in result.identity_failed_roots:
                 # The watcher identifies the volume, even if it has gone
                 # away. Withdraw the same claims as for a disconnected root.
                 _invalidate_copy_root(result, root)
@@ -1894,7 +1901,13 @@ def _check_writes(result, ev):
                 result.manifests = [p for p in result.manifests if not p.startswith(root + os.sep)]
         if watch.COPY not in result.errors:
             result.errors.append(watch.COPY)
-            ev({"event": "file_failed", "path": "(backup)", "error": watch.COPY})
+            if not changed:
+                ev({"event": "file_failed", "path": "(backup)", "error": watch.COPY})
+        # Name each drive once, so the app does not blame the others for it.
+        for root in changed:
+            if root not in watch.named:
+                watch.named.add(root)
+                ev({"event": "file_failed", "path": "(backup)", "destination": root, "error": watch.COPY})
     if issue == watch.UNAVAILABLE and not result.watch_blocker:
         result.watch_blocker = issue
         result.warnings.append(issue)
@@ -2097,6 +2110,10 @@ def offload(
         entries, source_dirs, scan_warnings = scan_selected(source_root, selection)
     else:
         entries, source_dirs, scan_warnings = scan_source(source_root)
+    # A folder swapped in meanwhile says nothing about the backup. The pin
+    # below refuses it.
+    if original is not None and _still_pinned(source_root, _scan_pin):
+        custody.require_present(original, entries)
     if not entries:
         # A wrong mount point, failed automount, or already-wiped card scans
         # empty. all([]) is True, so letting this continue would report a

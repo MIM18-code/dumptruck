@@ -76,9 +76,9 @@ extension Job {
         return !droppedDestinations.isEmpty && !otherProblems(than: Array(droppedDestinations.keys))
     }
 
-    /// Clips in the backup an archive read that are missing or no longer
-    /// match their recorded checksum. This is proof of damage. A folder that
-    /// only gained clips, or a failed read, is not.
+    /// Clips in the backup an archive read that are missing, no longer match
+    /// their recorded checksum or read back differently. A folder that only
+    /// gained clips, or a failed read, is not damage.
     var damagedArchiveClips: [String] {
         guard isArchive else { return [] }
         var clips: [String] = []
@@ -93,6 +93,8 @@ extension Job {
                       let end = text.range(of: " is missing or has changed size.", options: .backwards),
                       start.upperBound < end.lowerBound {
                 clip = text[start.upperBound..<end.lowerBound]
+            } else if let end = text.range(of: " " + Self.unsteadySource) {
+                clip = text[..<end.lowerBound]
             }
             if let clip, !clips.contains(String(clip)) { clips.append(String(clip)) }
         }
@@ -113,6 +115,7 @@ extension Job {
     /// Refusals the engine makes while listing the backup, before any file fails.
     private static let archiveSourceErrors = [archiveSourceChanged, "ncoming ASC MHL", "cannot stat source file ", "source traversal failed at "]
     private static let watchTripped = "A backup file changed during the check. No copies on that volume count."
+    static let checksumListFailed = "The checksum list could not be saved to "
     private static let unsteadySource = "read differently twice from the card. The card or reader may be failing."
     static let cardRemoved = "The card was removed or stopped responding "
     static let beforeStart = "before the copy started."
@@ -145,8 +148,9 @@ extension Job {
         // Green only for a lane whose every file was read back and matched
         // this run, when the engine finished and blamed other lanes only.
         // Its last event also withdraws copies that changed after their check.
-        let others = laneRoots.filter {
-            $0 != root && (droppedDestinations[$0] != nil || (destProgress[$0]?.filesFailed ?? 0) > 0)
+        let others = laneRoots.filter { lane in
+            lane != root && (droppedDestinations[lane] != nil || (destProgress[lane]?.filesFailed ?? 0) > 0
+                || messages.contains { $0.severity == .error && $0.text.hasPrefix(Self.checksumListFailed + lane + " (") })
         }
         if sawOffloadComplete, filesTotal > 0, p.filesVerified == filesTotal, p.sizeOnly == 0, !others.isEmpty,
            wipeBlockers.contains(Self.unproven), !otherProblems(than: others),
@@ -159,13 +163,25 @@ extension Job {
     /// The same card went to the same drives in a later job that verified.
     /// This says only that a newer job exists: the saved record can't prove
     /// both runs held the same clips, because a card can be cleared and
-    /// reused without being formatted.
+    /// reused without being formatted. A repeated archive gets a new folder
+    /// on the same drive and may read another copy, so it is matched by roll
+    /// and drive. It never answers a problem with the backup this one read.
     func wasRepeated(by later: Job) -> Bool {
-        guard later.id != id, later.createdDate > createdDate, later.label == label,
+        guard later.id != id, later.createdDate > createdDate, later.label == label, later.isArchive == isArchive,
               later.verdict == .safeToWipe || later.verdict == .verifiedKeepCard,
               !later.verifiedNeedsAttention, later.destinationAuthorityWithdrawn == nil,
-              let plan = launchPlanSnapshot, let other = later.launchPlanSnapshot,
-              let card = plan.sourceVolumeUUID, other.sourceVolumeUUID == card, other.src == plan.src,
+              let plan = launchPlanSnapshot, let other = later.launchPlanSnapshot else { return false }
+        if isArchive {
+            // Job History drops late messages from a noisy run, and with them
+            // what was wrong with the source.
+            return archiveSourceNote == nil
+                && !messages.contains { $0.severity == .error && $0.text.contains(JobJournalRecord.droppedMessagesNote) }
+                && plan.shoot?.parentRun == other.shoot?.parentRun
+                && plan.rawRoots == other.rawRoots && plan.rootVolumeUUIDs == other.rootVolumeUUIDs
+                // Two network shares can take turns at one path with no ID.
+                && (!plan.rootVolumeUUIDs.contains(nil) || plan.rootFileIDs == other.rootFileIDs)
+        }
+        guard let card = plan.sourceVolumeUUID, other.sourceVolumeUUID == card, other.src == plan.src,
               plan.destinations.count == plan.rootVolumeUUIDs.count,
               other.destinations.count == other.rootVolumeUUIDs.count else { return false }
         let used = Array(zip(other.destinations, other.rootVolumeUUIDs))
@@ -174,7 +190,9 @@ extension Job {
         }
     }
 
-    static let repeatedLine = "This card was copied again later. See the newer job for its result."
+    var repeatedLine: String {
+        (isArchive ? "This archive copy was made" : "This card was copied") + " again later. See the newer job for its result."
+    }
 
     /// Nothing was saved for this job, so there are no checksums to view.
     var recordedNothing: Bool {

@@ -140,6 +140,7 @@ struct JobJournalRecord: Codable, Identifiable, Hashable {
     /// near 100 KB, so 200 history records plus 256 live ones stay under
     /// the 64 MB bound load() enforces.
     static let maximumStoredMessages = 100
+    static let droppedMessagesNote = "are not kept in Job History"
     static let maximumStoredMessageLength = 1_000
 
     /// The first messages in order, then one line counting what was left
@@ -160,7 +161,7 @@ struct JobJournalRecord: Codable, Identifiable, Hashable {
         let droppedWarnings = max(0, (warningTotal ?? messages.filter { $0.severity == .warning }.count)
                                   - (kept.count - keptErrors))
         let summary = "\(droppedErrors + droppedWarnings) more messages (\(droppedErrors) errors, "
-            + "\(droppedWarnings) warnings) are not kept in Job History; "
+            + "\(droppedWarnings) warnings) \(droppedMessagesNote); "
             + "the job's report lists them all"
         return kept.map(stored) + [JournalMessage(severity: droppedErrors > 0 ? "error" : "warning",
                                                   text: summary)]

@@ -155,10 +155,19 @@ extension AppModel {
     /// from every job that counts on it, as Verify Old Copies does.
     func recordDamagedArchiveSource(_ job: Job) {
         let clips = job.damagedArchiveClips
-        guard !clips.isEmpty else { return }
+        guard !clips.isEmpty, let plan = job.launchPlanSnapshot else { return }
+        job.archiveDamageRecorded = true
         recordLaterVerification(folder: job.sourcePath,
                                 summary: .init(passed: 0, failed: clips, missing: [], new: [],
-                                               unverifiable: [], chainProblems: [], seconds: 0))
+                                               unverifiable: [], chainProblems: [], seconds: 0),
+                                volumeUUID: plan.sourceVolumeUUID)
+        // Job History is bounded, so the roll can outlive its job.
+        guard var roll = shootBook.data.rolls.first(where: { $0.runID == plan.shoot?.parentRun && $0.hasCopy })
+        else { return }
+        roll.stage = .attention
+        roll.releaseRecorded = false
+        roll.log.append(.init(text: "An archive copy found damage in \(job.sourcePath). Keep the card."))
+        shootBook.withdraw(to: roll)
     }
 
     func recordBackupState(_ job: Job) {

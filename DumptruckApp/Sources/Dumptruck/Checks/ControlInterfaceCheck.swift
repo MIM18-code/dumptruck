@@ -259,6 +259,51 @@ enum ControlInterfaceCheck {
                                 isReadOnly: false, totalBytes: 10, freeBytes: 1)]
         require((control.bench(model)["warnings"] as? [String] ?? []) == [model.stagedSpaceWarning].compactMap { $0 },
                 "the control bench and the window disagree about free space")
+        // Quiet once this card is on the drive. Loud again for a failed copy
+        // or a small drive that no job covers.
+        let read = model.inspection
+        var bulky = CardInspection()
+        bulky.bytes = 10
+        model.inspection = bulky
+        require(model.stagedSpaceWarning != nil, "a small drive raised no warning")
+        let onDrive = Job(label: model.label, sourcePath: model.sourcePath ?? "",
+                          destinations: model.effectiveDestinations([destStd], forSource: model.sourcePath),
+                          sourceAssignmentID: model.sourceAssignmentID)
+        model.jobs = [onDrive]
+        onDrive.phase = .copying
+        require(model.stagedSpaceWarning == nil, "a card that is copying was told it may not fit")
+        let name = model.label
+        model.label = name + "B"
+        require(model.stagedSpaceWarning != nil, "a new card name was covered by a copy in the old folder")
+        model.label = name
+        let layout = UserDefaults.standard.object(forKey: Pref.folderTemplate)
+        UserDefaults.standard.set("{JobID}", forKey: Pref.folderTemplate)
+        require(model.stagedSpaceWarning != nil, "a new folder layout was covered by a copy in the old one")
+        let inFolder = Job(label: model.label, sourcePath: model.sourcePath ?? "",
+                           destinations: model.effectiveDestinations([destStd], forSource: model.sourcePath)
+                               .map { $0.replacingOccurrences(of: "PREVIEW", with: "1A2B3C4D") },
+                           sourceAssignmentID: model.sourceAssignmentID)
+        inFolder.phase = .copying
+        model.jobs = [inFolder]
+        require(inFolder.destinations[0].hasSuffix("1A2B3C4D") && model.stagedSpaceWarning == nil,
+                "a job ID in the folder name brought the warning back")
+        model.jobs = [onDrive]
+        UserDefaults.standard.set(layout, forKey: Pref.folderTemplate)
+        onDrive.phase = .done
+        onDrive.fullyVerified = true
+        require(model.stagedSpaceWarning == nil, "a verified card was told it may not fit")
+        onDrive.phase = .failed
+        require(model.stagedSpaceWarning != nil, "a failed copy silenced the space warning")
+        onDrive.phase = .copying
+        let elsewhere = Job(label: model.label, sourcePath: model.sourcePath ?? "", destinations: ["/Volumes/OTHER"],
+                            sourceAssignmentID: model.sourceAssignmentID)
+        elsewhere.phase = .copying
+        model.jobs = [elsewhere]
+        require(model.stagedSpaceWarning != nil, "a copy to another drive silenced the warning")
+        require((control.launched(model, [onDrive], warning: "It may not fit.")["note"] as? String)?.contains("It may not fit.") == true,
+                "Start dropped the space warning")
+        model.jobs = []
+        model.inspection = read
         model.volumes = writable
 
         // A mirrored folder typed relative to a drive: by the drive's name,
